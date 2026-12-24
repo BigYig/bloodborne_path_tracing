@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "bbport_settings.h"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+namespace {
+
+using namespace BbSettings;
+using Profile = std::array<int, 15>;
+
+void Expect(bool success, const char* check) {
+    if (!success) {
+        std::fprintf(stderr, "PT quality: %s failed\n", check);
+        std::exit(1);
+    }
+}
+
+void Environment(const char* key, const char* value) {
+#ifdef _WIN32
+    Expect(_putenv_s(key, value ? value : "") == 0, "set environment");
+#else
+    Expect((value ? setenv(key, value, 1) : unsetenv(key)) == 0, "set environment");
+#endif
+}
+
+void Check(PtQuality quality, const Profile& profile) {
+    const auto& v = Get();
+    const Profile actual = {v.rt_bounce_count, v.rt_reflect_rays, v.rt_reflect_bounces,
+                            v.rt_half_bounce, v.rt_close_bounces, v.rt_lamp_rays,
+                            v.rt_fog, v.rt_reactive_mist, v.rt_fog_physics,
+                            v.rt_extra_indirect, v.rt_extra_rough, v.rt_fog_quality,
+                            v.rt_foliage, v.rt_leaf_light, v.rt_foliage_solid};
+    Expect(v.rt_quality == quality, "selected quality");
+    Expect(actual == profile, "active profile values");
+}
+
+constexpr bool CheckTiers(int glossy, bool extra, int rough, int mid, int expected_glossy) {
+    const auto tiers = ReflectRaysByTier(glossy, extra);
+    return tiers.rough == rough && tiers.mid == mid && tiers.glossy == expected_glossy;
+}
+
+static_assert(CheckTiers(-1, false, 1, 1, 1) && CheckTiers(-1, true, 1, 1, 1));
+static_assert(CheckTiers(2, false, 1, 1, 2) && CheckTiers(2, true, 2, 2, 2));
+static_assert(CheckTiers(3, false, 1, 1, 3) && CheckTiers(3, true, 2, 2, 3));
+static_assert(CheckTiers(4, false, 1, 2, 4) && CheckTiers(4, true, 2, 3, 4));
+static_assert(CheckTiers(99, false, 3, 4, 8) && CheckTiers(99, true, 4, 5, 8));
+
+// Raw light is only denoised if DLSS accepted the guides and evaluated successfully.
+static_assert(FrameDenoiser(false, false, false) == ActiveDenoiser::Inactive);
+static_assert(FrameDenoiser(false, true, true) == ActiveDenoiser::Inactive);
+static_assert(FrameDenoiser(true, false, false) == ActiveDenoiser::BuiltIn);
+static_assert(FrameDenoiser(true, true, false) == ActiveDenoiser::Unfiltered);
+static_assert(FrameDenoiser(true, true, true) == ActiveDenoiser::RayReconstruction);
+
+} // namespace
+
+int main() {
+    using enum PtQuality;
+    const Profile low = {1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0};
+    const Profile medium = {2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 2, 1, 0, 1};
+    const Profile high = {4, 4, 2, 1, 1, 1, 1, 1, 1, 1, 0, 4, 1, 1, 0};
+    const Profile ultra = {4, 8, 4, 0, 1, 0, 1, 1, 1, 1, 1, 4, 1, 1, 0};
+    const std::string path = "test-pt-quality-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".ini";
+    struct RemoveIni {
+        const std::string& path;
+        ~RemoveIni() { std::remove(path.c_str()); }
+    } remove_ini{path};
+    Environment("BB_CONFIG", path.c_str());
+    Environment("BB_RT_PATH_DENOISER", nullptr);
+
+    // An empty settings file selects High without enabling path tracing.
+    std::ofstream(path).close();
+    Load();
+    Check(High, high);
+    auto& v = Get();
+    Expect(!v.rt_path && !v.rt_shadows, "stock lighting on clean load");
+    Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
+           "prefer RR without claiming it is running");
+    SelectPtQuality(Low);
+    Check(Low, low);
+    SelectPtQuality(Custom);
+    Check(Custom, low);
+    SelectPtQuality(Med);
+    Check(Med, medium);
+    SelectPtQuality(Custom);
+    Check(Custom, low);
+    SelectPtQuality(Ultra);
+    Check(Ultra, ultra);
+
+    // An explicit filter choice survives reload. A different profile starts with a fresh status.
+    std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\n";
+    Load();
+    Expect(v.rt_path_denoiser == 0, "explicit built-in denoising with DLSS");
+    Save();
+    v.rt_path_denoiser = 1;
+    Load();
+    Expect(v.rt_path_denoiser == 0, "built-in selection saved");
+    v.rt_active_denoiser = ActiveDenoiser::BuiltIn;
+    v.rt_rr_problem = "Unavailable";
+    std::ofstream(path) << "upscaler=dlss\n";
+    Load();
+    Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive &&
+               !v.rt_rr_problem.load(), "no stale selection or fallback on a fresh profile");
+    Environment("BB_RT_PATH_DENOISER", "0");
+    Load();
+    Expect(v.rt_path_denoiser == 0, "denoiser environment override");
+    Environment("BB_RT_PATH_DENOISER", nullptr);
+
+    // A legacy INI keeps its prior settings. Named profiles change only the quality fields.
+    std::ofstream(path) << "rt_path=1\nrt_shadows=1\nrt_water=0\nrt_reflect=0\n"
+                          "rt_path_denoiser=1\nupscaler=dlss\npreset=2\n"
+                          "rt_bounce_count=3\nrt_reflect_rays=6\nrt_reflect_bounces=3\n"
+                          "rt_half_bounce=0\nrt_close_bounces=0\nrt_lamp_rays=0\n"
+                          "rt_fog=0\nrt_reactive_mist=1\nrt_fog_physics=0\n"
+                          "rt_foliage=0\nrt_leaf_light=1\nrt_foliage_solid=1\n"
+                          "rt_keep_game_fog=1\nrt_fog_game=0.25\nrt_fog_far_density=0.05\n"
+                          "rt_fog_level_density=0.50\nrt_gi_eye=0\nrt_eye_bias=0.25\n"
+                          "rt_glare=0\nrt_keep_placed_lights=1\n"
+                          "rt_eye_histogram=0\nrt_debug_classic_exposure=1\n";
+    const Profile legacy = {3, 6, 3, 0, 0, 0, 0, 1, 0, 1, 0, 4, 0, 1, 1};
+    Load();
+    Check(Custom, legacy);
+    SelectPtQuality(Ultra);
+    Check(Ultra, ultra);
+    Expect(v.rt_path && v.rt_shadows && !v.rt_reflect && !v.rt_water,
+           "master switches through preset change");
+    Expect(v.rt_path_denoiser == 1 && v.upscaler == UpscalerDlss && v.preset == Balanced,
+           "denoiser and scaling through preset change");
+    Expect(v.startup_rr_priority && RrPriority(), "DLSS PT uses live resolution for RR");
+    v.output_res = 4;
+    Expect(!RrPriority(), "ultrawide keeps the fixed camera and HUD patch");
+    v.output_res = v.startup_output_res;
+    Environment("BB_RENDER_RES", "1706x960");
+    Environment("BB_AUTO_RENDER_RES", nullptr);
+    Expect(!RrPriority(), "manual resolution override");
+    Environment("BB_AUTO_RENDER_RES", "1");
+    Expect(RrPriority() && ResolutionNeedsRestart(), "fixed to live for RR at restart");
+    Environment("BB_RENDER_RES", nullptr);
+    Environment("BB_AUTO_RENDER_RES", nullptr);
+    Save();
+    Load();
+    Check(Ultra, ultra);
+    Expect(!v.rt_water, "saved water preference survives a named preset reload");
+    Expect(v.rt_keep_game_fog && !v.rt_gi_eye && v.rt_eye_bias == 0.25f && !v.rt_glare &&
+               v.rt_keep_placed_lights,
+           "saved lighting and exposure preferences survive a named preset reload");
+    const auto baseline = DefaultFogLook();
+    Expect(baseline[FogLook::GameFog] == 0.25f && baseline[FogLook::FarDensity] == 0.05f &&
+               baseline[FogLook::LevelDensity] == 0.50f,
+           "saved fog look survives a named preset reload");
+    auto frame_look = baseline;
+    ApplyGameFogOverride(frame_look, false);
+    Expect(frame_look == baseline, "disabled override preserves resolved fog");
+    ApplyGameFogOverride(frame_look, v.rt_keep_game_fog);
+    auto expected = baseline;
+    expected[FogLook::GameFog] = 1.0f;
+    expected[FogLook::FarDensity] = 0.0f;
+    Expect(frame_look == expected && DefaultFogLook() == baseline,
+           "game fog override affects only the two frame values");
+    SelectPtQuality(Custom);
+    Check(Custom, legacy);
+    v.rt_reflect_rays = 5;
+    v.rt_extra_indirect = false;
+    v.rt_extra_rough = true;
+    v.rt_fog_quality = 1;
+    v.rt_foliage = true;
+    v.rt_leaf_light = false;
+    Save();
+
+    auto launcher_select = [&](const char* name) {
+        std::ifstream in(path);
+        std::string ini{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        in.close();
+        const auto start = ini.find("rt_quality=");
+        Expect(start != std::string::npos, "saved selector");
+        Expect(ini.find("rt_eye_histogram=") == std::string::npos &&
+                   ini.find("rt_debug_classic_exposure=") == std::string::npos,
+               "obsolete exposure keys are omitted");
+        ini.replace(start, ini.find('\n', start) - start, std::string("rt_quality=") + name);
+        std::ofstream(path) << ini;
+    };
+    launcher_select("med");
+    Environment("BB_RT_BOUNCES", "3");
+    Environment("BB_RT_EXTRA_INDIRECT", "1");
+    Environment("BB_RT_EXTRA_ROUGH", "1");
+    Environment("BB_RT_HIGH_RES_FOG", "1");
+    Load();
+    auto overridden = medium;
+    overridden[0] = 3;
+    overridden[9] = overridden[10] = 1;
+    overridden[11] = 4;
+    Check(Med, overridden);
+    Environment("BB_RT_BOUNCES", nullptr);
+    Environment("BB_RT_EXTRA_INDIRECT", nullptr);
+    Environment("BB_RT_EXTRA_ROUGH", nullptr);
+    Environment("BB_RT_HIGH_RES_FOG", nullptr);
+    Save();
+    launcher_select("custom");
+    Load();
+    auto edited = legacy;
+    edited[1] = 5;
+    edited[9] = 0;
+    edited[10] = 1;
+    edited[11] = 1;
+    edited[12] = 1;
+    edited[13] = 0;
+    Check(Custom, edited);
+    SelectPtQuality(High);
+    Check(High, high);
+    SelectPtQuality(Custom);
+    Check(Custom, edited);
+    launcher_select("unknown");
+    Load();
+    Check(Custom, edited);
+
+    // Foliage alone is enough to establish a saved Custom profile.
+    std::ofstream(path) << "rt_quality=high\nrt_foliage=0\nrt_leaf_light=0\nrt_foliage_solid=1\n";
+    Load();
+    Check(High, high);
+    SelectPtQuality(Custom);
+    Expect(!v.rt_foliage && !v.rt_leaf_light && v.rt_foliage_solid,
+           "restore foliage-only Custom values while using a named preset");
+    Expect(!v.rt_keep_game_fog, "game fog override defaults off");
+
+    // Keep each old numeric mode when moving between presets and saving.
+    for (int level = 0; level < FogQualityCount; ++level) {
+        std::ofstream(path) << "rt_fog_quality=" << level << "\n";
+        Load();
+        Expect(v.rt_quality == Custom && v.rt_fog_quality == level, "legacy numeric fog level");
+        SelectPtQuality(Ultra);
+        Save();
+        std::ifstream in(path);
+        const std::string ini{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        Expect(ini.find("rt_high_res_fog=") == std::string::npos, "write only the fog level");
+        in.close();
+        Load();
+        Check(Ultra, ultra);
+        SelectPtQuality(Custom);
+        Expect(v.rt_fog_quality == level, "restore saved Custom fog level");
+    }
+
+    // A water toggle must not change fog, even when a named preset is saved in between.
+    std::ofstream(path) << "rt_quality=custom\nrt_fog=1\nrt_fog_quality=3\nrt_water=1\n";
+    Load();
+    for (bool water : {false, true}) {
+        v.rt_water = water;
+        SelectPtQuality(Low);
+        Save();
+        v.rt_water = !water;
+        Load();
+        Expect(v.rt_water == water && !v.rt_fog, "restore water with Low fog disabled");
+        SelectPtQuality(Custom);
+        Expect(v.rt_water == water && v.rt_fog && v.rt_fog_quality == 3,
+               "restore water and Very fine fog independently");
+    }
+
+    auto check_fog = [&](const char* ini, int level, const char* check) {
+        std::ofstream(path) << ini;
+        Load();
+        Expect(v.rt_fog_quality == level, check);
+    };
+    check_fog("rt_high_res_fog=0\n", 2, "legacy checkbox off");
+    check_fog("rt_high_res_fog=1\n", 4, "legacy checkbox on");
+    check_fog("rt_fog_quality=3\nrt_high_res_fog=0\n", 3, "explicit fog level before checkbox");
+    check_fog("rt_high_res_fog=1\nrt_fog_quality=1\n", 1, "explicit fog level after checkbox");
+    check_fog("rt_fog_quality=-2\n", 0, "clamp negative fog level");
+    check_fog("rt_fog_quality=9\n", 4, "clamp high fog level");
+
+    Environment("BB_RT_HIGH_RES_FOG", "0");
+    check_fog("rt_quality=ultra\n", 2, "legacy fog environment override off");
+    Environment("BB_RT_FOG_QUALITY", "3");
+    check_fog("rt_fog_quality=1\n", 3, "explicit fog environment override");
+    Environment("BB_RT_FOG_QUALITY", "9");
+    check_fog("rt_fog_quality=1\n", 4, "clamp fog environment override");
+    Environment("BB_RT_FOG_QUALITY", nullptr);
+    Environment("BB_RT_HIGH_RES_FOG", nullptr);
+}

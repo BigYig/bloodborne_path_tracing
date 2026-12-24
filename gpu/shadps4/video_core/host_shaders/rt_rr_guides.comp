@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: DLSS Ray Reconstruction's guide images (docs/RT_SHADOWS.md, "DLSS Ray
+// Reconstruction"), one invocation per scene pixel, from the game's G-buffer after the lighting:
+//   diffuse albedo  G-buffer 2 (sRGB albedo, read linear); the sky 0.5 (NVIDIA's advice)
+//   specular albedo EnvBRDFApprox2(F0, roughness^2, n.v) (the RR guide's appendix) with the
+//                   game's F0 = (G-buffer 3 rgb)^2; the sky 0
+//   normals         G-buffer 0 (world, rgb x 2 - 1, normal-mapped); the sky 0
+//   roughness       from the gloss the surface is shaded with (ShadedGloss: G-buffer 1 .x,
+//                   lifted on metal by Sharp highlights). Blinn-Phong power 2^(13 gloss), as in
+//                   the game's sun pass d92266b9; GGX alpha = sqrt(2 / (power + 2)), linear
+//                   roughness = sqrt(alpha). Wet ground takes its mirror ray's (WetRoughness);
+//                   the sky 0
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require // rt_material.glsl
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D depth_tex;    // scene depth, depth aspect
+layout(binding = 1) uniform texture2D normal_tex;   // G-buffer 0
+layout(binding = 2) uniform texture2D gloss_tex;    // G-buffer 1
+layout(binding = 3) uniform texture2D albedo_tex;   // G-buffer 2 (sRGB view: linear)
+layout(binding = 4) uniform texture2D specular_tex; // G-buffer 3
+layout(binding = 5, rgba16f) uniform writeonly image2D diffuse_out;
+layout(binding = 6, rgba16f) uniform writeonly image2D specular_out;
+layout(binding = 7, rgba16f) uniform writeonly image2D normal_out;
+layout(binding = 8, r16f) uniform writeonly image2D roughness_out;
+
+layout(push_constant) uniform Push {
+    vec4 inv_view[3]; // main camera, view -> world rows
+    vec4 proj;        // x scale, y scale, z scale, z offset (camera_motion.comp)
+    vec2 size;        // scene size in pixels
+    vec2 jitter;      // viewport shift of this frame, render pixels
+    float sharp_metal; // Sharp highlights on metal (0 off), as in RtBounce's passes
+    float wet_gloss;   // the gloss from which wet ground mirrors (0: its roughness as it is)
+};
+
+#include "rt_material.glsl"
+
+vec3 ViewPosition(ivec2 pixel, float depth) {
+    const vec2 uv = (vec2(pixel) + 0.5) / size - jitter / size;
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = proj.w / min(depth - proj.z, -1e-8);
+    return vec3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+}
+
+vec3 ToWorld(vec3 view) {
+    const vec4 v = vec4(view, 1.0);
+    return vec3(dot(inv_view[0], v), dot(inv_view[1], v), dot(inv_view[2], v));
+}
+
+// The guide's appendix (Ray Tracing Gems, chapter 32), HLSL's row-major float2x2 / float3x3
+// written out: mul(M, v) = rows of M dotted with v.
+vec3 EnvBRDFApprox2(vec3 specular_colour, float alpha, float n_v) {
+    n_v = abs(n_v);
+    const vec4 x = vec4(1.0, n_v, n_v * n_v, n_v * n_v * n_v);
+    const vec4 y = vec4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
+    const vec2 m1 = vec2(dot(vec2(0.99044, -1.28514), x.xy), dot(vec2(1.29678, -0.755907), x.xy));
+    const vec3 m2 = vec3(dot(vec3(1.0, 2.92338, 59.4188), x.xyw),
+                         dot(vec3(20.3225, -27.0302, 222.592), x.xyw),
+                         dot(vec3(121.563, 626.13, 316.627), x.xyw));
+    const vec2 m3 = vec2(dot(vec2(0.0365463, 3.32707), x.xy), dot(vec2(9.0632, -9.04756), x.xy));
+    const vec3 m4 = vec3(dot(vec3(1.0, 3.59685, -1.36772), x.xzw),
+                         dot(vec3(9.04401, -16.3174, 9.22949), x.xzw),
+                         dot(vec3(5.56589, 19.7886, -20.2123), x.xzw));
+    float bias = dot(m1, y.xy) / dot(m2, y.xyw);
+    const float scale = dot(m3, y.xy) / dot(m4, y.xyw);
+    bias *= clamp(specular_colour.g * 50.0, 0.0, 1.0); // Fade the bias near zero reflectance.
+    return specular_colour * max(0.0, scale) + max(0.0, bias);
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+        return;
+    }
+    const float depth = texelFetch(depth_tex, pixel, 0).r;
+    if (depth >= 1.0) {
+        imageStore(diffuse_out, pixel, vec4(0.5, 0.5, 0.5, 1.0));
+        imageStore(specular_out, pixel, vec4(0.0));
+        imageStore(normal_out, pixel, vec4(0.0));
+        imageStore(roughness_out, pixel, vec4(0.0));
+        return;
+    }
+    const vec3 world = ToWorld(ViewPosition(pixel, depth));
+    const vec3 camera = vec3(inv_view[0].w, inv_view[1].w, inv_view[2].w);
+    const vec3 v = normalize(camera - world);
+    vec3 n = texelFetch(normal_tex, pixel, 0).rgb * 2.0 - 1.0;
+    n = dot(n, n) > 0.01 ? normalize(n) : v;
+    const vec3 colour = texelFetch(specular_tex, pixel, 0).rgb;
+    const vec3 f0 = colour * colour;
+    const float game_gloss = clamp(texelFetch(gloss_tex, pixel, 0).x, 0.0, 1.0);
+    const float gloss = ShadedGloss(game_gloss, f0, n, sharp_metal);
+    const float power = min(exp2(13.0 * gloss), 4096.0);
+    const float alpha = sqrt(2.0 / (power + 2.0)) *
+                        (wet_gloss > 0.0 ? WetRoughness(game_gloss, n, wet_gloss) : 1.0);
+    const float roughness = sqrt(alpha);
+    const vec3 albedo = texelFetch(albedo_tex, pixel, 0).rgb;
+    imageStore(diffuse_out, pixel, vec4(albedo, 1.0));
+    imageStore(specular_out, pixel, vec4(EnvBRDFApprox2(f0, alpha, dot(n, v)), 1.0));
+    imageStore(normal_out, pixel, vec4(n, 0.0));
+    imageStore(roughness_out, pixel, vec4(roughness));
+}

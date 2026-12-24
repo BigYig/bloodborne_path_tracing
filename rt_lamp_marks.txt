@@ -1,0 +1,42 @@
+# bbport game lamp edits (in-game menu: Path tracing > Game lamps; right-click a lamp's
+# marker with Show lamps on). One per line. A lamp that stays put, by its world position:
+# lamp <x y z> <intensity x the game's> <reach in m, 0 = the game's> <tint r g b> [fill | fixture: a fill light or not, whatever the rule finds] [keeps-colour: a sprite light in its place shines in the lamp's colour] [keeps-intensity: the sprite light uses the lamp's intensity multiplier]
+# a short effect light (a gunshot's flash), by its shape:
+# effect <hue r g b> <radius m> <light shader family A|B> <intensity> <reach> <tint r g b>
+# every lamp alike (one kind of light placed many times, or carried: a torch), by its look:
+# alike <hue r g b> <brightness> <radius m> <light shader family A|B> <intensity> <reach> <tint r g b> [steady: that brightness at any distance] [fill | fixture] [keeps-colour] [keeps-intensity]
+lamp -497.215 1600.060 -825.831 1.000 0.00 1.000 1.000 1.000 fixture
+lamp -482.778 1598.960 -825.831 1.000 0.00 1.000 1.000 1.000 fill
+lamp -471.961 1600.060 -825.831 1.000 0.00 1.000 1.000 1.000 fill
+lamp -471.950 1595.630 -816.090 3.000 0.00 1.000 0.591 0.338
+lamp -459.958 1595.596 -825.822 3.500 0.00 1.000 0.638 0.460
+lamp -426.567 1538.124 -824.772 1.000 0.00 1.000 1.000 1.000
+lamp -411.329 1505.720 -744.490 1.000 0.00 1.000 1.000 1.000 fixture
+lamp -408.662 1512.919 -765.440 1.000 0.00 1.000 1.000 1.000 fixture
+lamp -407.329 1505.320 -725.933 1.000 0.00 1.000 1.000 1.000 fixture
+lamp -401.100 1577.600 -752.701 1.000 0.00 1.000 1.000 1.000 fixture
+lamp -378.790 1541.605 -824.348 1.000 0.00 1.000 1.000 1.000
+lamp -375.596 1514.931 -785.389 1.100 0.00 1.000 1.000 1.000
+lamp -375.485 1515.428 -781.525 1.000 0.00 1.000 1.000 1.000 keeps-colour
+lamp -375.485 1515.830 -792.364 1.000 0.00 1.000 1.000 1.000 keeps-colour
+lamp -355.590 1558.669 -826.395 1.000 0.00 1.000 1.000 1.000 keeps-colour
+lamp -337.867 1560.303 -822.120 1.000 0.00 1.000 1.000 1.000 keeps-colour
+lamp -334.892 1560.299 -819.877 1.000 0.00 1.000 1.000 1.000 keeps-colour
+lamp -200.970 -49.815 177.880 1.000 0.00 0.810 0.671 1.000 keeps-colour
+lamp -190.083 -48.992 146.185 1.000 0.00 1.000 1.000 1.000 fill
+lamp -189.719 -41.154 149.207 2.000 0.00 1.000 1.000 1.000 fixture
+lamp -34.301 -35.455 106.908 1.600 3.00 1.000 1.000 1.000
+lamp 81.148 1112.743 -37.911 1.000 0.00 1.000 1.000 1.000 fixture
+effect 1.000 0.498 0.252 1.50 A 4.010 7.00 1.000 1.000 1.000
+effect 1.000 0.711 0.384 1.00 A 2.000 2.00 1.000 1.000 1.000
+alike 0.170 0.429 1.000 2.000 5.00 B 1.000 0.00 1.000 1.000 1.000 fill
+alike 0.252 1.000 1.000 1.500 5.00 B 1.000 0.00 1.000 1.000 1.000 keeps-colour
+alike 0.384 1.000 0.765 2.400 5.00 A 3.000 0.00 0.179 1.000 0.744
+alike 0.384 1.000 0.765 6.400 1.50 A 3.000 0.00 1.000 1.000 1.000
+alike 0.744 1.000 0.360 0.300 4.50 B 1.000 0.00 1.000 1.000 1.000 keeps-colour
+alike 1.000 0.355 0.065 5.000 5.50 A 1.000 0.00 1.000 1.000 1.000 fixture
+alike 1.000 0.561 0.252 1.200 3.75 A 1.000 0.00 1.000 1.000 1.000 fill
+alike 1.000 0.561 0.252 3.000 8.41 A 0.300 0.00 1.000 1.000 1.000 fixture
+alike 1.000 0.646 0.360 0.600 6.00 B 1.000 0.00 0.251 0.451 1.000 keeps-colour
+alike 1.000 0.646 0.360 2.469 6.00 B 1.000 0.00 1.000 1.000 1.000
+alike 1.000 1.000 0.779 1.067 1.50 A 4.000 0.00 1.000 0.982 0.821 steady

@@ -1,0 +1,42 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {
+      "name": "windows-pt",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "BB_PGO": "off",
+        "BB_LTO": "OFF"
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "windows-pt",
+      "displayName": "Developer with World Editor",
+      "binaryDir": "${sourceDir}/../out/gpu",
+      "cacheVariables": { "BB_PT_BUILD": "dev", "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    },
+    {
+      "name": "public",
+      "inherits": "windows-pt",
+      "displayName": "Public with PT quality controls",
+      "binaryDir": "${sourceDir}/../out/gpu-public",
+      "cacheVariables": { "BB_PT_BUILD": "public", "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "targets": ["bb-probe", "bb-gpu-capabilities", "bb-fg401-capabilities", "bb-play"]
+    },
+    {
+      "name": "public",
+      "configurePreset": "public",
+      "targets": ["bb-probe", "bb-gpu-capabilities", "bb-fg401-capabilities", "bb-play"]
+    }
+  ]
+}

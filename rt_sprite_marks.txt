@@ -1,0 +1,83 @@
+# bbport: sprite and additive overlay marks. Each line identifies a texture
+# by a fingerprint of its contents and gives its size. A sprite
+# texture without a line takes the light around it where it covers what is
+# behind it (the menu's Light unmarked smoke, dust and splashes), and stays
+# exactly as the game draws it otherwise.
+#
+# Mist: the fog stands in for every sprite drawn with the texture - fog forms
+# where it floats and the sprite is left out - by this much of a fragment's
+# alpha (the sheets are drawn thin, so it runs above 1; 0-8):
+# mist-texture <fingerprint hex> <width> <height> amount <x>
+#
+# Relit smoke: drawn as the game draws it, in its own shape, but lit by the
+# path-traced light around it (the fog's light where the fog reaches):
+# lit-texture <fingerprint hex> <width> <height>
+#
+# Lit: the same light on the sprite and nothing else, no fog (the smoke of a
+# hit, a splash):
+# lit-only-texture <fingerprint hex> <width> <height>
+#
+# Kept: always exactly as the game draws it:
+# kept-texture <fingerprint hex> <width> <height>
+#
+# Mist hint: where it floats tells the fog the height mist belongs at there;
+# left out while that mist runs (Marked mist hint in the menu):
+# hint-texture <fingerprint hex> <width> <height>
+#
+# Bursts punch the fog: where sprites of the texture appear and are gone again
+# within seconds (the dust a heavy attack throws up), the fog is blown away.
+# Apart from the kinds above: a texture may have one of those lines too.
+# burst-texture <fingerprint hex> <width> <height>
+#
+# Hidden during path tracing, independently of other sprite marks:
+# hidden-texture <fingerprint hex> <width> <height>
+#
+# Light source: the texture's sprites shine (flames, embers, a lamp's glow),
+# drawn as the game draws them. Every sprite of the texture, or only the ones
+# within some metres of a spot of one area (the game's map number); such a
+# place's line takes over from the texture's own there. Intensity 1 is one of
+# the game's candle lamps, reach in metres, the colour's strongest channel 1.
+# Size: how large a fire (metres across) that intensity and reach are for - a
+# larger fire of the texture shines brighter and farther, a smaller one less;
+# 0: every fire the same.
+# A texture has these or one of the kinds above, not both.
+# light-texture <fingerprint hex> <width> <height> intensity <x> reach <m>
+#               colour <r> <g> <b> size <m>
+# light-place <fingerprint hex> <width> <height> area <map> at <x> <y> <z>
+#             within <m> intensity <x> reach <m> colour <r> <g> <b> size <m>
+
+mist-texture fc82e81ed0797b74 16 16 amount 2.000
+
+lit-texture fcf6dea49f6e334f 512 512
+
+hint-texture efd7fe671485bf66 1024 512
+hint-texture 86c3f4255bfcb9bf 128 32
+hint-texture 85e6d71692471641 256 256
+hint-texture 81bd7a2073708695 512 512
+hint-texture 8c307669503d46bb 128 128
+
+burst-texture b324c7d5e3b151d3 128 128
+burst-texture 9c459b2e933829ea 512 256
+burst-texture 982ce692c075cdcb 512 512
+burst-texture 81c570954790956e 1024 1024
+burst-texture dbfb7be18c1b0718 1024 512
+burst-texture d356c31fbc3aa42e 1024 512
+burst-texture 92497d0bab6de4ec 1024 512
+burst-texture b2aca9d8d272f544 64 64
+burst-texture 8ffbac8bd8e301ce 256 256
+burst-texture d5af1f480dc0f22a 1024 1024
+burst-texture fa09e31764fcf370 1024 512
+burst-texture e8b2b54fc09bce8a 1024 1024
+burst-texture bebeaa3d43200cd7 512 512
+
+hidden-texture 52a01d349170c7a1 128 128
+hidden-texture 1a2789c646a04ce0 128 128
+
+light-texture 8d478e7026edfb1b 16 16 intensity 2.000 reach 8.00 colour 1.0000 0.5508 0.1897 size 0.241
+light-texture a8538732a2a020b5 128 64 intensity 0.400 reach 2.00 colour 1.0000 0.6847 0.3600 size 0.200
+light-texture f7b5b4f7251b07c2 512 512 intensity 9.000 reach 10.00 colour 1.0000 0.4983 0.1538 size 3.000
+light-texture 96213d50ed920c99 256 256 intensity 0.600 reach 7.50 colour 1.0000 0.6463 0.3600 size 0.300
+light-texture ed2fbe86269ce1d4 512 512 intensity 2.500 reach 8.48 colour 1.0000 0.5610 0.2520 size 1.225
+light-texture af60d7adb9d26c58 512 512 intensity 5.000 reach 6.00 colour 1.0000 0.5600 0.3600 size 3.131
+light-texture 9c459b2e933829ea 512 256 intensity 48.167 reach 10.00 colour 1.0000 0.5571 0.3035 size 15.986
+light-texture ead9e3d93d6f0a1a 1024 1024 intensity 1.823 reach 5.45 colour 1.0000 0.4983 0.1538 size 1.201

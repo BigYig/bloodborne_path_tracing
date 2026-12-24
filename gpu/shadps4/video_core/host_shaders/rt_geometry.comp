@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: RT geometry cache (docs/RT_SHADOWS.md). Converts the clip positions one draw's vertex
+// shader captured (RtCapture) into world positions in the cache arena: one dispatch per draw.
+// Alpha-tested draws also turn their captured outputs into texture coordinates and alpha factor
+// for the RT alpha test ("Foliage").
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ClipPositions {
+    vec4 clip[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices {
+    uint index[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WorldPositions {
+    float world[]; // float3 per vertex: the BLAS vertex format (stride 12)
+};
+// Captured outputs, four per vertex (RtCapture::attributes_address): the first holds the
+// texture coordinates, the second the alpha factor.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Attributes {
+    vec4 outputs[];
+};
+// u, v, alpha factor, 0 per vertex.
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer AlphaVertices {
+    vec4 vertex[];
+};
+// u, v per vertex, for texture reads at ray hits on opaque entries with a known albedo.
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer SurfaceVertices {
+    vec2 uv[];
+};
+
+// A swaying entry's current world positions, read by a refit (use_w bit 1).
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer OldPositions {
+    float old[];
+};
+// A refit's counters (RtGeometryCache::refit_held): [0] vertices that kept last frame's
+// position because the new one was bad, [1] vertices left inactive since the build.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RefitHeld {
+    uint held[4];
+};
+
+// World positions as the input (use_w bit 3: the held copies' measure): float3 per vertex.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WorldIn {
+    float p[];
+};
+
+// World AABB of the entry as order-preserving uints: min xyz at 0-2, max xyz at 4-6.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Bounds {
+    uint v[8];
+};
+// An alpha-tested entry's shape (RtGeometryCache::ReadShape, docs/RT_SHADOWS.md "Leaf shape"),
+// after the bounds in its row. Sums over its triangles, in millionths (ShapeScale), of area
+// times n n^T of the normal (xx, yy, zz, xy, xz, yz), of area^2, and of the area of triangles
+// of BigTriangle m^2 or more.
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Shape {
+    int64_t sum[8];
+};
+const float ShapeScale = 1e6;
+const float BigTriangle = 1.0; // RtGeometryCache::BigTriangle
+const float HeldLongEdge = 4.0; // RtGeometryCache::HeldLongEdge
+
+layout(push_constant) uniform Push {
+    vec4 clip_to_world[3]; // affine rows, applied to (x, y, w or z, 1) (rt_cache_policy.h)
+    uint64_t source;       // first captured clip position of the draw
+    uint64_t target;       // first world position of the cache entry
+    uint64_t bounds;       // the entry's Bounds (initialised to empty by the CPU); a refit's
+                           // RefitHeld
+    uint64_t indices;      // the entry's rebased indices
+    uint count;
+    uint use_w;            // bit 0, perspective: third input is clip.w, else clip.z; bit 1:
+                           // a refit (target holds the positions its BLAS was built from);
+                           // bit 3: source is world positions (the held copies' measure)
+    uint index_count;
+    // Bit 31: alpha vertices wanted (bit 30: surface vertices instead, u and v only). Bits
+    // 0-1, 2-3: components of the first output for u and v; bits 4-5: component of the second
+    // output for the factor; bit 6: has a factor.
+    uint alpha_select;
+    uint64_t attributes;   // the draw's first captured output pair
+    uint64_t alpha_target; // the entry's first alpha vertex
+    vec4 uv_transform;     // u scale, u offset, v scale, v offset
+};
+
+uint Ordered(float f) {
+    const uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u;
+}
+
+vec3 ToWorld(uint vertex) {
+    const vec4 c = ClipPositions(source).clip[vertex];
+    const vec4 p = vec4(c.xy, (use_w & 1u) != 0u ? c.w : c.z, 1.0);
+    return vec3(dot(clip_to_world[0], p), dot(clip_to_world[1], p), dot(clip_to_world[2], p));
+}
+
+// A vertex's world position for the bounds: converted, or read as it is (use_w bit 3).
+vec3 PointAt(uint vertex) {
+    if ((use_w & 8u) != 0u) {
+        WorldIn w = WorldIn(source);
+        return vec3(w.p[vertex * 3u], w.p[vertex * 3u + 1u], w.p[vertex * 3u + 2u]);
+    }
+    return ToWorld(vertex);
+}
+
+// One invocation per vertex (world position) and per index (bounds). The captured range can hold
+// slots no index references: the vertex shader never wrote them, so they keep stale clip
+// positions. The BLAS ignores them; the bounds must as well.
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < count) {
+        const vec3 h = ToWorld(i);
+        bool keep = false;
+        if ((use_w & 2u) != 0u) {
+            // A refit (docs/RT_SHADOWS.md, "Performance"): an in-place BVH update must not
+            // change which triangles are active (in Vulkan a NaN x makes one inactive), and a
+            // NaN or runaway position poisons the tree's boxes, a suspected cause of GPU hangs.
+            // Such a vertex keeps last frame's position; one inactive since the build stays so.
+            const bool bad = any(isnan(h)) || any(isinf(h)) || any(greaterThan(abs(h), vec3(1e5)));
+            const bool inactive = isnan(OldPositions(target).old[i * 3]);
+            keep = bad || inactive;
+            const uint held = subgroupAdd(bad && !inactive ? 1u : 0u);
+            const uint left = subgroupAdd(inactive ? 1u : 0u);
+            if (subgroupElect() && (held | left) != 0u) {
+                atomicAdd(RefitHeld(bounds).held[0], held);
+                atomicAdd(RefitHeld(bounds).held[1], left);
+            }
+        }
+        if (!keep) {
+            WorldPositions(target).world[i * 3 + 0] = h.x;
+            WorldPositions(target).world[i * 3 + 1] = h.y;
+            WorldPositions(target).world[i * 3 + 2] = h.z;
+        }
+        if ((alpha_select & 0x80000000u) != 0) {
+            const vec4 coords = Attributes(attributes).outputs[i * 4];
+            const vec4 factor = Attributes(attributes).outputs[i * 4 + 1];
+            const float u = coords[alpha_select & 3u] * uv_transform.x + uv_transform.y;
+            const float v = coords[(alpha_select >> 2) & 3u] * uv_transform.z + uv_transform.w;
+            if ((alpha_select & 0x70000000u) == 0x70000000u) {
+                // An albedo program's inputs (characters): the four outputs raw.
+                for (uint k = 0u; k < 4u; ++k) {
+                    const vec4 o = Attributes(attributes).outputs[i * 4 + k];
+                    SurfaceVertices(alpha_target).uv[i * 8 + k * 2] = o.xy;
+                    SurfaceVertices(alpha_target).uv[i * 8 + k * 2 + 1] = o.zw;
+                }
+            } else if ((alpha_select & 0x60000000u) == 0x60000000u) {
+                // Eight pairs per vertex (characters), two used: the texture's coordinates, then
+                // the blended layer's (bits 8-11, unscaled).
+                SurfaceVertices(alpha_target).uv[i * 8] = vec2(u, v);
+                SurfaceVertices(alpha_target).uv[i * 8 + 1] =
+                    vec2(coords[(alpha_select >> 8) & 3u], coords[(alpha_select >> 10) & 3u]);
+            } else if ((alpha_select & 0x40000000u) != 0) {
+                SurfaceVertices(alpha_target).uv[i] = vec2(u, v);
+            } else {
+                const float a = (alpha_select & 64u) != 0 ? factor[(alpha_select >> 4) & 3u] : 1.0;
+                AlphaVertices(alpha_target).vertex[i] = vec4(u, v, a, 0.0);
+            }
+        }
+    }
+    if (i >= index_count) {
+        return;
+    }
+    const uint vertex = Indices(indices).index[i];
+    const vec3 p = PointAt(vertex);
+    const vec3 lo = subgroupMin(p);
+    const vec3 hi = subgroupMax(p);
+    // The picked mesh's re-capture (use_w bit 2, RtGeometryCache probe) measures how far the
+    // draw's clip z/w lies from the camera's projection of the same point; uv_transform then
+    // holds the projection's z row over world positions. ToWorld ignores clip z, so RT cannot
+    // otherwise see a depth the vertex shader pushed back. The range goes into the bounds' pads
+    // (min at 3, max at 7). Only vertices at least 1 m in front of the camera count: near
+    // w = 0, float rounding alone reaches 1e-3 after the divide by w.
+    float depth_off = 0.0;
+    if ((use_w & 4u) != 0u) {
+        const vec4 c = ClipPositions(source).clip[vertex];
+        if (c.w >= 1.0) {
+            depth_off = (c.z - dot(uv_transform.xyz, p) - uv_transform.w) / c.w;
+        }
+    }
+    const float depth_lo = subgroupMin(depth_off), depth_hi = subgroupMax(depth_off);
+    if (subgroupElect()) {
+        Bounds b = Bounds(bounds);
+        atomicMin(b.v[0], Ordered(lo.x));
+        atomicMin(b.v[1], Ordered(lo.y));
+        atomicMin(b.v[2], Ordered(lo.z));
+        atomicMax(b.v[4], Ordered(hi.x));
+        atomicMax(b.v[5], Ordered(hi.y));
+        atomicMax(b.v[6], Ordered(hi.z));
+        if ((use_w & 4u) != 0u) {
+            atomicMin(b.v[3], Ordered(depth_lo));
+            atomicMax(b.v[7], Ordered(depth_hi));
+        }
+    }
+    // The held copies' measure (BB_RT_HELD_BOUNDS, RtGeometryCache::ReadHeldBounds): one
+    // invocation per triangle, the longest edge into pad 7 (max), the triangles with an edge
+    // over HeldLongEdge into pad 3 (count). A character's edges are centimetres long.
+    if ((use_w & 8u) != 0u) {
+        float edge = 0.0;
+        if (i < index_count / 3u) {
+            const vec3 a = PointAt(Indices(indices).index[i * 3u]);
+            const vec3 b = PointAt(Indices(indices).index[i * 3u + 1u]);
+            const vec3 c = PointAt(Indices(indices).index[i * 3u + 2u]);
+            edge = max(distance(a, b), max(distance(b, c), distance(c, a)));
+        }
+        const float longest = subgroupMax(edge);
+        const uint long_triangles = subgroupAdd(edge > HeldLongEdge ? 1u : 0u);
+        if (subgroupElect()) {
+            atomicMax(Bounds(bounds).v[7], Ordered(longest));
+            atomicAdd(Bounds(bounds).v[3], long_triangles);
+        }
+        return;
+    }
+    // A new alpha-tested entry (alpha vertices wanted, not surface ones; re-captures want
+    // neither): its shape, one invocation per triangle. A leaf cluster is small cards facing
+    // every way; a far building's cut-out is a few big ones.
+    if ((alpha_select & 0xc0000000u) != 0x80000000u) {
+        return;
+    }
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+    if (i < index_count / 3u) {
+        const vec3 a = ToWorld(Indices(indices).index[i * 3u]);
+        const vec3 e1 = ToWorld(Indices(indices).index[i * 3u + 1u]) - a;
+        const vec3 e2 = ToWorld(Indices(indices).index[i * 3u + 2u]) - a;
+        const vec3 c = cross(e1, e2);
+        const float len = length(c);
+        const float area = 0.5 * len;
+        if (len > 0.0 && area < 1e5) { // false for NaN; keeps the area^2 sums in range
+            const vec3 n = c / len;
+            s0 = area * vec4(n.x * n.x, n.y * n.y, n.z * n.z, n.x * n.y);
+            s1 = vec4(area * n.x * n.z, area * n.y * n.z, area * area,
+                      area >= BigTriangle ? area : 0.0);
+        }
+    }
+    s0 = subgroupAdd(s0);
+    s1 = subgroupAdd(s1);
+    if (subgroupElect()) {
+        Shape shape = Shape(bounds + 32ul);
+        for (uint k = 0u; k < 4u; ++k) {
+            if (s0[k] != 0.0) {
+                atomicAdd(shape.sum[k], int64_t(round(s0[k] * ShapeScale)));
+            }
+            if (s1[k] != 0.0) {
+                atomicAdd(shape.sum[4u + k], int64_t(round(s1[k] * ShapeScale)));
+            }
+        }
+    }
+}

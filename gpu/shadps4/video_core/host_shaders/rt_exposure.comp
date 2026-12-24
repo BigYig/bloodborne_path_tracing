@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: eye adaptation's exposure and the glare, over the picture the game's post chain reads
+// (docs/RT_SHADOWS.md, "Exposure both ways, and the glare"). The glare is the picture blurred
+// wide and mixed in a little: light from a bright opening spills over the dark around it, as in
+// an eye or a lens. It has no brightness threshold (the game's bloom has one, which only lamps
+// and fires pass). `mode`: 0 the picture to a quarter of its size, 1 a level to half its size,
+// 2 a level blurred up onto the next larger one, 3 the picture times (1 - glare) plus the levels
+// times glare, all times the exposure. Mode 0 also meters the picture in Automatic,
+// mode 4 updates the automatic exposure, and mode 5 meters a local depth grid.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D level_tex;        // modes 1-3: the level read
+layout(binding = 1, rgba16f) uniform image2D level_img; // modes 0-2: the level written
+layout(binding = 12, std430) buffer Eye {
+    vec4 startup_fade; // rt_bounce.comp uses this slot for the radiance cache.
+    vec4 camera; // trimmed linear level, gain, target gain, bright linear level; zero until ready
+};
+layout(binding = 13, rgba16f) uniform image2D picture_img;
+layout(binding = 14, std430) buffer ExposureHistogram {
+    uint histogram[256]; // counts followed by signed residuals
+};
+layout(binding = 15, std430) readonly buffer FullScene {
+    uvec2 scene_full[]; // second word high half: distance, zero for sky
+};
+layout(binding = 16, std430) buffer LocalExposureGrid {
+    vec2 local_grid[]; // tile-major, then depth bin: weighted log luminance and weight
+};
+layout(binding = 17, std430) writeonly buffer LocalExposureProbe {
+    vec4 local_probe; // global gain, local multiplier, contrast in stops, support weight
+};
+
+layout(push_constant) uniform Push {
+    int mode;
+    float glare;  // mode 3: the share of the picture the levels replace
+    float levels; // mode 3: levels summed in the largest
+    float expose; // mode 3: 1 applies the eye adaptation's exposure
+    ivec4 control; // x: meter; y: reset; z: reserved; w: local
+    vec4 limits; // key, minimum gain, maximum gain, compensation in stops
+    vec4 response; // dark and light easing, shadow recovery, highlight transition radius
+    vec4 scene_info; // render size and jitter in render pixels
+    vec4 local_options; // strength, gain map, probe output pixel (negative when inactive)
+};
+
+const uint MeterBins = 128u;
+const float MeterMin = -22.0, MeterStep = 0.25, OffsetScale = 8.0;
+const float CameraKey = 0.03;
+// Scale Elden Ring's exposed thresholds from its neutral reference (3.5 / 16) to Bloodborne's
+// key (0.03). The highlight limit (1.75) is eight times neutral, and recovery fades out at 0.36.
+const float HighlightToKey = 1.75 / (3.5 / 16.0);
+const float RecoveryToKey = 0.36 / (3.5 / 16.0);
+
+float FiniteOr(float value, float fallback) {
+    return isnan(value) || isinf(value) ? fallback : value;
+}
+
+vec2 CameraLimits() {
+    const float least = clamp(FiniteOr(limits.y, 0.25), 0.25, 16.0);
+    const float most = clamp(FiniteOr(limits.z, 16.0), least, 16.0);
+    return vec2(least, most);
+}
+
+float ExposureKey() {
+    return clamp(FiniteOr(limits.x, CameraKey), 1e-6, 1.0);
+}
+
+const int LocalTile = 32, LocalBins = 32;
+const int LocalWeightScale = 256, LocalLogScale = 64;
+shared int tile_log_sum[LocalBins], tile_weight[LocalBins];
+
+float LocalDepthBin(vec2 uv) {
+    if (any(isnan(scene_info)) || any(isinf(scene_info)) || any(lessThan(scene_info.xy, vec2(1.0)))) {
+        return -1.0;
+    }
+    const ivec2 render_size = ivec2(scene_info.xy);
+    const ivec2 p = ivec2(clamp(floor(uv * scene_info.xy + scene_info.zw),
+                               vec2(0.0), vec2(render_size - 1)));
+    const float distance =
+        unpackHalf2x16(scene_full[p.y * render_size.x + p.x].y).y;
+    if (!(distance > 0.0) || isinf(distance)) {
+        return -1.0;
+    }
+    return clamp(3.0 * log2(distance) + 6.0, 0.0, float(LocalBins - 1));
+}
+
+int LocalTileBase(ivec2 tile, int stride) {
+    return (tile.y * stride + tile.x) * LocalBins;
+}
+
+void MeterLocal() {
+    const int lane = int(gl_LocalInvocationIndex);
+    if (lane < LocalBins) {
+        tile_log_sum[lane] = 0;
+        tile_weight[lane] = 0;
+    }
+    barrier();
+
+    const ivec2 size = imageSize(picture_img);
+    const vec2 texel = 1.0 / vec2(size);
+    const ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    const ivec2 first = tile * LocalTile + ivec2(gl_LocalInvocationID.xy) * 4;
+    for (int k = 0; k < 16; ++k) {
+        const ivec2 p = first + ivec2(k & 3, k >> 2);
+        if (any(greaterThanEqual(p, size))) {
+            continue;
+        }
+        const float depth = LocalDepthBin((vec2(p) + 0.5) * texel);
+        if (depth < 0.0) {
+            continue;
+        }
+        const vec3 rgb = imageLoad(picture_img, p).rgb;
+        if (any(isnan(rgb)) || any(isinf(rgb))) {
+            continue;
+        }
+        const float luminance = dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        // A floor keeps black texels from dominating the average. At most 1024 votes
+        // of 256 times 64 fixed-point units and 16 stops fit in a signed 32-bit sum.
+        const int stops = int(round(clamp(log2(max(luminance, exp2(-14.0))), -14.0, 16.0) *
+                                    float(LocalLogScale)));
+        const int lower = int(depth);
+        const int upper = min(lower + 1, LocalBins - 1);
+        const int upper_weight = int(round(fract(depth) * float(LocalWeightScale)));
+        const int lower_weight = LocalWeightScale - upper_weight;
+        atomicAdd(tile_log_sum[lower], stops * lower_weight);
+        atomicAdd(tile_weight[lower], lower_weight);
+        if (upper_weight > 0) {
+            atomicAdd(tile_log_sum[upper], stops * upper_weight);
+            atomicAdd(tile_weight[upper], upper_weight);
+        }
+    }
+    barrier();
+    if (lane < LocalBins) {
+        const int stride = (size.x + LocalTile - 1) / LocalTile;
+        local_grid[LocalTileBase(tile, stride) + lane] =
+            vec2(float(tile_log_sum[lane]) / float(LocalWeightScale * LocalLogScale),
+                 float(tile_weight[lane]) / float(LocalWeightScale));
+    }
+}
+
+float LocalGain(ivec2 pixel, ivec2 size, vec2 uv, vec3 rgb, float exposure, out vec2 stats) {
+    stats = vec2(0.0);
+    const float average = FiniteOr(camera.x, 0.0);
+    const float maximum = CameraLimits().y;
+    if (average <= 0.0 || any(isnan(rgb)) || any(isinf(rgb))) {
+        return 1.0;
+    }
+    const float depth = LocalDepthBin(uv);
+    if (depth < 0.0) {
+        return 1.0;
+    }
+    const ivec2 tiles = (size + LocalTile - 1) / LocalTile;
+    const vec2 at = clamp((vec2(pixel) + 0.5) / float(LocalTile) - 0.5,
+                          vec2(0.0), vec2(tiles - 1));
+    const ivec2 lo = ivec2(at);
+    const vec2 fraction = fract(at);
+    const int depth_lo = int(depth), depth_hi = min(depth_lo + 1, LocalBins - 1);
+    vec2 meter = vec2(0.0);
+    // Interpolate the sum and support together so empty bins do not change the mean.
+    for (int k = 0; k < 4; ++k) {
+        const ivec2 side = ivec2(k & 1, k >> 1);
+        const int base = LocalTileBase(min(lo + side, tiles - 1), tiles.x);
+        const vec2 vote = mix(local_grid[base + depth_lo], local_grid[base + depth_hi],
+                              fract(depth));
+        const vec2 weight = mix(1.0 - fraction, fraction, vec2(side));
+        meter += vote * weight.x * weight.y;
+    }
+    if (!(meter.y > 0.0) || any(isnan(meter)) || any(isinf(meter))) {
+        return 1.0;
+    }
+    const float contrast = log2(average) - meter.x / meter.y;
+    stats = vec2(contrast, meter.y);
+    const float strength = clamp(FiniteOr(local_options.x, 1.0), 0.0, 2.5);
+    const float headroom = max(0.0, log2(maximum / exposure));
+    const float demand = max((contrast - 0.5) / 3.0, 0.0);
+    const float peak = max(rgb.r, max(rgb.g, rgb.b)) * exposure;
+    const float key = ExposureKey();
+    const float peak_stops = log2(max(peak / key, 1.0 / 16.0));
+    const float highlights = 1.0 - smoothstep(-2.0, 1.0, peak_stops);
+    const float support = smoothstep(4.0, 24.0, meter.y);
+    const float baseline_stops = min(demand * min(strength, 1.0), min(1.5, headroom));
+    if (strength <= 1.0) {
+        return exp2(baseline_stops * (support * highlights));
+    }
+    // A highlight ceiling keeps the falloff from compounding with the drop in contrast.
+    const float highlight_ceiling = 2.5 * (1.0 - smoothstep(-3.25, 1.0, peak_stops));
+    const float strong = min(demand * strength,
+                             min(1.5 * strength, min(headroom, highlight_ceiling)));
+    const float baseline = baseline_stops * highlights;
+    const float applied = support * mix(baseline, max(baseline, strong),
+                                        smoothstep(1.0, 1.5, strength));
+    return exp2(applied);
+}
+
+vec3 LocalGainColour(float gain) {
+    const float stops = log2(gain);
+    const vec3 blue = vec3(0.0, 0.0, 0.25), cyan = vec3(0.0, 0.25, 0.25);
+    const vec3 yellow = vec3(0.25, 0.25, 0.0), red = vec3(0.25, 0.0, 0.0);
+    if (stops <= 0.5) {
+        return blue * (2.0 * stops);
+    }
+    if (stops <= 1.0) {
+        return mix(blue, cyan, 2.0 * (stops - 0.5));
+    }
+    if (stops <= 2.0) {
+        return mix(cyan, yellow, stops - 1.0);
+    }
+    return mix(yellow, red, clamp(2.0 * (stops - 2.0), 0.0, 1.0));
+}
+
+// A 2 x 2 block of the picture, weighted by the inverse of its brightness (PictureLevel) so a
+// few very bright pixels do not flicker through the whole glare.
+vec4 Block(ivec2 at, ivec2 last) {
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < 4; ++k) {
+        const vec3 c = imageLoad(picture_img, min(at + ivec2(k & 1, k >> 1), last)).rgb;
+        sum += any(isnan(c)) ? vec3(0.0) : clamp(c, vec3(0.0), vec3(64.0));
+    }
+    sum *= 0.25;
+    const float weight = 1.0 / (1.0 + dot(sum, vec3(0.2126, 0.7152, 0.0722)));
+    return vec4(sum * weight, weight);
+}
+
+vec3 PictureLevel(ivec2 pixel) {
+    const ivec2 last = imageSize(picture_img) - 1;
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < 4; ++k) {
+        sum += Block(pixel * 4 + 2 * ivec2(k & 1, k >> 1), last);
+    }
+    return sum.rgb / sum.a;
+}
+
+void AddVote(uint bin, uint votes, float offset) {
+    if (votes == 0u) {
+        return;
+    }
+    atomicAdd(histogram[bin], votes);
+    if (response.w > 0.0) {
+        const int residual = int(round(offset * float(votes) * OffsetScale));
+        atomicAdd(histogram[MeterBins + bin], uint(residual));
+    }
+}
+
+void Meter(vec3 colour, vec2 uv) {
+    // Give the centre more weight in a wide oval so the character fills less of the meter.
+    const vec2 off = (uv * 2.0 - 1.0) / vec2(0.7, 0.4);
+    const uint weight = 8u + uint(8.0 * clamp(1.0 - (length(off) - 1.0) / 0.6, 0.0, 1.0) + 0.5);
+    const float luminance = dot(colour, vec3(0.2126, 0.7152, 0.0722));
+    const float stops = log2(max(luminance, exp2(MeterMin)));
+    // Split votes between centres so flat surfaces meter smoothly across bin boundaries.
+    const float at = clamp((stops - MeterMin) / MeterStep - 0.5, 0.0, float(MeterBins - 1u));
+    const uint lo = uint(at);
+    const uint upper = uint(fract(at) * float(weight) + 0.5);
+    AddVote(lo, weight - upper, fract(at));
+    AddVote(lo + 1u, upper, fract(at) - 1.0);
+}
+
+float HighlightReduction(float excess, float radius) {
+    if (radius <= 0.0) {
+        return clamp(excess, 0.0, 1.0);
+    }
+    const float overlap = max(radius - abs(excess), 0.0);
+    return clamp(max(excess, 0.0) + 0.25 * (overlap / radius) * overlap, 0.0, 1.0);
+}
+
+void Adapt() {
+    if (control.y != 0 || FiniteOr(camera.y, 0.0) <= 0.0) {
+        camera = vec4(0.0);
+    }
+    const vec2 gain_limits = CameraLimits();
+    if (camera.y > 0.0) {
+        // A narrower range applies immediately, including while holding through black frames.
+        camera.y = clamp(camera.y, gain_limits.x, gain_limits.y);
+    }
+    float total = 0.0;
+    for (uint bin = 0u; bin < MeterBins; ++bin) {
+        total += float(histogram[bin]);
+    }
+    if (total <= 0.0) {
+        return;
+    }
+    float before = 0.0;
+    float sum = 0.0;
+    float counted = 0.0;
+    float bright_sum = 0.0;
+    const float transition = max(FiniteOr(response.w, 0.0), 0.0);
+    const float residual_blend = clamp(2.0 * transition / MeterStep, 0.0, 1.0);
+    for (uint bin = 0u; bin < MeterBins; ++bin) {
+        const float votes = float(histogram[bin]);
+        const float after = before + votes;
+        const float inside = max(min(after, 0.9 * total) - max(before, 0.1 * total), 0.0);
+        const float stops = MeterMin + (float(bin) + 0.5) * MeterStep;
+        sum += inside * stops;
+        counted += inside;
+        // The upper band excludes the brightest sparks. Residuals locate flat highlights
+        // within a bin so small brightness changes move the highlight protection smoothly.
+        const float residual = float(int(histogram[MeterBins + bin]));
+        const float bright = stops + residual_blend * MeterStep * residual /
+                                     (OffsetScale * max(votes, 1.0));
+        bright_sum += bright * max(min(after, 0.999 * total) - max(before, 0.99 * total), 0.0);
+        before = after;
+    }
+    const float average = sum / max(counted, 1.0);
+    if (average < -20.0) {
+        return; // Hold the previous gain through fades to black.
+    }
+    const float bright = bright_sum / (0.009 * total);
+    const float key = ExposureKey();
+    const float middle = 0.5 * (log2(key) - average);
+    const float reduction =
+        HighlightReduction(middle + bright - log2(HighlightToKey * key), transition);
+    const float target =
+        clamp(middle - reduction + FiniteOr(limits.w, 0.0), log2(gain_limits.x), log2(gain_limits.y));
+    const float previous = camera.y > 0.0 ? log2(camera.y) : target;
+    // Brake immediately on entering daylight, then ease the remaining change in stops.
+    const float current = min(previous, target + 1.0);
+    const float amount = clamp(FiniteOr(target > current ? response.x : response.y, 0.0), 0.0, 1.0);
+    const float gain = clamp(exp2(mix(current, target, amount)), gain_limits.x, gain_limits.y);
+    camera = vec4(exp2(average), gain, exp2(target), exp2(bright));
+}
+
+// Half the size: the centre and the four corners of the pixel (dual filtering).
+vec3 Smaller(vec2 uv, vec2 texel) {
+    const vec2 h = 0.5 * texel;
+    return (textureLod(level_tex, uv, 0.0).rgb * 4.0 +
+            textureLod(level_tex, uv - h, 0.0).rgb + textureLod(level_tex, uv + h, 0.0).rgb +
+            textureLod(level_tex, uv + vec2(h.x, -h.y), 0.0).rgb +
+            textureLod(level_tex, uv - vec2(h.x, -h.y), 0.0).rgb) / 8.0;
+}
+
+// Twice the size: eight taps around the pixel (dual filtering).
+vec3 Larger(vec2 uv) {
+    const vec2 h = 0.5 / vec2(textureSize(level_tex, 0));
+    return (textureLod(level_tex, uv + vec2(-2.0 * h.x, 0.0), 0.0).rgb +
+            textureLod(level_tex, uv + vec2(2.0 * h.x, 0.0), 0.0).rgb +
+            textureLod(level_tex, uv + vec2(0.0, -2.0 * h.y), 0.0).rgb +
+            textureLod(level_tex, uv + vec2(0.0, 2.0 * h.y), 0.0).rgb +
+            (textureLod(level_tex, uv + vec2(-h.x, h.y), 0.0).rgb +
+             textureLod(level_tex, uv + vec2(h.x, h.y), 0.0).rgb +
+             textureLod(level_tex, uv + vec2(h.x, -h.y), 0.0).rgb +
+             textureLod(level_tex, uv + vec2(-h.x, -h.y), 0.0).rgb) * 2.0) / 12.0;
+}
+
+void main() {
+    if (mode == 5) {
+        if (control.x != 0 && control.w != 0) {
+            MeterLocal();
+        }
+        return;
+    }
+    if (mode == 4) {
+        if (control.x != 0 && all(equal(gl_GlobalInvocationID, uvec3(0)))) {
+            Adapt();
+        }
+        return;
+    }
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = mode == 3 ? imageSize(picture_img) : imageSize(level_img);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    const vec2 texel = 1.0 / vec2(size);
+    const vec2 uv = (vec2(pixel) + 0.5) * texel;
+    if (mode == 0) {
+        const vec3 colour = PictureLevel(pixel);
+        imageStore(level_img, pixel, vec4(colour, 1.0));
+        if (control.x != 0) {
+            Meter(colour, uv);
+        }
+    } else if (mode == 1) {
+        imageStore(level_img, pixel, vec4(Smaller(uv, texel), 1.0));
+    } else if (mode == 2) {
+        imageStore(level_img, pixel, vec4(imageLoad(level_img, pixel).rgb + Larger(uv), 1.0));
+    } else {
+        const bool automatic = expose > 0.0;
+        float exposure = 1.0;
+        if (automatic) {
+            const float previous_gain = FiniteOr(camera.y, 0.0);
+            if (previous_gain > 0.0) {
+                const vec2 gain_limits = CameraLimits();
+                exposure = clamp(previous_gain, gain_limits.x, gain_limits.y);
+            }
+        }
+        const bool neutral = exposure == 1.0;
+        const bool local = automatic && control.w != 0;
+        if (glare <= 0.0 && neutral && !local) {
+            return;
+        }
+        const vec4 picture = imageLoad(picture_img, pixel);
+        vec3 colour = picture.rgb;
+        if (local) {
+            vec2 stats;
+            const float gain = LocalGain(pixel, size, uv, colour, exposure, stats);
+            if (all(equal(vec2(pixel), local_options.zw))) {
+                local_probe = vec4(exposure, gain, stats);
+            }
+            if (local_options.y > 0.0) {
+                imageStore(picture_img, pixel, vec4(LocalGainColour(gain), picture.a));
+                return;
+            }
+            colour *= gain;
+        }
+        if (glare > 0.0) {
+            colour = mix(colour, textureLod(level_tex, uv, 0.0).rgb / levels, glare);
+        }
+        colour *= exposure;
+        if (automatic) {
+            if (any(isnan(colour)) || any(isinf(colour))) {
+                colour = vec3(0.0);
+            }
+            const float recovery = clamp(FiniteOr(response.z, 0.0), 0.0, 1.0);
+            const float strength = recovery * smoothstep(0.0, 1.5, log2(exposure));
+            const float peak = max(colour.r, max(colour.g, colour.b));
+            const float fade = clamp(1.0 - peak / (RecoveryToKey * ExposureKey()), 0.0, 1.0);
+            colour *= 1.0 + strength * fade * fade * fade;
+        }
+        imageStore(picture_img, pixel, vec4(colour, picture.a));
+    }
+}

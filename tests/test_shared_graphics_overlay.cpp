@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Exercise the actual overlay widgets with Dear ImGui's navigation activation.
+// Including the implementation keeps internal menu helpers out of the public API.
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include "imgui_internal.h"
+#include "../gpu/shim/bbport_overlay.cpp"
+#include <windows.h>
+
+static int restarts = 0;
+// Keep the restart observable while linking the renderer's actual runtime dependencies.
+extern "C" void overlay_test_restart() { ++restarts; }
+// The PC System menu lives in another translation unit and keeps the real name.
+extern "C" void runtime_restart() { overlay_test_restart(); }
+
+static std::string Frame(ImGuiID activate = 0, ImGuiWindow* target = nullptr) {
+    ImGui::GetIO().DeltaTime = 1.0f / 60;
+    ImGui::NewFrame();
+    auto& g = *ImGui::GetCurrentContext();
+    if (activate) {
+        g.NavWindow = target;
+        g.NavInputSource = ImGuiInputSource_Keyboard;
+        g.NavActivateId = g.NavActivateDownId = g.NavActivatePressedId = activate;
+        g.NavActivateFlags = ImGuiActivateFlags_None;
+    }
+    ImGui::LogToBuffer();
+    BbOverlay::Menu();
+    const std::string text = g.LogBuffer.c_str();
+    ImGui::LogFinish();
+    ImGui::Render();
+    return text;
+}
+
+int main() {
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    wchar_t temporary[MAX_PATH]{};
+    assert(GetTempFileNameW(std::filesystem::temp_directory_path().c_str(), L"bbo", 0, temporary));
+    const auto path = std::filesystem::path(temporary).string();
+    _putenv_s("BB_CONFIG", path.c_str());
+    _putenv_s("BB_SHARED_GRAPHICS_CONFIG", "1");
+    _putenv_s("BB_RENDER_RES", "");
+    _putenv_s("BB_LIVE_RES", "");
+    std::ofstream(path) << "upscaler=fsr411\nobject_motion=1\nfsr411_backend=vk\n"
+                          "object_motion_cache=0\nfsr_compatibility_options=1\n"
+                          "live_resolution=0\neffect_dof=1\n"
+                          "rt_quality=custom\nrt_bounce_count=1\nrt_reflect_rays=1\n"
+                          "rt_fog=0\nrt_fog_quality=2\nrt_extra_indirect=0\nrt_extra_rough=0\n"
+                          "rt_water=1\nrt_keep_game_fog=0\n"
+                          "rt_foliage=0\nrt_leaf_light=0\nrt_foliage_solid=0\n";
+    BbSettings::Load();
+    auto& s = BbSettings::Get();
+    assert(s.rt_path_denoiser == 1);
+    s.fsr411_supported = s.fsr4_supported = true;
+    for (auto& version : s.fsr41_backend_supported)
+        for (auto& supported : version) supported = true;
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {3840, 2160};
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    unsigned char* pixels = nullptr;
+    int width = 0, height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    assert(pixels && width > 0 && height > 0);
+    BbOverlay::SetOpen(true);
+    Frame();
+    auto text = Frame();
+    assert(text.find("FSR 4.1 Settings") != std::string::npos);
+    assert(text.find("Selected: FSR 4.1.1 - Vulkan (fsr4vk)") != std::string::npos);
+    assert(text.find("Advanced FSR options") == std::string::npos);
+    assert(text.find("FSR 4.1 backend") == std::string::npos);
+    ImGuiWindow* window = ImGui::FindWindowByName("###settings");
+    assert(window);
+    // Credits should be readable without enabling PT or a particular upscaler.
+    const auto credits_id = window->GetID("Credits and licenses");
+    Frame(credits_id, window);
+    const auto credits = Frame();
+    for (const char* credit : {"Supermedo", "IFreemz", "NVIDIA DLSS SDK", "Ray Reconstruction",
+                               "trademarks of NVIDIA Corporation"}) {
+        assert(credits.find(credit) != std::string::npos);
+    }
+    Frame(credits_id, window);
+    // The public menu must expose the same presets without any editor controls.
+    s.rt_supported = true;
+    s.startup_rt_shadows = true;
+    s.rt_path = true;
+    s.rt_shadows = true;
+    const int scale = s.preset;
+    const int upscaler = s.upscaler;
+    const auto choose_combo = [&](const char* label, const char* name) {
+        Frame(window->GetID(label), window);
+        Frame();
+        auto& stack = ImGui::GetCurrentContext()->OpenPopupStack;
+        assert(!stack.empty() && stack.back().Window);
+        auto* choices = stack.back().Window;
+        Frame(choices->GetID(name), choices);
+        return Frame();
+    };
+    const auto choose_quality = [&](const char* name) { return choose_combo("PT Quality", name); };
+    constexpr const char* extra_indirect = "Extra indirect light samples##pt";
+    constexpr const char* extra_rough = "Extra rough reflection samples##pt";
+    constexpr const char* fog_quality = "Fog quality##pt";
+    constexpr const char* pt_water = "PT Water##pt";
+    const auto check_sample_controls = [](const std::string& frame, bool visible) {
+        assert(frame.find("High-resolution fog") == std::string::npos);
+        for (const char* label : {"Extra indirect light samples", "Extra rough reflection samples",
+                                  "Fog quality", "PT Water"}) {
+            assert((frame.find(label) != std::string::npos) == visible);
+        }
+    };
+    constexpr const char* keep_game_fog = "Keep game's own fog##pt";
+    constexpr const char* player_light = "Disable player light##pt";
+    constexpr const char* fill_lights = "Disable fill lights##pt";
+    constexpr const char* foliage = "RT foliage";
+    constexpr const char* leaf_light = "Light through leaves##pt";
+    constexpr const char* solid_leaves = "Solid leaves for bounced light##pt";
+    constexpr const char* eye = "Eye adaptation##pt";
+    constexpr const char* local_exposure = "Depth-aware local exposure";
+    constexpr const char* glare = "Glare##pt";
+    const auto check_moved_controls = [](const std::string& frame, bool visible) {
+        for (const char* label : {"Disable player light", "RT foliage", "Light through leaves",
+                                  "Solid leaves for bounced light", "Eye adaptation",
+                                  "Exposure compensation", "Shadow recovery", "Highlight transition",
+                                  "Depth-aware local exposure", "Local exposure strength",
+                                  "Brightens up to", "Dims down to", "Glare", "Keep game's own fog"}) {
+            assert((frame.find(label) != std::string::npos) == visible);
+        }
+        assert(frame.find("Exposure meter") == std::string::npos);
+        assert(frame.find("Compare classic exposure") == std::string::npos);
+    };
+    const auto activate = [&](const char* label) { Frame(window->GetID(label), window); };
+    const auto check_disabled_combo = [&](const char* label) {
+        activate(label);
+        assert(ImGui::GetCurrentContext()->OpenPopupStack.empty());
+    };
+    text = choose_quality("Low");
+    assert(s.rt_quality == BbSettings::PtQuality::Low && !s.rt_fog);
+    // The preference is available with FSR and independent of the PT sampling preset.
+    using BbSettings::ActiveDenoiser;
+    assert(text.find("Denoiser inactive") != std::string::npos);
+    assert(text.find("Active denoiser:") == std::string::npos);
+    s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
+    s.rt_rr_problem = "Choose DLSS as the upscaler to use Ray Reconstruction.";
+    text = Frame();
+    assert(text.find("Active denoiser: Built-in") != std::string::npos);
+    assert(text.find("Choose DLSS as the upscaler") != std::string::npos);
+    text = choose_combo("Denoiser", "Built-in");
+    assert(s.rt_path_denoiser == 0 && s.rt_quality == BbSettings::PtQuality::Low);
+    assert(text.find("Choose DLSS as the upscaler") == std::string::npos);
+    choose_combo("Denoiser", "DLSS Ray Reconstruction");
+    assert(s.rt_path_denoiser == 1 && s.rt_quality == BbSettings::PtQuality::Low);
+    s.upscaler = BbSettings::UpscalerDlss;
+    s.rt_rr_problem = nullptr;
+    s.rt_active_denoiser = ActiveDenoiser::RayReconstruction;
+    text = Frame();
+    assert(text.find("Active denoiser: DLSS Ray Reconstruction") != std::string::npos);
+    assert(text.find("Active denoiser: Built-in") == std::string::npos);
+    constexpr const char* dof_label = "Depth of field (DoF)";
+    constexpr const char* live_label = "Live resolution changes";
+    const auto* dof = std::find_if(std::begin(BbSettings::Effects), std::end(BbSettings::Effects),
+                                  [](const auto& effect) {
+                                      return std::strcmp(effect.key, "effect_dof") == 0;
+                                  });
+    assert(dof != std::end(BbSettings::Effects));
+    auto& dof_saved = s.effects[dof - std::begin(BbSettings::Effects)];
+    assert(text.find("Sharp UI") != std::string::npos);
+    assert(text.find("Ray Reconstruction uses live resolution.") != std::string::npos);
+    assert(text.find("[ ] Depth of field (DoF)") != std::string::npos);
+    assert(text.find("Apply and restart") != std::string::npos);
+    check_disabled_combo(live_label);
+    activate(dof_label);
+    assert(s.live_resolution == 0 && dof_saved);
+
+    // The effective startup settings match even if a saved preference differs.
+    s.startup_rr_priority = true;
+    s.live_resolution = -1;
+    text = Frame();
+    assert(text.find("Apply and restart") == std::string::npos);
+    text = choose_combo("Denoiser", "Built-in");
+    assert(text.find("Ray Reconstruction uses live resolution.") == std::string::npos);
+    assert(text.find("[x] Depth of field (DoF)") != std::string::npos);
+    assert(text.find("Apply and restart") != std::string::npos);
+    assert(s.live_resolution == -1 && dof_saved);
+    choose_combo(live_label, "Off (faster)");
+    assert(s.live_resolution == 0);
+    activate(dof_label);
+    assert(!dof_saved);
+    activate(dof_label);
+    assert(dof_saved);
+    choose_combo("Denoiser", "DLSS Ray Reconstruction");
+    BbOverlay::TogglePathTracing();
+    text = Frame();
+    assert(text.find("Ray Reconstruction uses live resolution.") == std::string::npos);
+    assert(text.find("[x] Depth of field (DoF)") != std::string::npos);
+    assert(text.find("Apply and restart") != std::string::npos);
+    assert(s.live_resolution == 0 && dof_saved);
+    BbOverlay::TogglePathTracing();
+    assert(Frame().find("Apply and restart") == std::string::npos);
+    s.startup_rr_priority = false;
+
+    s.rt_rr_problem = "Ray Reconstruction could not run for this frame.";
+    s.rt_active_denoiser = ActiveDenoiser::Unfiltered;
+    text = Frame();
+    assert(text.find("Last path-traced frame was unfiltered.") != std::string::npos);
+    assert(text.find("Ray Reconstruction could not run for this frame.") != std::string::npos);
+    assert(text.find("Active denoiser:") == std::string::npos);
+    s.upscaler = upscaler;
+    s.rt_rr_problem = nullptr;
+    s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
+
+    constexpr const char* ssao_label = "Ambient occlusion (SSAO)";
+    const auto* ssao = std::find_if(std::begin(BbSettings::Effects), std::end(BbSettings::Effects),
+                                   [](const auto& effect) {
+                                       return std::strcmp(effect.key, "effect_ssao") == 0;
+                                   });
+    assert(ssao != std::end(BbSettings::Effects));
+    auto& ssao_saved = s.effects[ssao - std::begin(BbSettings::Effects)];
+    assert(ssao_saved);
+    text = Frame();
+    assert(text.find("[ ] Ambient occlusion (SSAO)") != std::string::npos);
+    assert(text.find("Path tracing replaces the game's ambient occlusion.") != std::string::npos);
+    activate(ssao_label);
+    assert(ssao_saved);
+    // A pending first restart must not hide the stock effect or report stale renderer state.
+    s.startup_rt_shadows = false;
+    text = Frame();
+    assert(text.find("Restart the game to enable path tracing.") != std::string::npos);
+    assert(text.find("Denoiser inactive") != std::string::npos);
+    assert(text.find("Active denoiser:") == std::string::npos);
+    assert(text.find("Path tracing replaces the game's ambient occlusion.") == std::string::npos);
+    assert(text.find("[x] Ambient occlusion (SSAO)") != std::string::npos);
+    activate(ssao_label);
+    assert(!ssao_saved);
+    activate(ssao_label);
+    assert(ssao_saved);
+    s.startup_rt_shadows = true;
+    text = Frame();
+
+    assert(!s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 2);
+    check_sample_controls(text, false);
+    check_moved_controls(text, false);
+    assert(!s.rt_foliage && !s.rt_leaf_light && !s.rt_foliage_solid);
+    assert(text.find("Light bounces") == std::string::npos);
+    assert(text.find("Mesh marks") == std::string::npos);
+#ifdef BB_PT_PUBLIC
+    assert(text.find("World Editor") == std::string::npos);
+    assert(text.find("Show hidden meshes") == std::string::npos);
+    assert(text.find("The game's sprites and overlays") == std::string::npos);
+    assert(text.find("Stabilize rough reflections") == std::string::npos);
+#else
+    assert(text.find("World Editor") != std::string::npos);
+    Frame(window->GetID("World Editor"), window);
+    const auto editor = Frame();
+    assert(editor.find("Mesh marks") != std::string::npos);
+    assert(editor.find("Show hidden meshes") != std::string::npos);
+    assert(editor.find("The game's sprites and overlays") != std::string::npos);
+    assert(!s.rt_show_hidden_meshes);
+    activate("Show hidden meshes");
+    assert(s.rt_show_hidden_meshes);
+    activate("Show hidden meshes");
+    assert(!s.rt_show_hidden_meshes);
+    // The two layers can share an image. Restoring a hidden overlay must remain
+    // possible after a new pick removes its row from the list under the cursor.
+    constexpr unsigned long long layer = 0x123456789abcdef0ull;
+    s.rt_sprite_probe_key[0] = layer;
+    s.rt_sprite_probe_dims[0] = (512 << 16) | 256;
+    s.rt_sprite_probe_overlay[0] = true;
+    s.rt_sprite_probe_count = 1;
+    const auto overlay = Frame();
+    assert(overlay.find("Additive overlay 123456789abc, 512 x 256") != std::string::npos);
+    s.rt_sprite_probe_count = 0;
+    s.rt_sprite_hidden_key[0] = layer;
+    s.rt_sprite_hidden_dims[0] = (512 << 16) | 256;
+    s.rt_sprite_hidden_count = 1;
+    const auto restored = Frame();
+    assert(restored.find("Hidden textures") != std::string::npos);
+    s.rt_sprite_hidden_count = 0;
+    assert(editor.find("Water surface view") != std::string::npos);
+    assert(editor.find("Path-traced water") == std::string::npos);
+    check_moved_controls(editor, false);
+    assert(editor.find("Show local exposure gain map") != std::string::npos);
+    constexpr const char* stabilize = "Stabilize rough reflections";
+    assert(editor.find(stabilize) != std::string::npos);
+    assert(s.rt_reflect && s.rt_debug_stable_reflections);
+    activate(stabilize);
+    assert(!s.rt_debug_stable_reflections);
+    s.rt_reflect = false;
+    activate(stabilize);
+    assert(!s.rt_debug_stable_reflections);
+    s.rt_reflect = true;
+    activate(stabilize);
+    assert(s.rt_debug_stable_reflections);
+    assert(editor.find("The game's own fog") != std::string::npos);
+    assert(editor.find("Far haze density") != std::string::npos);
+    Frame(window->GetID("World Editor"), window);
+#endif
+    text = choose_quality("Custom");
+    check_sample_controls(text, true);
+    check_moved_controls(text, true);
+    assert(text.find("Disable fill lights") != std::string::npos);
+    assert(text.find("Show local exposure gain map") == std::string::npos);
+    assert(text.find("The game's own fog") == std::string::npos);
+    assert(text.find("Far haze density") == std::string::npos);
+    assert(text.find("Light bounces") != std::string::npos);
+    assert(text.find("Volumetric fog") != std::string::npos);
+    assert(text.find("Game lamps") == std::string::npos);
+    // Exercise the widgets through navigation with their prerequisites off and on.
+    s.rt_reflect = true;
+    activate(extra_indirect);
+    activate(extra_rough);
+    check_disabled_combo(fog_quality);
+    assert(!s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 2);
+    activate(keep_game_fog);
+    assert(!s.rt_keep_game_fog);
+    assert(s.rt_water);
+    activate(pt_water);
+    assert(!s.rt_water && !s.rt_fog && s.rt_fog_quality == 2);
+    activate(pt_water);
+    assert(s.rt_water && !s.rt_fog && s.rt_fog_quality == 2);
+    activate("Volumetric fog##pt");
+    assert(s.rt_fog);
+    activate(keep_game_fog);
+    assert(s.rt_keep_game_fog);
+#ifndef BB_PT_PUBLIC
+    activate("World Editor");
+    text = Frame();
+    assert(text.find("Keep game's own fog overrides") != std::string::npos);
+    assert(text.find("Far haze density") != std::string::npos);
+    activate("World Editor");
+#endif
+    activate(keep_game_fog);
+    assert(!s.rt_keep_game_fog);
+    s.rt_bounce_count = 2;
+    s.rt_reflect_rays = 2;
+    activate(extra_indirect);
+    activate(extra_rough);
+    assert(s.rt_extra_indirect && s.rt_extra_rough);
+    constexpr const char* fog_levels[BbSettings::FogQualityCount] = {
+        "Coarse (fast)", "Normal", "Fine", "Very fine (slow)", "Ultra (slowest)"};
+    for (int level = 0; level < BbSettings::FogQualityCount; ++level) {
+        choose_combo(fog_quality, fog_levels[level]);
+        assert(s.rt_fog_quality == level);
+    }
+    choose_combo(fog_quality, "Normal");
+    assert(s.rt_fog_quality == 1);
+    activate(pt_water);
+    assert(!s.rt_water && s.rt_fog && s.rt_fog_quality == 1);
+    s.rt_reflect = false;
+    activate(extra_rough);
+    check_disabled_combo(fog_quality);
+    activate(pt_water);
+    assert(!s.rt_water);
+    assert(s.rt_extra_rough && s.rt_fog_quality == 1);
+    activate(keep_game_fog);
+    assert(!s.rt_keep_game_fog);
+    // These families work with neither fog nor reflections enabled.
+    s.rt_fog = false;
+    s.rt_player_light_off = s.rt_fill_lights_off = false;
+    s.rt_gi_eye = s.rt_eye_local = s.rt_glare = false;
+    activate(player_light);
+    activate(fill_lights);
+    activate(leaf_light);
+    activate(solid_leaves);
+    activate(local_exposure);
+    assert(s.rt_player_light_off && s.rt_fill_lights_off);
+    assert(!s.rt_leaf_light && !s.rt_foliage_solid && !s.rt_eye_local);
+    activate(glare);
+    assert(s.rt_glare && !s.rt_gi_eye);
+    activate(eye);
+    activate(local_exposure);
+    activate(foliage);
+    activate(leaf_light);
+    activate(solid_leaves);
+    assert(s.rt_gi_eye && s.rt_eye_local);
+    assert(s.rt_foliage && s.rt_leaf_light && s.rt_foliage_solid);
+    s.rt_fog = true;
+    s.rt_reflect = true;
+    check_sample_controls(choose_quality("Med"), false);
+    assert(!s.rt_water);
+    assert(s.rt_fog && !s.rt_fog_physics && !s.rt_reactive_mist);
+    assert(s.rt_foliage && !s.rt_leaf_light && s.rt_foliage_solid);
+    assert(!s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 2);
+    check_sample_controls(choose_quality("Ultra"), false);
+    assert(!s.rt_water);
+    assert(!s.rt_half_bounce && s.rt_reflect_rays == 8);
+    assert(s.rt_foliage && s.rt_leaf_light && !s.rt_foliage_solid);
+    assert(s.rt_extra_indirect && s.rt_extra_rough && s.rt_fog_quality == 4);
+    check_sample_controls(choose_quality("High"), false);
+    assert(!s.rt_water);
+    assert(s.rt_half_bounce && s.rt_fog_physics);
+    assert(s.rt_foliage && s.rt_leaf_light && !s.rt_foliage_solid);
+    assert(s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 4);
+    check_sample_controls(choose_quality("Custom"), true);
+    assert(!s.rt_water);
+    assert(s.rt_fog && s.rt_bounce_count == 2);
+    assert(s.rt_foliage && s.rt_leaf_light && s.rt_foliage_solid);
+    assert(s.rt_gi_eye && s.rt_eye_local && s.rt_glare);
+    assert(s.rt_player_light_off && s.rt_fill_lights_off);
+    assert(s.rt_extra_indirect && s.rt_extra_rough && s.rt_fog_quality == 1);
+    assert(s.preset == scale && s.upscaler == upscaler);
+    assert(s.rt_path_denoiser == 1);
+    BbOverlay::TogglePathTracing(); // Same switch as the F10 event handler.
+    assert(!s.rt_path && !s.rt_shadows);
+    text = Frame();
+    assert(text.find("Denoiser inactive") != std::string::npos);
+    assert(text.find("Active denoiser:") == std::string::npos);
+    assert(text.find("Path tracing replaces the game's ambient occlusion.") == std::string::npos);
+    assert(text.find("[x] Ambient occlusion (SSAO)") != std::string::npos);
+    assert(ssao_saved);
+    activate(ssao_label);
+    assert(!ssao_saved);
+    activate(ssao_label);
+    assert(ssao_saved);
+    check_disabled_combo("Denoiser");
+    for (const char* label : {player_light, fill_lights, foliage, leaf_light, solid_leaves,
+                              eye, local_exposure, glare, keep_game_fog}) {
+        activate(label);
+    }
+    assert(s.rt_player_light_off && s.rt_fill_lights_off);
+    assert(s.rt_foliage && s.rt_leaf_light && s.rt_foliage_solid);
+    assert(s.rt_gi_eye && s.rt_eye_local && s.rt_glare && !s.rt_keep_game_fog);
+    check_disabled_combo("PT Quality");
+    check_disabled_combo(fog_quality);
+    activate(pt_water);
+    assert(!s.rt_water);
+    assert(s.rt_fog_quality == 1);
+    activate("Path tracing (RT)");
+    assert(s.rt_path && s.rt_shadows);
+    activate("Path tracing (RT)");
+    assert(!s.rt_path && !s.rt_shadows);
+    std::puts("PT overlay presets, editor visibility, Custom settings and lighting switch PASS");
+    const ImGuiID settings = window->GetID("FSR 4.1 Settings##FSR41SettingsButton");
+    const ImGuiID cache = window->GetID("Motion-vector cache (experimental)");
+    auto& g = *ImGui::GetCurrentContext();
+    for (int other : {BbSettings::UpscalerFsr3, BbSettings::UpscalerTaa, BbSettings::UpscalerOff}) {
+        s.upscaler = other;
+        Frame(settings, window);
+        assert(g.OpenPopupStack.empty());
+    }
+    s.upscaler = BbSettings::UpscalerFsr411;
+    auto dialog = [&]() {
+        Frame(settings, window);
+        Frame();
+        assert(!g.OpenPopupStack.empty() && g.OpenPopupStack.back().Window);
+        return g.OpenPopupStack.back().Window;
+    };
+    auto* popup = dialog();
+    text = Frame();
+    assert(text.find("FSR 4.1.2") != std::string::npos && text.find("FSR 4.1.1") != std::string::npos);
+    assert(text.find("(i)") != std::string::npos);
+    for (const auto& route : BbOverlay::Fsr41Routes) {
+        const std::string label=std::string(route.method)+"###"+route.title;
+        Frame(ImHashStr(label.c_str(), 0, popup->GetID("FSR41Methods")), popup);
+        assert(s.upscaler == route.version && s.fsr411_backend == route.backend);
+        assert(!BbSettings::FsrSettingsNeedRestart());
+        BbSettings::Save();
+        BbSettings::Load();
+        assert(s.upscaler == route.version && s.fsr411_backend == route.backend);
+        assert(s.ActiveFsr411Backend() == route.backend);
+    }
+    // Hardware, software and file statuses are distinct; unavailable choices
+    // cannot overwrite the user's saved working version/method.
+    s.fsr41_backend_supported[1][0] = false;
+    s.fsr41_status[1][0] = 1;
+    s.fsr41_backend_supported[1][1] = false;
+    s.fsr41_status[1][1] = 3;
+    s.fsr41_backend_supported[0][0] = false;
+    s.fsr41_status[0][0] = 4;
+    Frame(ImHashStr("AMD Vulkan###FSR 4.1.2 - AMD Vulkan", 0, popup->GetID("FSR41Methods")), popup);
+    assert(s.upscaler == BbSettings::UpscalerFsr411 && s.fsr411_backend == BbSettings::Fsr411Vulkan);
+    text = Frame();
+    assert(text.find("GPU not supported") != std::string::npos);
+    assert(text.find("Driver support missing") != std::string::npos);
+    assert(text.find("Files missing") != std::string::npos);
+    // Help on an unavailable method remains keyboard-accessible and read-only.
+    const auto& unavailable = BbOverlay::Fsr41Routes[0];
+    g.NavWindow = popup;
+    g.NavId = ImHashStr("(i)", 0, ImHashStr(unavailable.title, 0, popup->GetID("FSR41Methods")));
+    text = Frame();
+    assert(text.find(Fsr41Ui::Text(unavailable.hint)) != std::string::npos);
+    assert(s.upscaler == BbSettings::UpscalerFsr411 && s.fsr411_backend == BbSettings::Fsr411Vulkan);
+    g.NavId = 0;
+    Frame(popup->GetID("Close"), popup);
+    // All 13 languages use the same generated catalog as the launcher.
+    for (int language = 0; language < 13; ++language) {
+        _putenv_s("BB_UI_LANGUAGE", Fsr41Ui::languages[language]);
+        const std::string button = std::string(Fsr41Ui::Text(Fsr41Ui::Settings))+"##FSR41SettingsButton";
+        Frame(window->GetID(button.c_str()), window);
+        Frame();
+        popup = g.OpenPopupStack.back().Window;
+        text = Frame();
+        assert(text.find(Fsr41Ui::Text(Fsr41Ui::Files)) != std::string::npos);
+        assert(text.find(Fsr41Ui::Text(Fsr41Ui::Driver)) != std::string::npos);
+        const int kept_version = s.upscaler, kept_backend = s.fsr411_backend;
+        for (const auto& route : BbOverlay::Fsr41Routes) {
+            g.NavWindow = popup;
+            g.NavId = ImHashStr("(i)", 0, ImHashStr(route.title, 0, popup->GetID("FSR41Methods")));
+            text = Frame();
+            assert(text.find(Fsr41Ui::Text(route.hint)) != std::string::npos);
+            assert(s.upscaler == kept_version && s.fsr411_backend == kept_backend);
+        }
+        g.NavId = 0;
+        Frame(popup->GetID(Fsr41Ui::Text(Fsr41Ui::Close)), popup);
+    }
+    _putenv_s("BB_UI_LANGUAGE", "en");
+    for (auto& version : s.fsr41_backend_supported) for (auto& support : version) support = true;
+    s.upscaler = BbSettings::UpscalerFsr3;
+    Frame(window->GetID("Upscaler"), window);
+    Frame();
+    popup = g.OpenPopupStack.back().Window;
+    Frame(popup->GetID("FSR 4.1 (experimental)"), popup);
+    assert(s.upscaler == BbSettings::UpscalerFsr411 && s.fsr411_backend == BbSettings::Fsr411Vulkan);
+    // A fresh remembered preference uses the primary Vulkan provider.
+    s.upscaler = BbSettings::UpscalerFsr3;
+    s.fsr41_version = BbSettings::UpscalerFsr412;
+    BbSettings::Save(); BbSettings::Load();
+    assert(s.fsr41_version == BbSettings::UpscalerFsr412);
+    Frame(window->GetID("Upscaler"), window); Frame();
+    popup = g.OpenPopupStack.back().Window;
+    Frame(popup->GetID("FSR 4.1 (experimental)"), popup);
+    assert(s.upscaler == BbSettings::UpscalerFsr412 && s.fsr411_backend == BbSettings::Fsr411Vulkan);
+    Frame(cache, window);
+    assert(s.object_motion_cache);
+    assert(BbSettings::FsrSettingsNeedRestart());
+    text = Frame();
+    assert(text.find("Apply and restart") != std::string::npos);
+    Frame(window->GetID("Apply and restart"), window);
+    assert(restarts == 1);
+    BbSettings::Load();
+    assert(s.object_motion_cache && s.upscaler == BbSettings::UpscalerFsr412);
+    assert(!BbSettings::FsrSettingsNeedRestart());
+    // Saved ML-FG selection remains visible while the session runs its FSR 3.1 fallback.
+    BbSettings::SelectFrameGen(BbSettings::FrameGenFsr401);
+    BbSettings::FrameGenFailure(BbSettings::FrameGenFsr401, "ML-FG file missing: test.dll");
+    text = Frame();
+    assert(text.find("ML-FG file missing: test.dll") != std::string::npos);
+    assert(text.find("FSR 3.1 FG active") != std::string::npos);
+    assert(s.frame_gen == BbSettings::FrameGenFsr401);
+    s.frame_gen_hdr = true;
+    text = Frame();
+    assert(text.find("ML-FG paused: HDR output.") != std::string::npos);
+    assert(text.find("FSR 3.1 FG active") == std::string::npos);
+    BbSettings::Save();
+    BbSettings::Load();
+    assert(s.frame_gen == BbSettings::FrameGenFsr401 && !s.frame_gen_hdr);
+    BbOverlay::SetOpen(false);
+    ImGui::DestroyContext();
+    std::remove(path.c_str());
+    std::puts("Overlay widgets: method selection, cache gating, save and restart activation PASS");
+}

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: "The game's own fog" (docs/RT_SHADOWS.md, "Per-area settings: one file for the sun,
+// the sky and the fog"). Scales the distance and height fog amounts in a copy of the game's fog
+// table, in place: 6 vec4 rows per material class, row 2.x the distance fog's amount, row 3.x
+// the height fog's. The copy is taken from the table the combine is about to read in the same
+// draw, so the amounts are that table's. A readback would be frames old, and the game binds
+// different tables in the same place.
+#version 460
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, std430) buffer Table {
+    float table[];
+};
+
+layout(push_constant) uniform Push {
+    float scale;
+    uint classes;
+};
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= classes) {
+        return;
+    }
+    table[c * 24u + 8u] *= scale;
+    table[c * 24u + 12u] *= scale;
+}

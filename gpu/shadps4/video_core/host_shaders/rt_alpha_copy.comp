@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: RT alpha test (docs/RT_SHADOWS.md, "9.3 Alpha-tested casters"). Copies the alpha of a
+// game texture into one layer of the RT-owned alpha array, resampled to the layer size, so rays
+// can test leaf cards without depending on the texture cache's lifetime.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D source;
+layout(binding = 1, r8) uniform writeonly image2DArray target;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint size; // layer width and height
+    float lod; // source level matching the layer size
+};
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(size) || pixel.y >= int(size)) {
+        return;
+    }
+    const vec2 uv = (vec2(pixel) + 0.5) / float(size);
+    imageStore(target, ivec3(pixel, layer), vec4(textureLod(source, uv, lod).a));
+}

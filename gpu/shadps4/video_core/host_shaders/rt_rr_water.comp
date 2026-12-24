@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: DLSS Ray Reconstruction's guides at the path-traced water surface's pixels
+// (docs/RT_SHADOWS.md, "Forward water: flickering reflection lines, and the raw surface with
+// path tracing off"). rt_rr_guides.comp fills the guides from the G-buffer, where a forward
+// water pixel is still the floor under the water: a rough, matte surface. This pass runs after
+// the water draws and before WATER_SURFACE shades them, while the picture still holds the draws'
+// raw surface (rt_water_surface.frag: r, g are the normal's world x and z; b is the negated view
+// depth, whose sign marks a water pixel). Per water pixel it rewrites:
+//   normals         the normal WATER_SURFACE traces (the game's ripple normal)
+//   roughness       none: each ripple facet reflects as a mirror (WATER_SURFACE)
+//   specular albedo water's Fresnel toward the camera (Schlick, F0 0.02: IOR 1.33)
+// The diffuse albedo stays the floor's, since the floor is what shows through the water.
+// WATER_SURFACE adds the water's own colour where it has one (the Hunter's Nightmare's blood).
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D surface_img;
+layout(binding = 1, rgba16f) uniform writeonly image2D specular_out;
+layout(binding = 2, rgba16f) uniform writeonly image2D normal_out;
+layout(binding = 3, r16f) uniform writeonly image2D roughness_out;
+
+layout(push_constant) uniform Push {
+    vec4 inv_view[3]; // main camera, view -> world rows
+    vec4 proj;        // x scale, y scale, z scale, z offset (camera_motion.comp)
+    vec2 size;        // scene size in pixels
+    vec2 jitter;      // viewport shift of this frame, render pixels
+};
+
+// The direction from the pixel's surface toward the camera (world). A point on the pixel's ray,
+// as rt_rr_guides.comp's ViewPosition places one, at the view depth -proj.w.
+vec3 TowardCamera(ivec2 pixel) {
+    const vec2 uv = (vec2(pixel) + 0.5) / size - jitter / size;
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = -proj.w;
+    const vec3 view = vec3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+    return -normalize(vec3(dot(inv_view[0].xyz, view), dot(inv_view[1].xyz, view),
+                           dot(inv_view[2].xyz, view)));
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+        return;
+    }
+    const vec4 surface = imageLoad(surface_img, pixel);
+    // Alpha's fraction is the fade; its whole part is the water's own colour.
+    if (!(surface.b < 0.0) || fract(surface.a) < 0.25) {
+        return; // not water, or mostly what is under it (the game's fade, WATER_SURFACE)
+    }
+    // As WATER_SURFACE's main builds it (rt_bounce.comp).
+    vec3 n = vec3(surface.r, 0.0, surface.g);
+    n.y = sqrt(max(1.0 - dot(n, n), 0.0));
+
+    const float n_v = clamp(dot(n, TowardCamera(pixel)), 0.02, 1.0);
+    const float f0 = 0.0201;
+    const float fresnel = f0 + (1.0 - f0) * pow(1.0 - n_v, 5.0);
+
+    imageStore(specular_out, pixel, vec4(vec3(fresnel), 1.0));
+    imageStore(normal_out, pixel, vec4(n, 0.0));
+    imageStore(roughness_out, pixel, vec4(0.0));
+}

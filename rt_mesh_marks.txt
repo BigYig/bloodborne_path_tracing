@@ -1,0 +1,237 @@
+# bbport mesh marks. One per line:
+# <kind> at <vertex shader> <pixel shader> <triangles> <box in 5 cm steps>
+# <kind> model <vertex shader> <pixel shader> <triangles> <vertices>
+# hidden removes this placement or model from the picture and traced rays.
+# tinted-window carries its sliders first: tinted-window <light> <diffusion> [shine ...] <key>
+# shine: the window's own light: shine <on 0|1> <intensity> <reach in m> <r g b> <beam heading> <tilt down> <spread, degrees> <sides 1|2|4>
+# point-light likewise: point-light <intensity> <reach in m> <r g b> <key>
+# cloth: cloth <light through, 0-1> <sheen, 0-1> <key>
+# A value written - is not stated: on an 'at' mark it is its model's, else the default.
+# (The lights placed at a clicked point are in rt_areas.txt.)
+format 2
+tinted-window - - shine - 1.00 - - - - - - 10.0 - at 4efb29f6 2390c887 52 -6777 30816 -16652 -6619 30963 -16323
+tinted-window - - at 4efb29f6 2390c887 52 -7507 30816 -16652 -7349 30963 -16323
+tinted-window 0.10 0.00 at 4efb29f6 2390c887 52 -7690 30816 -16652 -7532 30963 -16323
+tinted-window - - shine - 5.00 50.0 - - - 285.0 - - - at 4efb29f6 2390c887 66 -6160 30846 -16553 -6145 30942 -16516
+tinted-window - - shine - - - - - - 297.4 - - - at 4efb29f6 2390c887 66 -6160 31080 -16553 -6145 31176 -16516
+tinted-window - - shine - - - - - - 255.0 - - - at 4efb29f6 2390c887 66 -6161 30846 -16458 -6146 30942 -16422
+tinted-window - - shine - - - - - - 190.0 - - - at 4efb29f6 2390c887 66 -6239 30846 -16381 -6203 30942 -16366
+tinted-window - - shine - - - - - - 335.0 - - - at 4efb29f6 2390c887 66 -6239 30846 -16611 -6202 30942 -16595
+tinted-window - - shine - - - - - - 206.7 - - - at 4efb29f6 2390c887 66 -6239 31080 -16381 -6203 31176 -16366
+tinted-window - - shine - - - - - - 335.8 - - - at 4efb29f6 2390c887 66 -6239 31080 -16611 -6202 31176 -16595
+foliage at 6a833138 bb10e440 4592 -107 -171 -767 -44 -119 -702
+foliage at 6a833138 bb10e440 4592 -124 -102 -250 -69 -35 -188
+foliage at 6a833138 bb10e440 4592 -124 -126 -511 -58 -75 -448
+foliage at 6a833138 bb10e440 4592 -131 -170 -694 -66 -119 -630
+foliage at 6a833138 bb10e440 4592 -154 -28 -215 -87 23 -148
+foliage at 6a833138 bb10e440 4592 -173 -22 -199 -114 27 -133
+foliage at 6a833138 bb10e440 4592 -179 -104 -241 -111 -53 -179
+foliage at 6a833138 bb10e440 4592 -181 -107 -253 -121 -55 -191
+foliage at 6a833138 bb10e440 4592 -181 -75 -231 -126 -21 -166
+foliage at 6a833138 bb10e440 4592 -198 -75 -194 -143 -21 -128
+foliage at 6a833138 bb10e440 4592 -211 -75 -148 -156 -21 -82
+foliage at 6a833138 bb10e440 4592 -65 -132 -519 0 -81 -455
+foliage at 6a833138 bb10e440 4592 -65 -137 -497 1 -85 -432
+foliage at 6a833138 bb10e440 4592 -68 -170 -700 -3 -119 -636
+foliage at 6a833138 bb10e440 4592 -99 -28 -193 -35 24 -124
+foliage at 6a833138 bb10e440 4592 104 -134 -344 171 -81 -282
+foliage at 6a833138 bb10e440 4592 124 -136 -494 189 -85 -429
+foliage at 6a833138 bb10e440 4592 139 -134 -373 199 -81 -311
+foliage at 6a833138 bb10e440 4592 158 -97 -314 222 -46 -247
+foliage at 6a833138 bb10e440 4592 204 -144 -371 266 -91 -308
+foliage at 6a833138 bb10e440 4592 224 -144 -404 287 -91 -344
+foliage at 6a833138 bb10e440 4592 46 -100 -317 105 -49 -251
+foliage at 6a833138 bb10e440 4592 6 -100 -342 71 -48 -274
+foliage at 6a833138 bb10e440 4592 61 -64 -284 126 -10 -226
+foliage at 6a833138 bb10e440 4592 81 -52 -248 136 -1 -183
+foliage at 6a833138 bb10e440 4592 82 -131 -461 151 -79 -397
+tinted-window 1.00 0.00 shine 1 1.00 30.0 1.000 1.000 1.000 154.5 20.0 1.0 1 at 97f2d384 2390c887 108 -209 43 -95 22 83 279
+tinted-window - - shine - - - - - - - - 2.0 - at 97f2d384 2390c887 1488 -5618 -844 3360 -3954 -432 4478
+tinted-window 1.00 0.00 shine 1 1.00 30.0 1.000 1.000 1.000 179.5 20.0 10.0 1 at 97f2d384 2390c887 26 -6594 30816 -16652 -6548 30963 -16323
+tinted-window - - shine - 10.00 - - - - - - 20.0 - at 97f2d384 2390c887 52 -6777 30816 -16652 -6619 30963 -16323
+hidden at 97f2d384 b9bb200e 26 -7140 52 13990 -6330 704 15893
+tinted-window 2.85 0.44 at 9da6aacb bb10e440 1751 873 746 6218 1356 904 7095
+not-metal at 9da6aacb bb10e440 3429 -57 75 -129 43 184 -73
+not-metal at 9da6aacb ca7226ec 289 -230 42 -107 26 323 301
+cloth 1.00 0.30 model 3eaa5555 dbeccd9c 1214 1014
+tinted-window 1.00 1.00 shine 1 10.00 100.0 0.645 0.957 1.000 360.0 50.0 20.0 1 model 4efb29f6 2390c887 14 19
+tinted-window 1.00 1.00 shine 1 10.00 100.0 0.665 0.953 1.000 360.0 50.0 20.0 1 model 4efb29f6 2390c887 14 20
+tinted-window 1.00 1.00 shine 1 15.00 100.0 0.671 0.977 1.000 90.0 40.0 2.0 1 model 4efb29f6 2390c887 20 40
+tinted-window 1.00 1.00 shine 1 15.00 100.0 0.653 0.970 1.000 90.2 40.0 2.0 1 model 4efb29f6 2390c887 24 62
+tinted-window 1.00 0.00 shine 1 5.00 100.0 0.610 0.939 1.000 0.3 50.0 2.0 1 model 4efb29f6 2390c887 52 60
+tinted-window 0.10 0.00 shine 1 15.00 40.0 0.517 0.958 1.000 250.0 50.0 20.0 1 model 4efb29f6 2390c887 66 108
+not-foliage model 6a833138 1c3953c6 12 24
+not-foliage model 6a833138 1c3953c6 144 400
+not-foliage model 6a833138 1c3953c6 154 300
+not-foliage model 6a833138 1c3953c6 1547 2263
+not-foliage model 6a833138 1c3953c6 1547 3747
+not-foliage model 6a833138 1c3953c6 17656 30383
+not-foliage model 6a833138 1c3953c6 186 358
+not-foliage model 6a833138 1c3953c6 2118 4153
+not-foliage model 6a833138 1c3953c6 2226 4308
+not-foliage model 6a833138 1c3953c6 2368 2820
+not-foliage model 6a833138 1c3953c6 240 480
+not-foliage model 6a833138 1c3953c6 2547 3888
+not-foliage model 6a833138 1c3953c6 29394 50404
+not-foliage model 6a833138 1c3953c6 3118 5987
+cloth 1.00 0.50 model 6a833138 1c3953c6 3216 3760
+cloth 0.70 0.50 model 6a833138 1c3953c6 3408 4875
+not-foliage model 6a833138 1c3953c6 36 72
+not-foliage model 6a833138 1c3953c6 3772 4756
+cloth 1.00 0.50 model 6a833138 1c3953c6 3772 4756
+not-foliage model 6a833138 1c3953c6 3786 8080
+not-foliage model 6a833138 1c3953c6 392 1048
+not-foliage model 6a833138 1c3953c6 482 711
+not-foliage model 6a833138 1c3953c6 5314 9006
+not-foliage model 6a833138 1c3953c6 8 16
+not-foliage model 6a833138 1c3953c6 856 1976
+not-foliage model 6a833138 1c3953c6 90 119
+not-foliage model 6a833138 1c3953c6 9922 17289
+mirror model 6a833138 bb10e440 30 32
+tinted-window 1.00 1.00 model 6a833138 bb10e440 456 650
+foliage model 6a833138 bb10e440 4592 9355
+water model 6a833138 ca7226ec 2348 3326
+cloth 0.70 0.60 model 7620368b 8aba0ecd 780 980
+not-foliage model 803b9d24 1c4c9a9f 4344 3848
+not-foliage model 803b9d24 1c4c9a9f 5871 6339
+not-foliage model 803b9d24 70bb42af 1166 1882
+not-foliage model 803b9d24 70bb42af 1170 2033
+not-foliage model 803b9d24 70bb42af 1425 1360
+not-foliage model 803b9d24 70bb42af 1547 2290
+not-foliage model 803b9d24 70bb42af 2302 1979
+not-foliage model 803b9d24 70bb42af 64 84
+not-foliage model 803b9d24 70bb42af 80 116
+cloth 1.00 - model 97f2d384 0f54e5f9 110 94
+not-foliage model 97f2d384 0f54e5f9 1181 1248
+cloth 1.00 - model 97f2d384 0f54e5f9 220 188
+cloth 0.50 - model 97f2d384 0f54e5f9 388 230
+cloth 0.50 - model 97f2d384 0f54e5f9 618 358
+cloth 1.00 0.50 model 97f2d384 0f54e5f9 618 363
+tinted-window 0.80 0.70 model 97f2d384 2390c887 112 189
+tinted-window 0.10 0.00 shine 1 2.00 40.0 1.000 0.645 0.309 357.7 10.0 10.0 1 model 97f2d384 2390c887 1488 1572
+tinted-window 0.10 0.00 shine 1 1.00 30.0 0.160 0.482 0.728 284.9 17.0 1.0 1 model 97f2d384 2390c887 16 20
+tinted-window 1.00 1.00 shine 1 4.00 30.0 0.691 0.973 1.000 89.6 50.0 1.5 1 model 97f2d384 2390c887 288 576
+tinted-window 8.00 1.00 model 97f2d384 2390c887 352 477
+tinted-window 1.00 1.00 shine 1 10.00 100.0 0.656 0.952 1.000 360.0 50.0 20.0 1 model 97f2d384 2390c887 56 74
+not-foliage model 9da6aacb 1c3953c6 1013 1991
+not-foliage model 9da6aacb 1c3953c6 1079 2175
+not-foliage model 9da6aacb 1c3953c6 108 216
+not-foliage model 9da6aacb 1c3953c6 1106 1522
+not-foliage model 9da6aacb 1c3953c6 1130 2014
+not-foliage model 9da6aacb 1c3953c6 11840 23688
+not-foliage model 9da6aacb 1c3953c6 1244 1678
+cloth 1.00 0.30 model 9da6aacb 1c3953c6 1248 700
+not-foliage model 9da6aacb 1c3953c6 12611 17256
+cloth 0.80 0.80 model 9da6aacb 1c3953c6 12611 17256
+not-foliage model 9da6aacb 1c3953c6 1365 2699
+cloth 1.00 1.00 model 9da6aacb 1c3953c6 1384 1464
+not-foliage model 9da6aacb 1c3953c6 1412 2754
+not-foliage model 9da6aacb 1c3953c6 142 284
+not-foliage model 9da6aacb 1c3953c6 144 288
+not-foliage model 9da6aacb 1c3953c6 144 400
+not-foliage model 9da6aacb 1c3953c6 1449 2927
+not-foliage model 9da6aacb 1c3953c6 1449 2955
+not-foliage model 9da6aacb 1c3953c6 154 300
+not-foliage model 9da6aacb 1c3953c6 1547 2286
+not-foliage model 9da6aacb 1c3953c6 1547 3747
+not-foliage model 9da6aacb 1c3953c6 1561 2967
+not-foliage model 9da6aacb 1c3953c6 1592 2003
+not-foliage model 9da6aacb 1c3953c6 1620 2376
+not-foliage model 9da6aacb 1c3953c6 164 328
+not-foliage model 9da6aacb 1c3953c6 1676 2612
+not-foliage model 9da6aacb 1c3953c6 170 270
+not-foliage model 9da6aacb 1c3953c6 1728 2114
+not-foliage model 9da6aacb 1c3953c6 1734 2878
+not-foliage model 9da6aacb 1c3953c6 186 358
+not-foliage model 9da6aacb 1c3953c6 20120 39374
+not-foliage model 9da6aacb 1c3953c6 2160 3168
+not-foliage model 9da6aacb 1c3953c6 2223 2968
+not-foliage model 9da6aacb 1c3953c6 2226 4308
+not-foliage model 9da6aacb 1c3953c6 23210 16699
+not-foliage model 9da6aacb 1c3953c6 242 308
+not-foliage model 9da6aacb 1c3953c6 2454 4908
+not-foliage model 9da6aacb 1c3953c6 250 500
+not-foliage model 9da6aacb 1c3953c6 2547 3888
+not-foliage model 9da6aacb 1c3953c6 2709 3538
+not-foliage model 9da6aacb 1c3953c6 2740 5480
+not-foliage model 9da6aacb 1c3953c6 27586 47594
+not-foliage model 9da6aacb 1c3953c6 276 358
+glass model 9da6aacb 1c3953c6 28 54
+not-foliage model 9da6aacb 1c3953c6 282 543
+not-foliage model 9da6aacb 1c3953c6 2884 4777
+not-foliage model 9da6aacb 1c3953c6 29394 50390
+not-foliage model 9da6aacb 1c3953c6 3002 6492
+not-foliage model 9da6aacb 1c3953c6 308 385
+not-foliage model 9da6aacb 1c3953c6 310 292
+not-foliage model 9da6aacb 1c3953c6 3118 5987
+not-foliage model 9da6aacb 1c3953c6 316 446
+not-foliage model 9da6aacb 1c3953c6 320 640
+not-foliage model 9da6aacb 1c3953c6 32620 57306
+not-foliage model 9da6aacb 1c3953c6 336 644
+not-foliage model 9da6aacb 1c3953c6 342 666
+not-foliage model 9da6aacb 1c3953c6 3456 4228
+not-foliage model 9da6aacb 1c3953c6 352 702
+not-foliage model 9da6aacb 1c3953c6 392 1048
+cloth 1.00 0.30 model 9da6aacb 1c3953c6 3975 2381
+cloth 1.00 0.30 model 9da6aacb 1c3953c6 3976 2382
+not-foliage model 9da6aacb 1c3953c6 398 503
+not-foliage model 9da6aacb 1c3953c6 423 714
+not-foliage model 9da6aacb 1c3953c6 441 704
+not-foliage model 9da6aacb 1c3953c6 4470 4948
+not-foliage model 9da6aacb 1c3953c6 456 824
+not-foliage model 9da6aacb 1c3953c6 457 927
+not-foliage model 9da6aacb 1c3953c6 4740 5940
+not-foliage model 9da6aacb 1c3953c6 47704 66551
+not-foliage model 9da6aacb 1c3953c6 48 96
+cloth 1.00 0.50 model 9da6aacb 1c3953c6 480 297
+not-foliage model 9da6aacb 1c3953c6 5036 9792
+not-foliage model 9da6aacb 1c3953c6 5036 9810
+not-foliage model 9da6aacb 1c3953c6 5113 9732
+not-foliage model 9da6aacb 1c3953c6 5314 9006
+not-foliage model 9da6aacb 1c3953c6 5541 4554
+not-foliage model 9da6aacb 1c3953c6 595 625
+not-foliage model 9da6aacb 1c3953c6 597 751
+not-foliage model 9da6aacb 1c3953c6 5997 11816
+cloth 1.00 0.50 model 9da6aacb 1c3953c6 600 363
+cloth 1.00 0.30 model 9da6aacb 1c3953c6 613 347
+not-foliage model 9da6aacb 1c3953c6 624 1188
+cloth 1.00 0.50 model 9da6aacb 1c3953c6 624 350
+not-foliage model 9da6aacb 1c3953c6 6298 5429
+cloth 1.00 0.30 model 9da6aacb 1c3953c6 640 396
+not-foliage model 9da6aacb 1c3953c6 664 1333
+not-foliage model 9da6aacb 1c3953c6 69016 111106
+not-foliage model 9da6aacb 1c3953c6 746 1506
+not-foliage model 9da6aacb 1c3953c6 776 1327
+not-foliage model 9da6aacb 1c3953c6 80 180
+not-foliage model 9da6aacb 1c3953c6 8242 14043
+not-foliage model 9da6aacb 1c3953c6 833 1679
+not-foliage model 9da6aacb 1c3953c6 856 1976
+not-foliage model 9da6aacb 1c3953c6 86 146
+not-foliage model 9da6aacb 1c3953c6 8742 6495
+not-foliage model 9da6aacb 1c3953c6 8948 17794
+not-foliage model 9da6aacb 1c3953c6 8957 17728
+not-foliage model 9da6aacb 1c3953c6 913 1763
+not-foliage model 9da6aacb 1c3953c6 926 1664
+not-foliage model 9da6aacb 1c3953c6 9608 19246
+not-foliage model 9da6aacb 1c3953c6 9867 19009
+not-foliage model 9da6aacb 1c3953c6 9922 17289
+not-foliage model 9da6aacb 1c3953c6 994 1512
+not-foliage model 9da6aacb 1c3953c6 995 1255
+not-metal model 9da6aacb bb10e440 1000 1500
+cloth 0.80 0.80 model 9da6aacb bb10e440 10670 15279
+not-metal model 9da6aacb bb10e440 1440 1853
+cloth 1.00 0.50 model 9da6aacb bb10e440 14906 22267
+tinted-window 8.00 0.10 shine 0 2.00 40.0 0.566 0.925 1.000 340.0 6.0 2.0 1 model 9da6aacb bb10e440 1751 2039
+not-metal model 9da6aacb bb10e440 186 338
+glass model 9da6aacb bb10e440 64 128
+not-metal model 9da6aacb bb10e440 6552 11104
+tinted-window 8.00 0.10 shine 1 1.00 40.0 0.689 0.997 0.992 339.5 20.0 2.0 1 model 9da6aacb bb10e440 776 1495
+water model 9da6aacb ca7226ec 2348 3326
+glass model 9da6aacb ca7226ec 32 82
+mirror model 9da6aacb ca7226ec 8 10
+glass model 9da6aacb ca7226ec 85 149
+glass model c6cdba2b 6720ae0d 16 39
+glass model c6cdba2b 6720ae0d 26 30
+not-foliage model c77a0097 70bb42af 1806 1056
+cloth 0.70 0.60 model ecbef4c7 8aba0ecd 2255 2676
+cloth 0.70 0.50 model ecbef4c7 8aba0ecd 780 1091

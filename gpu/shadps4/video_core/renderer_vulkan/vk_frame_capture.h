@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: frame analyzer. Creating the file named by BB_CAPTURE_TRIGGER records the next full
+// frame: every render pass (targets, depth, draw count, shaders, sampled textures) and compute
+// dispatch, in order, plus the buffer that was presented. Input for placing a temporal
+// upscaler (scene color, depth, motion vectors, UI) in Bloodborne's frame.
+
+#pragma once
+
+#include <atomic>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "common/types.h"
+#include "video_core/renderer_vulkan/vk_common.h"
+
+namespace VideoCore {
+struct ImageInfo;
+}
+
+namespace Vulkan {
+
+class Instance;
+class Scheduler;
+
+class FrameCapture {
+public:
+    /// VideoOut thread, per flip: frame boundary, presented buffer, trigger file check.
+    static void OnFlip(VAddr presented_address);
+
+    /// VideoOut: a display buffer the game registered. A pass drawing into one starts a frame
+    /// in the GPU command stream (the flip itself runs a frame behind).
+    static void AddDisplayBuffer(VAddr address);
+    static bool IsDisplayBuffer(VAddr address);
+
+    /// GPU thread: whether passes are being looked at (armed or recording; cheap).
+    static bool Active() {
+        return state.load(std::memory_order_relaxed) != Idle;
+    }
+    /// GPU thread, at every draw/dispatch: starts or ends a recording at frame boundaries.
+    static void Poll();
+
+    static void BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_colors,
+                          const VideoCore::ImageInfo* depth);
+    /// `detail`: more about the draw, printed with a BB_CAPTURE_DRAWS_VS draw.
+    static void Draw(u64 vs_hash, u64 ps_hash, u32 num_indices, u32 num_instances,
+                     std::string_view detail = {});
+    /// Whether draws with this vertex shader keep their buffers (BB_CAPTURE_DRAWS_VS).
+    static bool PerDraw(u64 vs_hash);
+    /// Pixel (x, y) of a target after the last recorded draw: where to copy its 8 bytes (4 of
+    /// B10G11R11, or R16G16B16A16 floats with `half16`), or nothing when it is not followed.
+    /// Only targets of the first target's size are followed. Once the GPU has made the copies,
+    /// the capture's file gets what each draw added to the pixel.
+    struct PixelSlot {
+        vk::Buffer buffer;
+        u64 offset;
+    };
+    static std::optional<PixelSlot> NextPixel(const Instance& instance, Scheduler& scheduler,
+                                              VAddr target, u32 x, u32 y, u32 width, u32 height,
+                                              bool half16);
+    static void Dispatch(u64 cs_hash, u32 x, u32 y, u32 z);
+    static void Sampled(const VideoCore::ImageInfo& info, bool storage);
+    /// Contents of a bound buffer (first 1 KiB), kept for small passes and a pass's first draw.
+    static void Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size);
+    static void Note(const char* text);
+
+private:
+    enum : u32 { Idle, Armed, Recording };
+    static inline std::atomic<u32> state{Idle};
+    static inline std::atomic<u64> flips{0};
+    static inline std::atomic<VAddr> last_presented{0};
+};
+
+} // namespace Vulkan

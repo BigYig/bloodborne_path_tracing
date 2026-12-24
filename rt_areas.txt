@@ -1,0 +1,799 @@
+# bbport: settings per game area (in-game menu: Path tracing; docs/RT_SHADOWS.md,
+# "Per-area settings").
+#
+# One [area N] section per area, N the game's map as AA*100 + BB (2401 = m24_01).
+# [area 0] holds the defaults: the fog's (the menu's Make this area's fog the
+# defaults) and the sun's (Make this sun the defaults), and marks made before the
+# area was known (a sun there serves any area). An area lists only what differs
+# from the defaults: whatever it leaves out takes them.
+# The game rewrites this file when a menu slider is let go; edit it by hand with the
+# game closed. Lines from a # on are comments.
+#
+# [area N]                             the volumetric fog's look here, under the keys
+#   rt_fog_density = 0.015             bbport.ini uses (area 0's values are the
+#                                      defaults, the ini's for keys it lacks):
+#   rt_fog_colour = <r> <g> <b>        density, puff density, height, wind, forward,
+#   ...                                ambient, sun, lamps, colour,
+#                                      smoke_amount, window_beam,
+#                                      shape_fill, mist_height, game,
+#                                      distance; the far haze:
+#                                      far_density, far_start, far_height,
+#                                      far_max, far_sky, far_sun, far_lights,
+#                                      far_colour, far_floor_on, far_floor,
+#                                      far_over_sky; the game's wind: wind_follow;
+#                                      wisps: detail,
+#                                      mist_detail, mist_detail_size,
+#                                      wisp_style, worley, stringy;
+#                                      mist at the mist hint sprites' level:
+#                                      level_density, level_reach,
+#                                      level_height, level_offset,
+#                                      level_wind, level_dense;
+#                                      the glow's share: forward_share;
+#                                      the window beams' dust: beam_dust
+#
+# [area N time T]                      the area at one time of day, T the number of
+#   rt_fog_density = 0.004             the light set the game opened for the map
+#   ...                                (Central Yharnam: 0 in the evening, 2 at
+#                                      night; each map's own numbers). The menu
+#                                      saves here. It lists what differs from
+#                                      [area N], which serves every time of day
+#                                      there. The sun and sky sections take the
+#                                      same "time T"; the lights do not.
+#
+# [area 0]                             the sun's defaults: the disc across and the
+#   sun_size = <degrees>               light x this, for a sun mark that gives neither
+#   sun_brightness = <x>               and a time of day without a mark (0.5 and 1
+#                                      without these).
+#
+# [area N / sun AZ EL]                 path tracing's sun while the game lights the
+#   direction = <azimuth> <elevation>  area from AZ EL (its own light vector: the
+#   size = <degrees>                   area's lighting and time of day; degrees,
+#   brightness = <x>                   azimuth around +y from +x toward +z). Without
+#   position = <x> <y> <z>             one, the game's vector lights. size: the disc
+#   radius = <metres>                  across (without it, area 0's sun_size).
+#   reading = <x> <y> <z> <dx> <dy> <dz>  brightness: the sun's light x this
+#                                      (without it, area 0's sun_brightness).
+#                                      position: where the game draws the disc in the
+#                                      world (the sky has parallax) - the lit sun then
+#                                      follows the camera toward it and direction is
+#                                      the last save's; radius: the disc's size there.
+#                                      reading: a marking spot (the camera and its aim
+#                                      at the disc), one line per spot; two or more far
+#                                      apart place the disc, and they add up over saves.
+#
+# [area N / sky AZ EL]                 the light from the sky for that vector. Without
+#   brightness = <x>                   one, the game's sky. brightness: x Sky light.
+#   horizon = <x>                      horizon, overhead: the sky's light from the
+#   overhead = <x>                     horizon up to straight overhead x these (1: the
+#   colour = <r> <g> <b>               game's sky). colour: the sky light's colour
+#                                      (0-1, brightest channel 1 for the game's level);
+#                                      without it, the colour of the sky the game draws.
+#
+# [area N / lights]                    the lights placed in the area (the menu's Placed
+#   light = <x> <y> <z> intensity <x> reach <m> colour <r> <g> <b>
+#           [offset <x> <y> <z>] at <its mesh>
+#   distant = <x> <y> <z> intensity <x> reach <m> colour <r> <g> <b>
+#           [offset <x> <y> <z>]
+#                                      lights), one per line (shown on two here). light:
+#                                      kept with the mesh it was placed on (its shaders,
+#                                      triangles and box) - it comes and goes with that
+#                                      mesh. distant: a long distance light, a key light
+#                                      for far geometry - always there in its area, and
+#                                      first to a place among the lamps traced. x y z:
+#                                      the placed point (world, metres); the light shines
+#                                      from there plus offset and fades to nothing at
+#                                      reach. [area 0 / lights]: in every area.
+#   ... panel <width> <height> facing <x> <y> <z> [turn <degrees>]  (either kind,
+#                                      before "at") an area light: a lit rectangle
+#                                      (metres) centred where the light shines,
+#                                      lighting only the side its facing vector
+#                                      (world) points to; turn: about that vector
+#                                      (0: the width runs level).
+#   ... panel ... beam <spread>        the rectangle shines as a window light does:
+#                                      straight out of its face within spread degrees,
+#                                      up to reach from it; sharp shadows, and beams
+#                                      in the fog.
+
+[area 0]  # the fog's and the sun's defaults; marks made before the area was known
+rt_fog_density = 0.003
+rt_fog_puff_density = 0.04
+rt_fog_height = 20
+rt_fog_wind = 2
+rt_fog_forward = 0.8
+rt_fog_ambient = 1
+rt_fog_sun = 1
+rt_fog_lamps = 1
+rt_fog_colour = 1 1 1
+rt_fog_smoke_amount = 2
+rt_fog_window_beam = 2
+rt_fog_shape_fill = 9.93
+rt_fog_mist_height = 0.5
+rt_fog_game = 0
+rt_fog_distance = 60
+rt_fog_far_density = 0.01
+rt_fog_far_start = 60
+rt_fog_far_height = 50
+rt_fog_far_max = 1
+rt_fog_far_sky = 1
+rt_fog_far_sun = 1
+rt_fog_far_lights = 1
+rt_fog_far_colour = 0.2832 0.2832 0.2832
+rt_fog_wind_follow = 1
+rt_fog_detail = 0
+rt_fog_wisp_style = 1
+rt_fog_mist_detail = 0.5
+rt_fog_mist_detail_size = 16
+rt_fog_worley = 1
+rt_fog_stringy = 1
+rt_fog_level_density = 0.305
+rt_fog_level_reach = 30
+rt_fog_level_height = 0.7
+rt_fog_level_offset = 0
+rt_fog_level_wind = 1
+rt_fog_level_dense = 3
+rt_fog_forward_share = 0.6
+rt_fog_beam_dust = 0.02
+rt_fog_far_over_sky = 1
+sun_size = 0.5
+sun_brightness = 1
+
+[area 0 / sun -20 40]
+direction = 76.41 16.3
+size = 9.3
+
+[area 0 / sun 107 32]
+direction = 74.4248 15.8938
+reading = -205.3647 -42.7859 83.3195 0.2582 0.2739 0.9265
+
+[area 0 / lights]  # in every area
+light = -100.15 -0.617 143.563  intensity 4.02  reach 6  colour 0.97 0.74 0.5  at 6a833138 1c3953c6 1181 -2009 -28 2869 -1994 1 2888
+light = -109.258 -2.455 141.645  intensity 4.02  reach 6  colour 0.97 0.74 0.5  at 6a833138 1c3953c6 1181 -2198 -65 2817 -2181 -36 2836
+light = -208.249 -58.114 -51.117  intensity 2.01  reach 5  colour 1 0.56 0.36  offset 0 -0.45 0  at 6a833138 1c3953c6 1547 -4166 -1165 -1024 -4162 -1154 -1020
+light = -206.792 -47.207 -43.899  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 1c3953c6 804 -4143 -949 -896 -4121 -927 -874
+light = -206.388 -47.167 -44.639  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 1c3953c6 804 -4143 -949 -896 -4121 -927 -874
+light = -233.873 -47.207 -39.554  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 1c3953c6 804 -4689 -949 -795 -4664 -927 -770
+light = 69.921 -23.514 70.308  intensity 2.01  reach 5  colour 1 0.56 0.36  at 6a833138 1c3953c6 804 1383 -475 1391 1402 -454 1411
+light = -253.416 -12.633 27.465  intensity 8  reach 8  colour 1 0.74 0.47  at 6a833138 bb10e440 16368 -5186 -751 457 -4940 19 668
+light = -252.839 -12.631 28.639  intensity 8  reach 8  colour 1 0.74 0.47  at 6a833138 bb10e440 16368 -5186 -751 457 -4940 19 668
+light = -12.234 15.068 219.053  intensity 3.02  reach 8  colour 0.97 0.64 0.5  at 6a833138 bb10e440 6415 -268 224 4370 -235 302 4397
+light = -152.695 -21.992 30.075  intensity 3.01  reach 7  colour 1 0.56 0.36  offset 0.08 -0.17 0.08  at 6a833138 bb10e440 6415 -3064 -517 574 -3030 -433 604
+light = -157.812 -42.979 -71.756  intensity 1.99  reach 7  colour 1 0.56 0.36  offset 0 0.17 0  at 6a833138 bb10e440 6415 -3159 -927 -1446 -3127 -846 -1415
+light = -157.009 -42.978 -71.945  intensity 1.99  reach 7  colour 1 0.56 0.36  offset 0 0.17 0  at 6a833138 bb10e440 6415 -3159 -927 -1446 -3127 -846 -1415
+light = -159.968 -23.412 24.071  intensity 4  reach 7  colour 1 0.56 0.36  offset 0 0.25 0  at 6a833138 bb10e440 6415 -3209 -536 453 -3176 -453 484
+light = -159.588 -21.903 36.616  intensity 3.99  reach 7  colour 1 0.56 0.36  offset 0 -0.25 0  at 6a833138 bb10e440 6415 -3214 -517 730 -3180 -433 761
+light = -160.878 -22.895 34.045  intensity 4.05  reach 6  colour 1 0.56 0.36  offset 0 -0.25 0  at 6a833138 bb10e440 6415 -3240 -536 678 -3206 -453 709
+light = -201.418 -23.218 -6.334  intensity 1.5  reach 5  colour 1 0.74 0.47  at 6a833138 bb10e440 6415 -4053 -536 -128 -4019 -453 -98
+light = -209.373 -47.2 -53.861  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 bb10e440 6415 -4206 -1008 -1098 -4173 -928 -1070
+light = -208.958 -47.202 -54.606  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 bb10e440 6415 -4206 -1008 -1098 -4173 -928 -1070
+light = -226.517 -47.204 -32.336  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 bb10e440 6415 -4553 -1008 -649 -4520 -928 -619
+light = -231.669 -47.214 -41.028  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 bb10e440 6415 -4644 -1008 -849 -4611 -928 -819
+light = -233.836 -47.209 -38.696  intensity 1  reach 5  colour 1 0.62 0.44  at 6a833138 bb10e440 6415 -4698 -1008 -793 -4666 -928 -764
+light = 65.698 -23.199 69.794  intensity 2.01  reach 5  colour 1 0.56 0.36  at 6a833138 bb10e440 6415 1305 -532 1393 1329 -455 1422
+light = 66.276 -23.508 70.319  intensity 2.01  reach 5  colour 1 0.56 0.36  at 6a833138 bb10e440 6415 1305 -532 1393 1329 -455 1422
+light = 69.314 -23.195 69.818  intensity 2.01  reach 5  colour 1 0.56 0.36  at 6a833138 bb10e440 6415 1378 -532 1393 1402 -455 1422
+light = 69.178 -23.518 62.785  intensity 2.01  reach 5  colour 1 0.56 0.36  at 6a833138 bb10e440 6415 1380 -532 1240 1404 -455 1269
+light = 69.759 -23.527 63.364  intensity 2.01  reach 5  colour 1 0.56 0.36  at 6a833138 bb10e440 6415 1380 -532 1240 1404 -455 1269
+light = 11.008 24.634 246.135  intensity 1  reach 6  colour 1 0.63 0.36  at 6a833138 bb10e440 6415 199 431 4903 232 509 4931
+light = 11.238 24.629 245.354  intensity 1  reach 6  colour 1 0.63 0.36  at 6a833138 bb10e440 6415 199 431 4903 232 509 4931
+light = 2.173 19.254 225.666  intensity 3.02  reach 8  colour 0.97 0.64 0.5  at 6a833138 bb10e440 6415 32 312 4486 64 390 4515
+light = 4.75 18.638 233.441  intensity 3.02  reach 8  colour 0.97 0.64 0.5  offset -0.06 0.19 0  at 6a833138 bb10e440 6415 69 308 4666 102 385 4693
+light = -62.231 3.806 175.038  intensity 1.5  reach 6  colour 0.97 0.64 0.5  at 6a833138 bb10e440 8432 -1251 -6 3497 -1228 108 3536
+light = -61.531 3.819 176.594  intensity 1.5  reach 6  colour 0.97 0.64 0.5  at 6a833138 bb10e440 8432 -1251 -6 3497 -1228 108 3536
+light = -94.245 0.55 134.981  intensity 1  reach 5.5  colour 0.97 0.74 0.5  at 6a833138 bb10e440 8432 -1891 -69 2690 -1848 45 2707
+light = -92.726 0.514 135.031  intensity 1  reach 4  colour 0.97 0.74 0.5  at 6a833138 bb10e440 8432 -1891 -69 2690 -1848 45 2707
+light = -201.3 -30.902 -45.498  intensity 1.99  reach 9  colour 0.99 0.7 0.39  offset 0 0.25 0  at 6a833138 bb10e440 8432 -4029 -694 -936 -3999 -580 -905
+light = -200.13 -30.893 -46.689  intensity 1.99  reach 9  colour 0.99 0.7 0.39  offset 0 0.29 0  at 6a833138 bb10e440 8432 -4029 -694 -936 -3999 -580 -905
+light = -207.955 -33.431 8.484  intensity 1.99  reach 6  colour 1 0.56 0.36  offset -0.08 0 0.08  at 6a833138 bb10e440 8432 -4165 -749 169 -4135 -636 199
+light = -206.764 -33.461 9.668  intensity 2.02  reach 6  colour 1 0.56 0.36  offset -0.08 0 0.16  at 6a833138 bb10e440 8432 -4165 -749 169 -4135 -636 199
+light = -232.505 -33.383 64.323  intensity 1.99  reach 5  colour 1 0.56 0.36  offset -0.08 0 0.08  at 6a833138 bb10e440 8432 -4657 -749 1285 -4632 -635 1322
+light = -231.666 -33.386 65.785  intensity 1.99  reach 5  colour 1 0.56 0.36  offset -0.08 0 0.16  at 6a833138 bb10e440 8432 -4657 -749 1285 -4632 -635 1322
+light = -48.815 18.697 188.655  intensity 7.25  reach 9  colour 1 0.66 0.42  offset 0 -2.65 0  at 7620368b 8aba0ecd 19422 -1074 237 3676 -880 543 3870
+light = 22.789 21.74 174.962  intensity 11.96  reach 11.5  colour 1 0.7 0.56  offset 0 -4.05 0  at 7620368b 8aba0ecd 19422 336 263 3379 576 648 3619
+light = -60.719 68.882 286.002  intensity 20.16  reach 23.9  colour 1 0.37 0.15  offset 3.55 -2.73 -1.49  at 7620368b 8aba0ecd 232 -1263 1215 5560 -1017 1389 5827
+light = -62.01 58.187 287.082  intensity 12.51  reach 11.5  colour 1 0.37 0.15  offset 5.7 -2.94 -5.88  at 7620368b 8aba0ecd 296 -1288 976 5490 -926 1168 5867
+light = -88.001 0.839 144.703  intensity 4.25  reach 5.5  colour 1 0.78 0.47  at 7620368b 8aba0ecd 33728 -2040 -113 2825 -1667 958 3232
+light = -204.615 -57.961 -47.366  intensity 2.01  reach 5  colour 1 0.56 0.36  at 7620368b 8aba0ecd 6728 -4211 -1238 -1123 -4042 -1018 -866
+light = -285.381 -1.879 58.104  intensity 8  reach 8  colour 1 0.74 0.47  at 7620368b 8aba0ecd 6831 -5772 -695 1044 -5563 60 1252
+light = -284.192 -1.697 59.438  intensity 8  reach 8  colour 1 0.74 0.47  at 7620368b 8aba0ecd 6831 -5772 -695 1044 -5563 60 1252
+light = -282.556 -2.255 55.424  intensity 8  reach 8  colour 1 0.74 0.47  at 7620368b 8aba0ecd 6831 -5772 -695 1044 -5563 60 1252
+light = -185.855 -36.478 73.686  intensity 4.46  reach 5.5  colour 1 0.56 0.36  at 97f2d384 0f54e5f9 1181 -3729 -746 1464 -3712 -716 1482
+light = -216.776 -57.607 -49.806  intensity 2.01  reach 5  colour 1 0.56 0.36  offset -0.09 0 -0.08  at 97f2d384 0f54e5f9 1547 -4336 -1154 -998 -4333 -1145 -995
+light = 74.308 38.197 352.772  intensity 1.2  reach 4  colour 1 0.58 0.39  at 97f2d384 f7422e74 9714 1396 735 6992 1640 911 7182
+light = 74.513 38.897 354.741  intensity 2  reach 4  colour 1 0.58 0.39  at 97f2d384 f7422e74 9714 1396 735 6992 1640 911 7182
+light = 75.951 38.214 353.036  intensity 0.5  reach 6  colour 1 0.58 0.39  at 97f2d384 f7422e74 9714 1396 735 6992 1640 911 7182
+light = 76.557 38.879 353.574  intensity 2  reach 4  colour 1 0.58 0.39  at 97f2d384 f7422e74 9714 1396 735 6992 1640 911 7182
+light = 76.639 41.965 354.308  intensity 0.75  reach 4  colour 1 0.58 0.39  at 97f2d384 f7422e74 9714 1396 735 6992 1640 911 7182
+light = -129.004 -7.811 155.358  intensity 0.5  reach 3  colour 0.97 0.5 0.5  at 9da6aacb 1c3953c6 404 -2585 -160 3106 -2579 -149 3111
+light = -104.571 -26.109 94.596  intensity 1  reach 2  colour 1 0.78 0.47  at 9da6aacb bb10e440 11026 -2377 -537 1524 -2007 -480 2048
+light = -106.781 -24.069 97.418  intensity 1  reach 2  colour 1 0.78 0.47  at 9da6aacb bb10e440 11534 -2376 -539 1524 -2003 -429 2056
+light = -106.462 -24.57 97.108  intensity 1  reach 2  colour 1 0.78 0.47  at 9da6aacb bb10e440 11534 -2376 -539 1524 -2003 -429 2056
+light = -174.832 -15.374 -134.059  intensity 4.01  reach 11.5  colour 1 0.56 0.36  offset 0 -4.05 0  at 9da6aacb bb10e440 1996 -4217 -1088 -2764 -3375 199 -1874
+light = -174.544 -25.56 -132.529  intensity 4.01  reach 11.5  colour 1 0.56 0.36  offset 0 -3.22 0  at 9da6aacb bb10e440 1996 -4217 -1088 -2764 -3375 199 -1874
+light = 75.64 40.595 354.229  intensity 0.5  reach 2  colour 1 0.58 0.39  at 9da6aacb bb10e440 4972 1508 811 7077 1547 825 7113
+light = 76.46 47.267 356.897  intensity 3.99  reach 4.8  colour 1 0.58 0.39  offset 0 0 -0.66  at 9da6aacb bb10e440 5554 1526 898 7129 1585 1018 7175
+light = -32.616 -37.826 83.525  intensity 1.2  reach 8  colour 1 0.56 0.36  at 9da6aacb bb10e440 6415 -657 -820 1649 -624 -740 1677
+light = -124.896 -9.747 145.155  intensity 0.5  reach 3  colour 0.97 0.5 0.5  at 9da6aacb bb10e440 643 -2498 -198 2900 -2494 -189 2904
+light = -94.267 0.557 135.028  intensity 1.4  reach 5.5  colour 1 0.78 0.47  at 9da6aacb bb10e440 8432 -1891 -69 2690 -1848 45 2707
+light = -92.636 0.624 134.823  intensity 1.4  reach 5.5  colour 1 0.78 0.47  at 9da6aacb bb10e440 8432 -1891 -69 2690 -1848 45 2707
+light = -22.396 -6.351 123.393  intensity 2.01  reach 6  colour 1 0.56 0.36  at 9da6aacb bb10e440 8432 -453 -223 2464 -431 -110 2503
+light = -21.639 -7.143 125.041  intensity 2.01  reach 6  colour 1 0.56 0.36  at 9da6aacb bb10e440 8432 -453 -223 2464 -431 -110 2503
+light = -132.05 -6.624 156.195  intensity 3.54  reach 8  colour 0.97 0.64 0.5  at c829ee58 dbb222eb 1584 -2684 -190 3085 -2589 -87 3187
+
+[area 2100]  # m21_00
+rt_fog_density = 0.003
+rt_fog_puff_density = 1
+rt_fog_lamps = 1
+rt_fog_smoke_amount = 0.2
+rt_fog_shape_fill = 1
+rt_fog_mist_height = 0.5
+rt_fog_game = 1
+rt_fog_wind_follow = 0.5
+rt_fog_detail = 0.5
+rt_fog_mist_detail = 0.6
+rt_fog_mist_detail_size = 16
+rt_fog_level_density = 0.2215
+rt_fog_level_reach = 64
+rt_fog_level_height = 0.41
+rt_fog_level_wind = 2
+rt_fog_far_floor = -75.5999
+
+[area 2100 / sun -28 38]
+direction = -16.6462 26.6042
+brightness = 0.5
+position = 555.0985 376.5471 -213.5648
+radius = 37.7244
+reading = -76.479 -50.9533 23.1488 0.7913 0.5342 -0.2973
+reading = -240.854 -39.5474 24.4186 0.8563 0.4488 -0.2554
+
+[area 2100 / sun 111 24]
+direction = 106.7 24.66
+size = 5.97
+brightness = 0.5
+
+[area 2100 / sky 111 24]
+brightness = 0.7
+horizon = 1
+overhead = 0.5
+
+[area 2100 time 0]  # m21_00, the game's light set 0
+rt_fog_ambient = 1
+rt_fog_window_beam = 2
+rt_fog_game = 0
+rt_fog_distance = 60
+rt_fog_far_density = 0.02
+rt_fog_far_start = 60
+rt_fog_far_height = 25
+rt_fog_far_max = 1
+rt_fog_far_sky = 1
+rt_fog_far_sun = 1
+rt_fog_far_colour = 1 1 1
+rt_fog_wind_follow = 1
+rt_fog_detail = 0
+rt_fog_mist_detail = 0.5
+rt_fog_mist_detail_size = 7
+rt_fog_worley = 1
+rt_fog_level_density = 0.35
+rt_fog_level_reach = 12
+rt_fog_level_offset = 0
+rt_fog_level_dense = 3
+rt_fog_forward_share = 0.5
+rt_fog_beam_dust = 0.03
+rt_fog_far_floor_on = 1
+
+[area 2100 time 1]  # m21_00, the game's light set 1
+rt_fog_density = 0.0015
+rt_fog_game = 0
+rt_fog_far_density = 0.02
+rt_fog_far_height = 20
+rt_fog_far_colour = 0.6329 0.6275 0.6275
+rt_fog_wind_follow = 1
+rt_fog_level_reach = 16
+rt_fog_far_floor_on = 1
+
+[area 2100 time 1 / sun 111 24]
+direction = 107.3341 24.9264
+size = 11.9
+brightness = 0.5
+reading = -9.7734 -5.7974 -21.9649 -0.2702 0.4215 0.8657
+
+[area 2200]  # m22_00
+rt_fog_far_floor = -20
+
+[area 2200 / lights]
+light = -197.7173 -15.3899 485.325  intensity 1.89  reach 15  colour 1 0.56 0.36  offset 0 -3.97 0  at 6a833138 bb10e440 8133 -4155 -545 9593 -3933 -266 9753
+light = -340.8281 21.8824 721.3974  intensity 6  reach 30  colour 0.7659 0.9756 1  offset -3.04 1.98 0  panel 6 10  facing 0.5355 -0.8435 -0.0405  turn 2  beam 2  at 87724f59 6b45aeff 12509 -6994 284 13996 -6598 557 14611
+light = -339.0055 27.0374 726.7852  intensity 6  reach 30  colour 0.7659 0.9756 1  offset -1.3 1.05 0  panel 6 10  facing 0.461 -0.8837 0.0806  turn -6  beam 2  at 97f2d384 b9bb200e 26 -7140 52 13990 -6330 704 15893
+light = -345.8248 18.2617 706.4156  intensity 6  reach 30  colour 0.7659 0.9756 1  offset -2.54 0.37 1.55  panel 6 10  facing 0.577 -0.8165 -0.0186  beam 2  at 9da6aacb bb10e440 723 -6991 293 14018 -6857 425 14299
+
+[area 2200 time 1]  # m22_00, the game's light set 1
+rt_fog_far_start = 50
+rt_fog_far_height = 5
+rt_fog_far_colour = 0.0694 0.0694 0.0694
+rt_fog_detail = 0.2
+rt_fog_level_reach = 24
+rt_fog_level_height = 0.6
+rt_fog_level_dense = 2
+rt_fog_forward_share = 0.5
+rt_fog_far_floor_on = 1
+
+[area 2200 time 1 / sun 26 34]
+direction = 20.1617 25.6004
+brightness = 0.4
+position = 984.8915 642.3112 1137.5347
+radius = 89.6039
+reading = -82.81 -1.0067 412.4856 0.7415 0.4458 0.5014
+reading = -176.1955 -4.1721 488.7618 0.7834 0.4381 0.4408
+reading = -294.7609 -10.8287 667.6848 0.8466 0.4321 0.3108
+
+[area 2200 time 1 / sky 26 34]
+brightness = 0.4
+horizon = 1
+overhead = 1
+
+[area 2300]  # m23_00
+
+[area 2300 / sky 150 22]
+brightness = 0.3
+horizon = 0.7
+overhead = 0.5
+
+[area 2400]  # m24_00
+rt_fog_density = 0.0023
+rt_fog_puff_density = 0.04
+rt_fog_height = 20
+rt_fog_wind = 2
+rt_fog_forward = 0.4
+rt_fog_ambient = 1
+rt_fog_sun = 1
+rt_fog_lamps = 1
+rt_fog_window_beam = 25
+rt_fog_shape_fill = 9.93
+rt_fog_mist_height = 0.5
+rt_fog_game = 1
+rt_fog_wind_follow = 1.01
+rt_fog_detail = 0.5
+rt_fog_wisp_style = 1
+rt_fog_mist_detail = 0.7
+rt_fog_mist_detail_size = 16
+rt_fog_worley = 1
+rt_fog_stringy = 1
+rt_fog_level_density = 0.305
+rt_fog_level_reach = 64
+rt_fog_level_height = 0.25
+rt_fog_far_floor = -100
+
+[area 2400 / sun -35 41]
+direction = -70.2831 19.9803
+brightness = 0.6
+position = 346.7253 348.2856 -592.7553
+radius = 32.8072
+reading = -32.5948 1.0952 168.4385 0.4123 0.3793 -0.8283
+reading = -64.6685 -17.6358 55.4135 0.4836 0.4305 -0.7621
+reading = 44.6303 22.7224 250.1821 0.3178 0.3403 -0.885
+
+[area 2400 / sky -35 41]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.112 0.203 0.332
+
+[area 2400 time 1]  # m24_00, the game's light set 1
+rt_fog_density = 0.003
+rt_fog_forward = 0.8
+rt_fog_window_beam = 2
+rt_fog_game = 0
+rt_fog_far_density = 0.01
+rt_fog_far_start = 60
+rt_fog_far_height = 50
+rt_fog_far_max = 1
+rt_fog_far_sky = 1
+rt_fog_far_sun = 1
+rt_fog_far_colour = 0.2832 0.2832 0.2832
+rt_fog_wind_follow = 1
+rt_fog_detail = 0
+rt_fog_mist_detail = 0.5
+rt_fog_worley = 1
+rt_fog_level_reach = 30
+rt_fog_level_height = 0.7
+rt_fog_level_offset = 0
+rt_fog_level_dense = 3
+rt_fog_forward_share = 0.6
+rt_fog_beam_dust = 0.02
+rt_fog_far_floor_on = 1
+
+[area 2400 time 1 / sun 26 34]
+direction = 35.3591 26.1237
+size = 6.92
+brightness = 0.7
+reading = -70.3173 11.3441 392.728 0.7322 0.4403 0.5196
+
+[area 2400 time 1 / sky 26 34]
+brightness = 0.8
+horizon = 1
+overhead = 1
+colour = 0.2229 0.2964 0.4017
+
+[area 2401]  # m24_01
+rt_fog_far_floor = -90.8889
+
+[area 2401 / sun -43 53]
+direction = -12.0831 44.5185
+brightness = 0.2
+position = -28.841 97.4113 203.4763
+radius = 19.5488
+reading = -190.6909 -57.0559 200.0939 0.7242 0.6894 0.0146
+reading = -201.4486 -76.165 240.4268 0.6965 0.702 -0.1488
+
+[area 2401 / sky -43 53]
+brightness = 0.5
+horizon = 1
+overhead = 1
+colour = 0.3168 0.3972 0.5097
+
+[area 2401 / sky -35 41]
+brightness = 0.7
+horizon = 0.5
+overhead = 1
+
+[area 2401 / sky -28 38]
+brightness = 1
+horizon = 1.1
+overhead = 0.75
+colour = 0.2461 0.3462 0.4865
+
+[area 2401 / sky 107 32]
+brightness = 0.4
+horizon = 2.5
+overhead = 1
+colour = 0.567 0.747 0.992
+
+[area 2401 / sky 179 32]
+brightness = 1
+horizon = 0.65
+overhead = 0.6
+colour = 0.378 0.637 1
+
+[area 2401 / lights]
+distant = 10.0705 75.2161 237.0966  intensity 3.5  reach 30  colour 0.1908 0.498 0.6837  offset -0.2 -2.1 -3
+light = -105.4528 -51.7341 -10.5703  intensity 2.01  reach 8  colour 1 0.56 0.36  offset 0 0.33 0  at 6a833138 bb10e440 6415 -2131 -1104 -213 -2097 -1020 -182
+light = -105.4478 -51.7336 -9.6762  intensity 2.01  reach 8  colour 1 0.56 0.36  offset 0 0.17 0  at 6a833138 bb10e440 6415 -2131 -1104 -213 -2097 -1020 -182
+light = -169.0898 -23.3583 14.0448  intensity 4  reach 7  colour 1 0.56 0.36  offset 0 0.17 0  at 6a833138 bb10e440 6415 -3392 -536 270 -3359 -453 300
+light = -175.925 -23.3521 19.4865  intensity 4  reach 7  colour 1 0.56 0.36  offset 0.08 0.17 0  at 6a833138 bb10e440 6415 -3527 -536 387 -3501 -453 418
+light = -8.567 -7.4433 126.2438  intensity 2.01  reach 5  colour 1 0.56 0.36  offset 0 0.29 0  at 6a833138 bb10e440 8432 -175 -223 2508 -136 -110 2530
+light = -7.034 -7.4259 125.541  intensity 2.01  reach 5  colour 1 0.56 0.36  offset 0 0.33 0  at 6a833138 bb10e440 8432 -175 -223 2508 -136 -110 2530
+light = -174.7247 -40.2354 60.3792  intensity 2  reach 4  colour 1 0.56 0.36  offset 0 0.29 0  at 6a833138 bb10e440 8432 -3497 -880 1203 -3467 -766 1234
+light = -173.5474 -40.2421 61.564  intensity 2.01  reach 4  colour 1 0.56 0.36  offset 0 0.33 0  at 6a833138 bb10e440 8432 -3497 -880 1203 -3467 -766 1234
+light = -236.3771 -35.8672 59.1614  intensity 2  reach 6  colour 1 0.5027 0.0734  at 9da6aacb bb10e440 13398 -4752 -733 1159 -4720 -688 1200
+light = -195.6669 -40.2614 82.4946  intensity 2  reach 5  colour 1 0.56 0.36  offset 0 0.33 0  at 9da6aacb bb10e440 8432 -3918 -880 1646 -3896 -766 1685
+light = -194.9543 -40.2515 84.0056  intensity 2  reach 5  colour 1 0.56 0.36  offset 0 0.33 0  at 9da6aacb bb10e440 8432 -3918 -880 1646 -3896 -766 1685
+light = -35.0112 -21.1854 88.1871  intensity 2  reach 30  colour 0.4138 0.4168 0.417  offset 0 -4.22 0  panel 20 20  facing 0 -1 0  turn 42  at c829ee58 dbb222eb 1509 -1375 -569 1076 -201 -284 2255
+
+[area 2401 time 0]  # m24_01, the game's light set 0
+rt_fog_density = 0.002
+rt_fog_height = 20
+rt_fog_forward = 0.8
+rt_fog_ambient = 1
+rt_fog_window_beam = 2
+rt_fog_game = 0
+rt_fog_distance = 70
+rt_fog_far_density = 0.0462
+rt_fog_far_start = 70
+rt_fog_far_height = 2
+rt_fog_far_max = 0.5
+rt_fog_far_sky = 0.3
+rt_fog_far_colour = 1 1 1
+rt_fog_detail = 0.5
+rt_fog_level_density = 0.3
+rt_fog_level_reach = 30
+rt_fog_level_height = 0.4
+
+[area 2401 time 0 / sun 107 32]
+direction = 73.1184 13.742
+brightness = 1
+position = -50.075 115.7028 632.5108
+radius = 45.8647
+reading = -204.0049 -42.7793 83.2199 0.2608 0.2698 0.9269
+reading = -237.3553 -29.9751 69.1398 0.3042 0.2367 0.9227
+reading = -222.5719 -29.5619 64.1014 0.2835 0.2371 0.9292
+
+[area 2401 time 3]  # m24_01, the game's light set 3
+rt_fog_density = 0.0015
+rt_fog_far_density = 0.0116
+rt_fog_far_start = 50
+rt_fog_far_height = 60
+rt_fog_far_max = 0.6016
+rt_fog_detail = 0.5
+rt_fog_far_floor_on = 1
+
+[area 2401 time 3 / sun -28 40]
+direction = -28.9285 25.1227
+size = 9.19
+brightness = 0.5
+reading = -223.9407 -36.5324 182.0917 0.7924 0.4246 -0.438
+
+[area 2401 time 3 / sun -20 40]
+direction = -32.0807 23.4398
+size = 9.3
+brightness = 1
+reading = -230.6349 -24.1496 227.4314 0.7774 0.3978 -0.4873
+
+[area 2401 time 3 / sky -28 40]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.2062 0.1836 0.2861
+
+[area 2401 time 3 / sky -20 40]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.1823 0.1803 0.2861
+
+[area 2500]  # m25_00
+rt_fog_far_floor = -25.842
+
+[area 2500 time 0]  # m25_00, the game's light set 0
+rt_fog_density = 0.0015
+rt_fog_game = 0
+rt_fog_far_density = 0.02
+rt_fog_far_start = 50
+rt_fog_far_height = 30
+rt_fog_far_colour = 0.4104 0.4033 0.4033
+rt_fog_detail = 0.2
+rt_fog_level_density = 0.3
+rt_fog_forward_share = 0.5
+rt_fog_far_floor_on = 1
+
+[area 2500 time 0 / sun -43 24]
+direction = -51.2283 35.2242
+brightness = 0.3
+position = 671.0679 680.7431 -903.7133
+radius = 55.3616
+reading = -19.9658 31.0022 -113.2413 0.5594 0.5258 -0.6408
+reading = -8.9891 33.9731 -183.8517 0.5734 0.549 -0.608
+reading = 111.5563 49.8997 -207.1159 0.5116 0.5768 -0.6369
+
+[area 2500 time 0 / sky -43 24]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.105 0.1291 0.2052
+
+[area 2600]  # m26_00
+rt_fog_far_floor = 890
+
+[area 2600 / lights]
+light = 67.2881 1103.1666 -38.337  intensity 15  reach 5  colour 0.7341 0.8709 1  offset -0.43 3.22 0  panel 1 1  facing -0.4472 -0.8944 0  at 9da6aacb bb10e440 28320 1228 22058 -918 1654 22065 -597
+
+[area 2600 time 0]  # m26_00, the game's light set 0
+rt_fog_far_density = 0.04
+rt_fog_far_height = 20
+rt_fog_far_colour = 0.7312 0.7312 0.7312
+rt_fog_detail = 0.5
+rt_fog_level_density = 0.3
+rt_fog_far_floor_on = 1
+
+[area 2600 time 0 / sun 34 33]
+direction = 5.5953 8.7951
+brightness = 0.2
+position = 685.4136 1149.9736 62.7678
+radius = 98.6245
+reading = 123.9697 1020.0894 72.6444 0.9743 0.2247 -0.0183
+reading = 135.2966 1064.4521 8.8742 0.9835 0.1529 0.0964
+
+[area 2600 time 0 / sky 34 33]
+brightness = 0.4
+horizon = 1
+overhead = 1
+colour = 0.1707 0.2384 0.3092
+
+[area 2700]  # m27_00
+rt_fog_far_floor = -93.9438
+
+[area 2700 / lights]
+light = -274.005 -86.3161 130.9409  intensity 5  reach 60  colour 0.8113 0.9884 0.97  offset -3.41 5.4 2.36  panel 15 15  facing 0.3366 -0.9349 0.1122  beam 1  at 9da6aacb bb10e440 14046 -5751 -1931 1827 -4923 -1627 2893
+light = -265.8188 -85.3021 124.2142  intensity 5  reach 60  colour 0.8113 0.9884 0.97  offset 1.49 0.62 0  panel 10 10  facing 0.181 -0.9454 0.271  beam 1  at 9da6aacb bb10e440 14046 -5751 -1931 1827 -4923 -1627 2893
+
+[area 2700 time 0]  # m27_00, the game's light set 0
+rt_fog_density = 0.0045
+rt_fog_forward = 0.35
+rt_fog_ambient = 1
+rt_fog_game = 0
+rt_fog_distance = 60
+rt_fog_far_density = 0.008
+rt_fog_far_start = 50
+rt_fog_far_height = 60
+rt_fog_far_max = 1
+rt_fog_far_sky = 0.5
+rt_fog_far_sun = 0.5
+rt_fog_far_colour = 0.2861 0.2861 0.2861
+rt_fog_wind_follow = 1
+rt_fog_detail = 0.5
+rt_fog_wisp_style = 2
+rt_fog_mist_detail = 0.5
+rt_fog_worley = 1
+rt_fog_stringy = 1
+rt_fog_level_density = 0.3
+rt_fog_level_height = 0.9
+rt_fog_level_offset = 0
+rt_fog_level_dense = 3
+rt_fog_far_floor_on = 1
+
+[area 2700 time 0 / sky -43 53]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.1532 0.1893 0.2399
+
+[area 2800]  # m28_00
+rt_fog_far_floor = -114.699
+
+[area 2800 time 2]  # m28_00, the game's light set 2
+rt_fog_density = 0.002
+rt_fog_height = 20
+rt_fog_game = 0
+rt_fog_distance = 60
+rt_fog_far_density = 0.0116
+rt_fog_far_start = 50
+rt_fog_far_max = 0.4006
+rt_fog_far_colour = 0.2197 0.2184 0.2184
+rt_fog_detail = 0.5
+rt_fog_level_density = 0.3
+rt_fog_level_reach = 16
+rt_fog_far_floor_on = 1
+
+[area 2800 time 2 / sun -43 27]
+direction = -50.2607 27.077
+brightness = 0.3
+position = 613.0986 167.0265 -439.6634
+radius = 89.7353
+reading = 255.9056 -50.7963 56.5278 0.5511 0.3352 -0.7641
+reading = 274.9513 -103.3771 -32.9306 0.5692 0.4552 -0.6847
+
+[area 2800 time 2 / sky -43 27]
+brightness = 1
+horizon = 0.4
+overhead = 1
+colour = 0.2032 0.1883 0.2948
+
+[area 3200]  # m32_00
+rt_fog_far_floor = -200
+
+[area 3200 time 0]  # m32_00, the game's light set 0
+rt_fog_density = 0.003
+rt_fog_forward = 0.8
+rt_fog_far_density = 0.015
+rt_fog_far_start = 50
+rt_fog_far_height = 15
+rt_fog_far_max = 0.841
+rt_fog_far_floor_on = 1
+
+[area 3200 time 0 / sun -126 30]
+direction = -165.9669 11.3894
+brightness = 0.2
+position = -1239.3009 -19.9702 165.3042
+radius = 82.3258
+reading = -477.4913 -173.4944 383.075 -0.9463 0.1851 -0.2649
+reading = -449.2948 -184.0066 362.759 -0.9511 0.1975 -0.2377
+
+[area 3200 time 0 / sky -126 30]
+brightness = 0.3
+horizon = 1
+overhead = 1
+colour = 0.5095 0.6515 0.7977
+
+[area 3400]  # m34_00
+
+[area 3400 / lights]
+light = -500.3313 1505.5854 -488.0377  intensity 0.4  reach 30  colour 1 0.7337 0.6127  offset 1.62 -4.15 0  panel 1 8.18  facing 0.8679 -0.009 -0.4967  at 7620368b 8aba0ecd 41128 -10130 29780 -9865 -9916 30135 -9600
+
+[area 3400 time 0]  # m34_00, the game's light set 0
+rt_fog_density = 0.0008
+rt_fog_puff_density = 1.5
+rt_fog_shape_fill = 0.19
+rt_fog_mist_height = 2.51
+rt_fog_game = 0
+rt_fog_distance = 60
+rt_fog_far_density = 0.0069
+rt_fog_far_start = 60
+rt_fog_far_max = 0.23
+rt_fog_detail = 1
+rt_fog_wisp_style = 1
+rt_fog_worley = 1
+rt_fog_level_density = 0.25
+rt_fog_level_reach = 20
+rt_fog_level_height = 0.4
+
+[area 3400 time 0 / sun -151 29]
+direction = -107.0718 22.1998
+size = 10.11
+reading = -427.4797 1531.829 -564.3987 -0.2505 0.3107 -0.9169
+reading = -514.3712 1490.3848 -475.518 0.0778 0.3446 -0.9355
+reading = -366.6664 1499.7094 -602.0956 -0.2718 0.3778 -0.8851
+
+[area 3400 time 0 / sky -151 29]
+brightness = 1
+horizon = 1.5
+overhead = 1
+
+[area 3500]  # m35_00
+rt_fog_far_floor = 1428.3203
+
+[area 3500 / lights]
+light = -476.9843 1606.1544 -824.4655  intensity 2  reach 20  colour 0.8142 0.9703 0.9884  offset -6.57 -0.87 0  panel 2.84 20  facing 0.3214 -0.9469 0  at 97f2d384 b9bb200e 11690 -9731 32120 -16704 -9337 32263 -16272
+light = -500.3665 1606.0117 -824.3397  intensity 10  reach 40  colour 0.6821 0.9945 1  offset -6 0.31 0  panel 15 15  facing 0.9879 -0.155 0.0031  beam 1  at 97f2d384 b9bb200e 21253 -10139 31950 -16657 -10008 32288 -16318
+
+[area 3500 time 0]  # m35_00, the game's light set 0
+rt_fog_density = 0.0015
+rt_fog_puff_density = 0.05
+rt_fog_height = 20
+rt_fog_forward = 0.8
+rt_fog_ambient = 1
+rt_fog_sun = 1
+rt_fog_lamps = 1
+rt_fog_window_beam = 2
+rt_fog_shape_fill = 1
+rt_fog_mist_height = 2
+rt_fog_game = 0
+rt_fog_distance = 70
+rt_fog_far_density = 0.03
+rt_fog_far_start = 60
+rt_fog_far_height = 20
+rt_fog_far_max = 1
+rt_fog_far_sky = 0.3
+rt_fog_far_sun = 1
+rt_fog_far_colour = 1 1 1
+rt_fog_detail = 0.2
+rt_fog_wisp_style = 1
+rt_fog_mist_detail = 0.5
+rt_fog_worley = 1
+rt_fog_level_density = 0.3
+rt_fog_level_reach = 30
+rt_fog_level_height = 1
+rt_fog_level_offset = 0
+rt_fog_level_dense = 3
+rt_fog_forward_share = 0
+rt_fog_beam_dust = 0.02
+rt_fog_far_floor_on = 1
+
+[area 3500 time 0 / sun -132 34]
+direction = -132 34
+brightness = 0.5
+
+[area 3500 time 0 / sky -132 34]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.9606 1 0.948
+
+[area 3600]  # m36_00
+rt_fog_far_floor = 1576.3248
+
+[area 3600 time 0]  # m36_00, the game's light set 0
+rt_fog_density = 0.006
+rt_fog_height = 20
+rt_fog_forward = 0.8
+rt_fog_game = 0
+rt_fog_distance = 70
+rt_fog_far_density = 0.0347
+rt_fog_far_start = 30
+rt_fog_far_height = 20
+rt_fog_far_max = 0.6
+rt_fog_far_sky = 1
+rt_fog_far_sun = 1
+rt_fog_far_lights = 1
+rt_fog_far_colour = 0.2746 0.2746 0.2746
+rt_fog_detail = 0.5
+rt_fog_far_floor_on = 1
+rt_fog_far_over_sky = 0
+
+[area 3600 time 0 / sun -155 30]
+direction = -88.5 14.2464
+size = 9.92
+brightness = 0.02
+
+[area 3600 time 0 / sky -155 30]
+brightness = 1
+horizon = 1
+overhead = 1
+colour = 0.6478 0.7343 0.8121

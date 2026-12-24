@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copy a game texture to the albedo array used at ray hits. Resample it to the selected
+// level's size. The source view reads what the game's pixel shader reads (linear values; sRGB
+// textures are decoded by their view). The array is written through a UNORM view, so the values
+// are sRGB-encoded here and the RT passes sample them back through an sRGB view.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D source;
+layout(binding = 1, rgba8) uniform writeonly image2DArray target;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint size; // the level's width and height
+    float lod; // source level matching it
+};
+
+vec3 Encode(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(size) || pixel.y >= int(size)) {
+        return;
+    }
+    const vec2 uv = (vec2(pixel) + 0.5) / float(size);
+    const vec4 c = textureLod(source, uv, lod);
+    imageStore(target, ivec3(pixel, layer), vec4(Encode(c.rgb), c.a));
+}

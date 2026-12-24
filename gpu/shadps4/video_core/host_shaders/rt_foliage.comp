@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: opaque foliage votes and the mesh under the cursor (docs/RT_SHADOWS.md, "Foliage that
+// lets light through", "Mesh marks", "Leaves in path tracing"). Leaf geometry drawn with an
+// opaque pixel shader, such as ivy on a wall, is not alpha-tested, so it is learned here: three
+// pixels in every 8 x 8 block vote for the static opaque cache entry the camera sees there.
+// OpaqueFoliageEntry in rt_bounce.comp reads the votes and lets light pass such entries like
+// leaves. The probed pixel (the menu's cursor) names the mesh the menu's Mesh marks act on.
+// HIGHLIGHT: writes the picked mesh's pixels into a mask instead, which the menu tints the
+// picture with (RtFoliage::RecordHighlight).
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D depth_tex;  // scene depth, depth aspect
+#ifndef HIGHLIGHT
+layout(binding = 1) uniform texture2D albedo_tex; // G-buffer 2 (sRGB view: linear)
+#endif
+layout(binding = 2) uniform accelerationStructureEXT tlas;
+// RtGeometryCache::AlphaTable. Row 0 holds the addresses of the index arena and the alpha vertex
+// arena. Row 1 + custom index + geometry holds alpha vertex offset, index offset, texture layer
+// and threshold.
+layout(binding = 3, std430) readonly buffer AlphaTable {
+    uvec4 alpha_table[];
+};
+layout(binding = 4) uniform sampler2DArray alpha_textures;
+#ifdef HIGHLIGHT
+// MaskFill on the pixels where a right-click picks the mesh `highlight`, MaskEdge on the outline
+// around them, 0 elsewhere.
+layout(binding = 8, r8) uniform image2D highlight_mask;
+#else
+// For the log and the probe (RtFoliage::Report, PublishProbe). [0] frames; [1] and [2] cache
+// entries decided foliage and not foliage at their 64th sample. From ProbeAt: the probed entry,
+// its samples, its foliage votes | layers << 24 and how often the probe was written. Then, in
+// world space as float bits: where the camera's ray meets the probed mesh (the menu places
+// lights there), the camera, and the drawn surface's normal at that point. The normal faces
+// the camera and is the direction of an area light placed there; 0 0 0 means none.
+layout(binding = 5, std430) buffer Stats {
+    uint stats[16];
+};
+// Per cache entry: the pixels sampled on it and how many of them looked like foliage.
+layout(binding = 6, std430) buffer FoliageVotes {
+    uvec2 foliage_votes[];
+};
+// Per cache entry: the sampled pixels where the camera's ray met it in front of the surface the
+// game drew. RtFoliage reads them back (CachePolicy::NotInPicture).
+layout(binding = 7, std430) buffer PhantomVotes {
+    uint phantom_votes[];
+};
+#endif
+
+layout(push_constant) uniform Push {
+    vec4 inv_view[3]; // main camera, view -> world rows
+    vec4 proj;        // x scale, y scale, z scale, z offset (camera_motion.comp)
+    vec2 size;        // scene size in pixels
+    vec2 jitter;      // viewport shift of this frame, render pixels
+    uint probe;       // the probed pixel, x | y << 16 (~0: none)
+    uint pick;        // 1: the probe picks the nearest mesh on the ray, cut-outs solid
+    uint highlight;   // HIGHLIGHT: the picked mesh
+    uint stage;       // HIGHLIGHT: 0 the mesh's pixels, 1 the outline around them
+    ivec4 box;        // HIGHLIGHT: the pixels to test, first and last
+};
+
+const uint ProbeAt = 3u;
+const uint SurfaceEntries = 16384u; // Rt::CacheLimits::entries
+
+// A hit's cache entry: custom index + geometry index, as EntryOf in rt_bounce.comp. A merged
+// static BLAS holds one geometry per entry; a per-entry BLAS has geometry 0.
+uint EntryOf(uint custom, uint geometry) {
+    return custom < SurfaceEntries ? custom + geometry : custom;
+}
+#define HitEntry(query, committed)                                                            \
+    EntryOf(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, committed)),            \
+            uint(rayQueryGetIntersectionGeometryIndexEXT(query, committed)))
+const uint FoliageMinSamples = 32u; // must match rt_bounce.comp
+const uint MaskStaticOpaque = 0x1u, MaskAlphaTested = 0x2u, MaskGlass = 0x20u;
+// Forward panes are drawn after the depth used here. Only picking and highlighting
+// include this bit, so a pane never gets foliage votes from the wall behind it.
+const uint MaskForwardPane = 0x40u;
+const float SkyGlassRange = 1000.0; // m: how far the probe looks for glass in front of the sky
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices {
+    uint index[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AlphaVertices {
+    vec4 vertex[]; // u, v, factor, 0
+};
+
+// Whether a candidate hit on an alpha-tested mesh passes its alpha test.
+bool AlphaPasses(rayQueryEXT query) {
+    const uvec4 header = alpha_table[0];
+    const uvec4 entry =
+        alpha_table[1 + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) +
+                    uint(rayQueryGetIntersectionGeometryIndexEXT(query, false))];
+    Indices indices = Indices(uint64_t(header.x) | (uint64_t(header.y) << 32));
+    AlphaVertices vertices = AlphaVertices(uint64_t(header.z) | (uint64_t(header.w) << 32));
+    const uint first = entry.y + 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+    const vec4 a = vertices.vertex[entry.x + indices.index[first]];
+    const vec4 b = vertices.vertex[entry.x + indices.index[first + 1]];
+    const vec4 c = vertices.vertex[entry.x + indices.index[first + 2]];
+    const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, false);
+    const vec3 hit = (1.0 - bary.x - bary.y) * a.xyz + bary.x * b.xyz + bary.y * c.xyz;
+    return textureLod(alpha_textures, vec3(hit.xy, float(entry.z)), 0.0).r * hit.z >=
+           uintBitsToFloat(entry.w);
+}
+
+// The closest static opaque hit on the segment: its custom index (~0: none) and distance.
+uint OpaqueHit(vec3 origin, vec3 direction, float t_min, float t_max, out float t) {
+    t = 0.0;
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, MaskStaticOpaque, origin, t_min,
+                          direction, t_max);
+    while (rayQueryProceedEXT(query)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return ~0u;
+    }
+    t = rayQueryGetIntersectionTEXT(query, true);
+    return HitEntry(query, true);
+}
+
+// The static cache entry of `mask` the camera sees at `world` (~0: none) and its distance along
+// the ray. This is the mesh the menu's Mesh marks act on. The ray starts at the camera so that
+// see-through glass (MaskGlass), which is not drawn and so not in the raster depth, is picked
+// instead of the wall or frame behind it.
+// `solid`: no alpha test, so cut-outs count whole and the nearest mesh on the ray is picked
+// even through its holes, such as a lantern's cage (the menu's "nearest mesh" pick).
+uint EntryAt(vec3 camera, vec3 world, float distance, uint mask, bool solid, out float t) {
+    t = 0.0;
+    const float tolerance = 0.03 + 0.01 * distance;
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, tlas, solid ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT, mask,
+                          camera, 0.0, (world - camera) / distance, distance + tolerance);
+    while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query, false) ==
+                gl_RayQueryCandidateIntersectionTriangleEXT &&
+            AlphaPasses(query)) {
+            rayQueryConfirmIntersectionEXT(query);
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return ~0u;
+    }
+    t = rayQueryGetIntersectionTEXT(query, true);
+    return HitEntry(query, true);
+}
+
+#ifndef HIGHLIGHT
+// Writes the probe's results at ProbeAt: the picked entry, its votes, the hit point, the camera
+// and the normal.
+void WriteProbe(uint entry, uvec2 votes, uint layers, vec3 hit, vec3 camera, vec3 normal) {
+    stats[ProbeAt] = entry;
+    stats[ProbeAt + 1u] = votes.x;
+    stats[ProbeAt + 2u] = votes.y | (layers << 24);
+    for (uint k = 0u; k < 3u; ++k) {
+        stats[ProbeAt + 4u + k] = floatBitsToUint(hit[k]);
+        stats[ProbeAt + 7u + k] = floatBitsToUint(camera[k]);
+        stats[ProbeAt + 10u + k] = floatBitsToUint(normal[k]);
+    }
+    atomicAdd(stats[ProbeAt + 3u], 1u);
+}
+
+// Casts one vote for the static opaque entry the camera's ray hits at the pixel. The pixel looks
+// like foliage when its albedo is green and two more surfaces of the same mesh follow, each
+// within 60 cm of the one before: layers of leaves, where a wall has at most its back face.
+// Returns the entry (~0: none) and its votes after this one.
+uint VoteFoliage(vec3 camera, vec3 world, float distance, vec3 albedo, out uint layers,
+                 out uvec2 votes) {
+    layers = 0u;
+    votes = uvec2(0u);
+    const vec3 direction = (world - camera) / distance;
+    const float tolerance = 0.03 + 0.01 * distance;
+    float t;
+    const uint entry =
+        OpaqueHit(camera, direction, max(distance - tolerance, 0.0), distance + tolerance, t);
+    if (entry >= SurfaceEntries) {
+        return ~0u;
+    }
+    float from = t;
+    for (uint k = 0u; k < 2u; ++k) {
+        float next;
+        if (OpaqueHit(camera, direction, from + 0.02, from + 0.6, next) != entry) {
+            break;
+        }
+        ++layers;
+        from = next;
+    }
+    const bool green = albedo.g > albedo.r && albedo.g > albedo.b;
+    const uint yes = layers >= 2u && green ? 1u : 0u;
+    votes.x = atomicAdd(foliage_votes[entry].x, 1u) + 1u;
+    votes.y = atomicAdd(foliage_votes[entry].y, yes) + yes;
+    return entry;
+}
+#endif
+
+vec3 ViewFromDepth(vec2 pixel_centre, float depth) {
+    const vec2 uv = pixel_centre / size - jitter / size;
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = proj.w / min(depth - proj.z, -1e-8);
+    return vec3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+}
+
+vec3 ToWorld(vec3 v) {
+    const vec4 p = vec4(v, 1.0);
+    return vec3(dot(inv_view[0], p), dot(inv_view[1], p), dot(inv_view[2], p));
+}
+
+// What a right-click on a pixel picks: the mesh (~0: none), the direction of the camera's ray
+// through the pixel, and the distances along it to the drawn surface and to the mesh.
+struct Pick {
+    uint entry;
+    vec3 direction;
+    float distance, t;
+};
+Pick PickAt(ivec2 pixel, float depth, vec3 camera) {
+    Pick p;
+    const vec3 v = ViewFromDepth(vec2(pixel) + 0.5, depth);
+    if (depth >= 1.0) {
+        // Sky. See-through glass in front of it is not drawn, so it is not in the depth. The
+        // pixel's ray looks for glass; otherwise a mesh marked glass by mistake could not be
+        // picked again to unmark it.
+        p.direction = normalize(vec3(dot(inv_view[0].xyz, v), dot(inv_view[1].xyz, v),
+                                     dot(inv_view[2].xyz, v)));
+        p.distance = SkyGlassRange;
+        p.entry = EntryAt(camera, camera + p.direction * SkyGlassRange, SkyGlassRange,
+                          MaskGlass | MaskForwardPane, false, p.t);
+        return p;
+    }
+    const vec3 world = ToWorld(v);
+    p.distance = length(v);
+    p.direction = (world - camera) / p.distance;
+    p.entry = EntryAt(camera, world, p.distance,
+                      MaskStaticOpaque | MaskAlphaTested | MaskGlass | MaskForwardPane,
+                      pick == 1u, p.t);
+    return p;
+}
+
+#ifdef HIGHLIGHT
+// The mask's values; the menu uses the mask as the alpha of its tint.
+const float MaskFill = 0.25, MaskEdge = 0.9;
+const int EdgeWidth = 2; // pixels
+
+bool Filled(ivec2 at) {
+    return abs(imageLoad(highlight_mask, at).r - MaskFill) < 0.1;
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+        return;
+    }
+    const bool inside =
+        all(greaterThanEqual(pixel, box.xy)) && all(lessThanEqual(pixel, box.zw));
+    if (stage == 0u) {
+        float value = 0.0;
+        if (inside) {
+            const vec3 camera = vec3(inv_view[0].w, inv_view[1].w, inv_view[2].w);
+            const Pick p = PickAt(pixel, texelFetch(depth_tex, pixel, 0).r, camera);
+            value = p.entry == highlight ? MaskFill : 0.0;
+        }
+        imageStore(highlight_mask, pixel, vec4(value));
+        return;
+    }
+    // The outline: a pixel off the mesh within EdgeWidth of one on it. Writing in place is safe
+    // because this stage reads only the mesh's pixels and never writes them.
+    if (!inside || Filled(pixel)) {
+        return;
+    }
+    for (int y = -EdgeWidth; y <= EdgeWidth; ++y) {
+        for (int x = -EdgeWidth; x <= EdgeWidth; ++x) {
+            const ivec2 at = pixel + ivec2(x, y);
+            if (x * x + y * y <= EdgeWidth * EdgeWidth + 1 && all(greaterThanEqual(at, ivec2(0))) &&
+                all(lessThan(at, ivec2(size))) && Filled(at)) {
+                imageStore(highlight_mask, pixel, vec4(MaskEdge));
+                return;
+            }
+        }
+    }
+}
+#else
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+        return;
+    }
+    if (pixel == ivec2(0)) {
+        atomicAdd(stats[0], 1u);
+    }
+    const bool probed = probe == (uint(pixel.x) | (uint(pixel.y) << 16));
+    if ((((pixel.x | pixel.y) & 7) != 4) && !probed) {
+        return; // neither a voting pixel nor the probe's
+    }
+    const float depth = texelFetch(depth_tex, pixel, 0).r;
+    const vec3 camera = vec3(inv_view[0].w, inv_view[1].w, inv_view[2].w);
+    if (depth >= 1.0) {
+        if (probed) { // sky: pick glass in front of it
+            const Pick p = PickAt(pixel, depth, camera);
+            WriteProbe(p.entry, uvec2(0u), 0u, camera + p.direction * p.t, camera, vec3(0.0));
+        }
+        return;
+    }
+    const vec3 view_pos = ViewFromDepth(vec2(pixel) + 0.5, depth);
+    const vec3 world = ToWorld(view_pos);
+    const float distance = length(view_pos);
+    uint layers = 0u;
+    uvec2 votes = uvec2(0u);
+    const uint entry = VoteFoliage(camera, world, distance, texelFetch(albedo_tex, pixel, 0).rgb,
+                                   layers, votes);
+    if (entry != ~0u && votes.x == 2u * FoliageMinSamples) {
+        atomicAdd(stats[2u * votes.y >= votes.x ? 1u : 2u], 1u);
+    }
+    // A static mesh the ray meets in front of what the game shows here is not in the game's
+    // scene. Typically it is a far LOD wrapped around the detailed piece that replaced it, and
+    // it would shadow that piece.
+    const float tolerance = 0.03 + 0.01 * distance;
+    if (distance > 2.0 * tolerance) {
+        float t;
+        const uint front = OpaqueHit(camera, (world - camera) / distance, 0.0,
+                                     distance - tolerance, t);
+        if (front < SurfaceEntries) {
+            atomicAdd(phantom_votes[front], 1u);
+        }
+    }
+    if (probed) {
+        const Pick p = PickAt(pixel, depth, camera);
+        const uint picked = p.entry;
+        const float t = p.t;
+        // The drawn surface's normal from the depth around the pixel. Each axis uses the
+        // neighbour nearer in depth, so the difference does not cross an edge. Only computed
+        // where the pick met that surface.
+        vec3 normal = vec3(0.0);
+        if (abs(t - distance) < tolerance + 0.02) {
+            vec3 side[2];
+            for (int a = 0; a < 2; ++a) {
+                const ivec2 step = a == 0 ? ivec2(1, 0) : ivec2(0, 1);
+                const ivec2 lo = max(pixel - step, ivec2(0));
+                const ivec2 hi = min(pixel + step, ivec2(size) - 1);
+                const vec3 p_lo = ViewFromDepth(vec2(lo) + 0.5, texelFetch(depth_tex, lo, 0).r);
+                const vec3 p_hi = ViewFromDepth(vec2(hi) + 0.5, texelFetch(depth_tex, hi, 0).r);
+                side[a] = abs(p_hi.z - view_pos.z) < abs(p_lo.z - view_pos.z) ? p_hi - view_pos
+                                                                              : view_pos - p_lo;
+            }
+            const vec3 n_view = cross(side[0], side[1]);
+            if (dot(n_view, n_view) > 1e-12) {
+                normal = ToWorld(normalize(n_view)) - ToWorld(vec3(0.0)); // a direction
+                normal = normalize(normal);
+                normal = dot(normal, camera - world) < 0.0 ? -normal : normal;
+            }
+        }
+        WriteProbe(picked, votes, layers, camera + (world - camera) / distance * t, camera,
+                   normal);
+    }
+}
+#endif

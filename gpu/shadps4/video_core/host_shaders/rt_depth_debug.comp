@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: RT geometry debug view (docs/RT_SHADOWS.md, "7.4 Debug view"). For every pixel of the
+// finished frame, traces a ray from the main camera through the scene depth's surface point into
+// the RT scene and colours the frame by how the hit distance compares with the surface distance.
+// Validates capture, clip -> world, the cache and the acceleration structures in one picture.
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D depth_tex; // scene depth, depth aspect
+layout(binding = 1, rgba8) uniform image2D frame_img;
+layout(binding = 2) uniform accelerationStructureEXT tlas;
+// What the ray through the frame centre hit, read back by the host (RtDebugView probe).
+layout(binding = 3, std430) writeonly buffer Probe {
+    uint probe_entry;    // cache entry index (TLAS custom index), or ~0u for no hit
+    float probe_t;       // RT hit distance
+    float probe_surface; // distance to the scene depth's surface (0 for sky)
+    uint probe_sky;      // 1: the game shows sky there
+    uint probe_alpha_entry; // first alpha-tested entry along the ray, or ~0u
+    float probe_alpha_t;
+};
+
+layout(push_constant) uniform Push {
+    vec4 inv_view[3];  // view -> world, rows
+    vec4 proj;         // x scale, y scale, z scale, z offset (camera_motion.comp)
+    vec2 scene_size;   // render size of the depth (the game's viewport)
+    vec2 frame_size;   // size of the frame written
+    vec2 jitter;       // viewport shift of this frame, render pixels
+    float opacity;
+    vec2 probe;        // the probed pixel (the cursor, else the centre)
+};
+
+const uint EntryCount = 16384u; // Rt::CacheLimits::entries
+
+// A hit's cache entry: custom index + geometry index, as EntryOf in rt_bounce.comp. A merged
+// static BLAS holds one geometry per entry; a per-entry BLAS has geometry 0.
+uint EntryOf(uint custom, uint geometry) {
+    return custom < EntryCount ? custom + geometry : custom;
+}
+#define HitEntry(query, committed)                                                            \
+    EntryOf(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, committed)),            \
+            uint(rayQueryGetIntersectionGeometryIndexEXT(query, committed)))
+
+const vec3 Match = vec3(0.1, 0.9, 0.2);    // |error| < 5 cm
+const vec3 Close = vec3(0.95, 0.85, 0.1);  // < 50 cm
+const vec3 InFront = vec3(0.95, 0.1, 0.1); // RT hit before the surface
+const vec3 Behind = vec3(0.1, 0.85, 0.95); // RT hit beyond the surface
+const vec3 Missing = vec3(0.15, 0.25, 1.0); // no RT geometry at all
+const vec3 SkyHit = vec3(0.95, 0.1, 0.9);   // RT geometry where the game shows sky
+const vec3 AlphaMatch = vec3(1.0);          // only alpha-tested RT geometry matches (< 50 cm)
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(frame_size.x) || pixel.y >= int(frame_size.y)) {
+        return;
+    }
+    const vec2 uv = (vec2(pixel) + 0.5) / frame_size;
+    const ivec2 depth_pixel = ivec2(uv * scene_size);
+    const float depth = texelFetch(depth_tex, depth_pixel, 0).r;
+    // Depth was rasterised through the jittered viewport (camera_motion.comp).
+    const vec2 scene_uv = uv - jitter / scene_size;
+    const vec2 ndc = vec2(scene_uv.x * 2.0 - 1.0, 1.0 - scene_uv.y * 2.0);
+    const bool sky = depth >= 1.0;
+    const float denom = min(depth - proj.z, -1e-8);
+    const float z = sky ? 1.0 : proj.w / denom;
+    const vec4 view = vec4(ndc.x * z / proj.x, ndc.y * z / proj.y, z, sky ? 0.0 : 1.0);
+    const vec3 camera = vec3(inv_view[0].w, inv_view[1].w, inv_view[2].w);
+    const vec3 target = vec3(dot(inv_view[0], view), dot(inv_view[1], view), dot(inv_view[2], view));
+    // Sky: `target` is a direction (w = 0); otherwise the surface point.
+    const vec3 to_target = sky ? target : target - camera;
+    const float distance = length(to_target);
+    const vec3 direction = to_target / max(distance, 1e-6);
+
+    rayQueryEXT query;
+    // Cull mask 0x9: static and dynamic opaque geometry (RtAccel::MaskOpaque | MaskDynamic);
+    // alpha-tested cards are skipped.
+    rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, 0x9, camera, 0.05, direction,
+                          3000.0);
+    while (rayQueryProceedEXT(query)) {
+    }
+    const bool hit =
+        rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    const float t = hit ? rayQueryGetIntersectionTEXT(query, true) : 0.0;
+    // The alpha-tested group (RtAccel::MaskAlphaTested), traced separately: leaf cards, grass,
+    // fences. Shown where it explains the surface and the opaque scene does not.
+    rayQueryEXT alpha_query;
+    rayQueryInitializeEXT(alpha_query, tlas, gl_RayFlagsOpaqueEXT, 0x12, camera, 0.05, direction,
+                          3000.0);
+    while (rayQueryProceedEXT(alpha_query)) {
+    }
+    const bool alpha_hit = rayQueryGetIntersectionTypeEXT(alpha_query, true) !=
+                           gl_RayQueryCommittedIntersectionNoneEXT;
+    const float alpha_t = alpha_hit ? rayQueryGetIntersectionTEXT(alpha_query, true) : 0.0;
+    const ivec2 probe_pixel = ivec2(probe);
+    if (pixel == probe_pixel) {
+        probe_entry = hit ? HitEntry(query, true) : ~0u;
+        probe_t = t;
+        probe_surface = sky ? 0.0 : distance;
+        probe_sky = sky ? 1u : 0u;
+        probe_alpha_entry = alpha_hit ? HitEntry(alpha_query, true) : ~0u;
+        probe_alpha_t = alpha_t;
+    }
+    // A cross marks the probed pixel.
+    const ivec2 off = abs(pixel - probe_pixel);
+    if ((off.x == 0 && off.y < 12 && off.y > 3) || (off.y == 0 && off.x < 12 && off.x > 3)) {
+        imageStore(frame_img, pixel, vec4(1.0));
+        return;
+    }
+
+    vec3 colour;
+    if (sky) {
+        if (!hit) {
+            return; // both agree: nothing there
+        }
+        colour = SkyHit;
+    } else if (alpha_hit && abs(alpha_t - distance) < 0.5 &&
+               (!hit || abs(t - distance) >= 0.05)) {
+        colour = AlphaMatch;
+    } else if (!hit) {
+        colour = Missing;
+    } else {
+        const float error = t - distance;
+        colour = abs(error) < 0.05 ? Match
+               : abs(error) < 0.5  ? Close
+               : error < 0.0       ? InFront
+                                   : Behind;
+    }
+    // The finished frame is stored with red and blue swapped relative to its view format.
+    colour = colour.bgr;
+    const vec4 current = imageLoad(frame_img, pixel);
+    imageStore(frame_img, pixel, vec4(mix(current.rgb, colour, opacity), current.a));
+}
