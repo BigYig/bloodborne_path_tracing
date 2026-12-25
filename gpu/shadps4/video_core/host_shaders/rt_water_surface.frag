@@ -1288,5 +1288,15 @@ void main()
     const float channel = max(own[(at.x + at.y) % 3], 0.0);
     const float step_of =
         channel < 0.006 ? 0.0 : clamp(round(31.0 + 3.0 * log2(channel / 8.0)), 1.0, 31.0);
-    frag_color0 = vec4(ripple.x, ripple.z, -_561, step_of + round(_2661 * 63.0) / 64.0);
+    // Restore the slow-fading water's optical weight where the depth gap is large enough.
+    // Project the gap onto world Y to keep shallow water at the bank from gaining weight.
+    float water_weight = _2661;
+    if (_2444 == 0.2 && _2445 == 0.0 && _2488 == 1.0 &&
+        _2658 > 0.0 && !isinf(_2658)) {
+        const float vertical_gap = _2658 * abs(_1647);
+        if (vertical_gap > 0.0 && !isinf(vertical_gap)) {
+            water_weight = max(water_weight, smoothstep(0.10, 0.20, vertical_gap));
+        }
+    }
+    frag_color0 = vec4(ripple.x, ripple.z, -_561, step_of + round(water_weight * 63.0) / 64.0);
 }
