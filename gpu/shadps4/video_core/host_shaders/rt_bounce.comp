@@ -3151,7 +3151,14 @@ float leaf_sheen = 0.0;   // and its sheen (ClothSheen)
 uint leaf_marks = 0u;     // and its mesh's marks (0: none, or no static mesh there)
 bool leaf_not_metal = false; // and whether that mesh is marked Not metal
 
-float PixelLeafFactor(vec3 camera, vec3 world, float distance, bool leaves) {
+#include "rt_ray_origin.glsl"
+
+bool precise_origin_eligible = false;
+bool precise_origin_found = false;
+PreciseRayOrigin precise_origin;
+
+float PixelLeafFactor(vec3 camera, vec3 world, float distance, bool leaves, bool find_origin,
+                      vec3 raster_normal, bool white_specular) {
     const float tolerance = 0.03 + 0.01 * distance;
     const vec3 direction = (world - camera) / distance;
     const float t_lo = max(distance - tolerance, 0.0), t_hi = distance + tolerance;
@@ -3213,6 +3220,31 @@ float PixelLeafFactor(vec3 camera, vec3 world, float distance, bool leaves) {
     const uint geometry = uint(rayQueryGetIntersectionGeometryIndexEXT(query, true));
     leaf_probe_custom = custom;
     leaf_probe_geometry = geometry;
+    if (find_origin && candidates <= MaxCandidates &&
+        (custom < SurfaceEntries || custom == SurfaceDynamic) &&
+        rayQueryGetIntersectionTEXT(query, true) != confirmed_min) {
+        const uint entry = EntryOf(custom, geometry);
+        const uint marks = EntryMarks(entry);
+        const uint special = MarkFoliage | MarkGlass | MarkMirror | MarkWater | MarkWindow |
+                             MarkCloth;
+        precise_origin_eligible = (entry < SurfaceEntries || entry == SurfaceDynamic) &&
+                                  (marks & special) == 0u && !OpaqueFoliageEntry(entry) &&
+                                  !GlassByMarks(marks, white_specular);
+        if (precise_origin_eligible) {
+            uint raster =
+                uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true));
+            if ((raster & RasterMerged) != 0u) {
+                raster = EntryRaster(entry);
+            }
+            const bool game_front = rayQueryGetIntersectionFrontFaceEXT(query, true) ==
+                                    ((raster & RasterFrontCw) != 0u);
+            if ((raster & RasterCullBack) == 0u || game_front) {
+                precise_origin_found =
+                    ReconstructRayOrigin(query, world, distance, direction, raster_normal,
+                                         precise_origin);
+            }
+        }
+    }
     if (!leaves) {
         return 0.0; // The camera light uses the committed hit, without applying foliage marks.
     }
@@ -4186,6 +4218,7 @@ void main() {
     if (dot(ng, camera - world) < 0.0) {
         ng = -ng;
     }
+    const vec3 raster_normal = ng;
     // The shading normal: the G-buffer's (normal maps). Where it opposes the depth normal, one
     // of the two is wrong:
     // - the G-buffer's, when it faces away from the camera too: the back face of a two-sided
@@ -4217,10 +4250,20 @@ void main() {
     uint camera_material = ~0u;
     const uint camera_row = no_direct ? 0u : CameraLightRow(pixel, camera_material);
     const bool leaves = (flags & FlagLeafThrough) != 0u;
-    const float leaf_factor = leaves || camera_row != 0u
-                                  ? PixelLeafFactor(camera, world, distance, leaves)
+    // Skipped pixels have no bounced light. Avoid a camera lookup just for their ray origin.
+    const bool skip_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u ||
+                             (half_bounce && ((uint(pixel.x + pixel.y) + frame) & 1u) != 0u);
+    const bool need_leaf_hit = leaves || camera_row != 0u;
+    const bool find_origin = (test & PathPreciseOrigins) != 0u && !skip_bounce &&
+                             !NonFinite(distance) && distance > 0.0 &&
+                             dot(ng_world, ng_world) > 0.0;
+    const bool white_specular =
+        find_origin && specular && IsGlass(texelFetch(path_colour_tex, pixel, 0).rgb);
+    const float leaf_factor = need_leaf_hit || find_origin
+                                  ? PixelLeafFactor(camera, world, distance, leaves, find_origin,
+                                                    raster_normal, white_specular)
                                   : 0.0;
-    const uint custom = leaf_probe_custom;
+    const uint custom = need_leaf_hit ? leaf_probe_custom : ~0u;
     const bool animated = custom == SurfaceDynamic ||
                           (custom >= SurfaceEntries &&
                            custom < SurfaceEntries + SurfaceAlphaPartCount);
@@ -4320,8 +4363,6 @@ void main() {
     // left at 0, not filled in from the traced ones: copied samples are correlated noise, which
     // Ray Reconstruction keeps as detail (glitter in dark places).
     SpanDirectDone();
-    const bool skip_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u ||
-                             (half_bounce && ((uint(pixel.x + pixel.y) + frame) & 1u) != 0u);
     const float weight =
         (!leaf ? 1.0 : back ? leaf_factor / back_share : 1.0 / (1.0 - back_share)) *
         (half_bounce ? 2.0 : 1.0);
@@ -4329,16 +4370,20 @@ void main() {
     vec3 t0, b0;
     Basis(back ? -n : n, t0, b0);
     vec3 direction = CosineDirection(vec2(Random(), Random()), back ? -n : n, t0, b0);
-    if (dot(direction, side) <= 0.0) {
-        direction = reflect(direction, side); // below the surface (a normal map's slope)
+    const bool use_origin = precise_origin_found && !back && leaf_factor <= 0.0;
+    const vec3 launch_normal = use_origin ? precise_origin.normal : side;
+    if (dot(direction, launch_normal) <= 0.0) {
+        direction = reflect(direction, launch_normal); // below the surface (a normal map's slope)
     }
-    const bool check_floor = !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
+    const bool check_floor =
+        !use_origin && !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
     // Search twice the bias so the origin can always keep half the gap to a detected floor.
     const float floor_t = check_floor ? ContactFloorDistance(world, side, 2.0 * offset) : 0.0;
-    const float bounce_offset = floor_t > 0.0 ? 0.5 * floor_t : offset;
-    vec3 from = world + side * bounce_offset;
+    const float bounce_offset = use_origin ? precise_origin.bias
+                              : floor_t > 0.0 ? 0.5 * floor_t : offset;
+    vec3 from = use_origin ? precise_origin.position : world + side * bounce_offset;
     // Keep a nearby floor eligible as a hit on this first segment.
-    vec3 from_normal = floor_t > 0.0 ? vec3(0.0) : side;
+    vec3 from_normal = floor_t > 0.0 ? vec3(0.0) : launch_normal;
     vec3 throughput = vec3(1.0);
     // Physical materials: the diffuse gives up what the Fresnel reflects toward the
     // camera. The grazing Fresnel is capped at F90 = max(gloss, F0) (the Disney/UE4
@@ -5006,11 +5051,19 @@ float SpecHitOf(float parallax, float distance) {
 layout(binding = 72, std430) buffer ReflectHit {
     float reflect_hit[];
 };
+
+// The gloss threshold for water also bounds GGX sampling on ordinary rough surfaces.
+#define WATER_MIN_GLOSS 0.65
+
 #endif // REFLECT || REFLECT_FINAL
 
 #if defined(REFLECT)
-// RT reflections: each cell traces `rays` rays over the game's specular lobe (Blinn-Phong with
-// power 2^(13 gloss), as in its sun pass d92266b9) around the G-buffer normal. A hit returns
+#include "rt_ray_origin.glsl"
+
+vec3 SampleGgxVndf(vec3 n, vec3 v, float alpha, vec2 u);
+
+// Ordinary rough surfaces sample visible GGX normals to keep grazing reflections spread out.
+// Other surfaces sample the game's Blinn-Phong lobe (power 2^(13 gloss)). A hit returns
 // the light the camera would see there: last frame's picture, else the radiance cache times
 // the albedo, else the direct light times the albedo. An escaping ray returns the sky
 // (docs/RT_SHADOWS.md, "The reflected sky"): last frame's picture where it shows that
@@ -5028,6 +5081,80 @@ layout(binding = 18) uniform texture2D gloss_tex;  // G-buffer 1: gloss in x
 layout(binding = 22, std430) buffer Material {
     uint material[221];
 };
+
+// Use the smaller depth step along each axis and discard steps across large depth changes.
+vec3 ReflectDepthStep(ivec2 pixel, ivec2 axis, vec3 view_pos) {
+    vec3 step = vec3(0.0);
+    float gap = 0.05 * abs(view_pos.z);
+    for (int side = -1; side <= 1; side += 2) {
+        const ivec2 p = pixel + side * axis;
+        if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, ivec2(size)))) {
+            continue;
+        }
+        const float depth = DepthAt(p);
+        if (!(depth < 1.0)) {
+            continue;
+        }
+        const vec3 delta = ViewFromDepth(vec2(p) + 0.5, depth) - view_pos;
+        if (abs(delta.z) < gap) {
+            gap = abs(delta.z);
+            step = float(side) * delta;
+        }
+    }
+    return step;
+}
+
+// Match the drawn surface before replacing the bias. Uncertain hits keep the original start.
+bool ReflectPreciseOrigin(ivec2 pixel, vec3 view_pos, vec3 camera, vec3 world, float distance,
+                          bool white_specular, out PreciseRayOrigin origin) {
+    if (NonFinite(distance) || !(distance > 0.0)) {
+        return false;
+    }
+    const vec3 dx = ReflectDepthStep(pixel, ivec2(1, 0), view_pos);
+    const vec3 dy = ReflectDepthStep(pixel, ivec2(0, 1), view_pos);
+    vec3 raster_normal = ToWorldDirection(cross(dy, dx));
+    const float area = length(raster_normal);
+    if (NonFinite(area) || !(area > 1e-12)) {
+        return false;
+    }
+    const vec3 direction = (world - camera) / distance;
+    raster_normal /= area;
+    if (dot(raster_normal, direction) > 0.0) {
+        raster_normal = -raster_normal;
+    }
+
+    const float reach = 0.02;
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, tlas, gl_RayFlagsNoneEXT,
+                          MaskOpaque | MaskDynamic | MaskAlphaTested | MaskDynamicAlpha | MaskGlass,
+                          camera, max(0.0, distance - reach), direction, distance + reach);
+    if (rayQueryProceedEXT(query)) {
+        rayQueryTerminateEXT(query); // an alpha candidate can overlap the drawn surface
+        return false;
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return false;
+    }
+    const uint custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
+    const uint entry = HitEntry(query, true);
+    if (!(custom < SurfaceEntries && entry < SurfaceEntries) && custom != SurfaceDynamic) {
+        return false;
+    }
+    const uint marks = EntryMarks(entry);
+    const uint special = MarkFoliage | MarkGlass | MarkMirror | MarkWater | MarkWindow | MarkCloth;
+    if ((marks & special) != 0u || OpaqueFoliageEntry(entry) || GlassByMarks(marks, white_specular)) {
+        return false;
+    }
+    uint raster =
+        uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true));
+    if ((raster & RasterMerged) != 0u) {
+        raster = EntryRaster(entry);
+    }
+    const bool game_front =
+        rayQueryGetIntersectionFrontFaceEXT(query, true) == ((raster & RasterFrontCw) != 0u);
+    return ((raster & RasterCullBack) == 0u || game_front) &&
+           ReconstructRayOrigin(query, world, distance, direction, raster_normal, origin);
+}
 
 // The light from direction `d` in last frame's picture, where it shows the sky or geometry
 // beyond the rays' reach (sky.w). False where nearer geometry covers that direction.
@@ -5053,7 +5180,7 @@ bool SceneSky(vec3 d, float front, out vec3 light) {
 // distance. `kind`: 97 sky, 98 picture, 99 cache, 100 direct. `glow` is the lamp glow along the
 // ray, already in `light`; `way` is the distance from the cell's surface to what the ray shows.
 void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, float t, float way,
-                    bool sampled, bool probed, float distance, inout vec3 sum,
+                    bool sampled, bool probed, float distance, float sample_weight, inout vec3 sum,
                     inout float hit_weight, inout float hit_parallax) {
     const float luminance = Luminance(light);
     const bool glow_most = Luminance(glow) > 0.5 * luminance; // for the probe's bright rays
@@ -5084,8 +5211,8 @@ void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, flo
     }
     // NaN guard per ray, so a bad ray cannot reach the cell's history.
     const vec3 ray_light = Finite(light, NanReflect);
-    sum += ray_light;
-    const float hit_w = Luminance(ray_light) + SpecHitMinWeight;
+    sum += ray_light * sample_weight;
+    const float hit_w = (Luminance(ray_light) + SpecHitMinWeight) * sample_weight;
     hit_weight += hit_w;
     hit_parallax += kind == 97u ? 0.0 : hit_w * SpecParallax(way, distance);
 }
@@ -5098,7 +5225,7 @@ struct ReflectDirect {
     vec3 hit, normal;
     vec3 weight; // the hit's albedo times what the glass on the way let through
     vec3 glow;
-    float t, way;
+    float t, way, sample_weight;
     bool sampled;
 };
 
@@ -5174,16 +5301,28 @@ void main() {
     const float distance = length(world - camera);
     const vec3 v = (camera - world) / max(distance, 1e-4);
     vec3 normal = pane ? pane_normal : mirror ? mirror_face : normalize(surface_normal);
+    const bool ggx = plain && !window && gloss < WATER_MIN_GLOSS && !IsGlass(specular_colour) &&
+                     ((flags & FlagWet) == 0u ||
+                      WetAmountAt(base_gloss, normal, wet_gloss) == 0.0) &&
+                     (not_metal ||
+                      Metalness(specular_colour * specular_colour, surface_normal) == 0.0);
+    PreciseRayOrigin precise_origin;
+    const bool use_origin =
+        (test & PathTestReflectOrigins) != 0u && plain && !window &&
+        ((flags & FlagWet) == 0u || WetAmountAt(base_gloss, normal, wet_gloss) == 0.0) &&
+        ReflectPreciseOrigin(pixel, view_pos, camera, world, distance, IsGlass(specular_colour),
+                             precise_origin);
     const float n_v = dot(normal, v);
     if (n_v < 0.02) {
         normal = normalize(normal + v * (0.02 - n_v)); // normal maps can face away
     }
     const float offset = 0.02 + 0.002 * distance;
-    const float floor_t = plain && !window && normal.y < -0.7
-                              ? ContactFloorDistance(world, normal, offset)
-                              : 0.0;
+    const bool check_floor = !use_origin && plain && !window && normal.y < -0.7;
+    const float floor_t = check_floor ? ContactFloorDistance(world, normal, offset) : 0.0;
     const bool contact_floor = floor_t > 0.0;
-    const vec3 origin = world + normal * (contact_floor ? 0.5 * floor_t : offset);
+    const vec3 origin = use_origin ? precise_origin.position
+                                   : world + normal * (contact_floor ? 0.5 * floor_t : offset);
+    const vec3 launch_normal = use_origin ? precise_origin.normal : normal;
     const float front = view_pos.z;
     const vec3 helper = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     const vec3 tangent = normalize(cross(helper, normal));
@@ -5191,6 +5330,7 @@ void main() {
     const vec2 noise = vec2(Ign(vec2(cell) + 5.588238 * float(frame & 63u)),
                             Ign(vec2(cell.y, cell.x) + 3.0 + 7.1 * float(frame & 63u)));
     const float power = min(exp2(13.0 * gloss), 4096.0);
+    const float alpha = ggx ? GgxAlpha(gloss) : 0.0;
     const bool use_sky = (flags & FlagSky) != 0u;
     const bool use_screen = (flags & (FlagScreen | FlagReflectScreen)) != 0u;
     const bool use_sky_map = (flags & FlagSkyMap) != 0u;
@@ -5200,6 +5340,7 @@ void main() {
     const uint rays = min(ReflectRays(base_gloss), ReflectRaysMax);
     const bool probed = scene_jitter.z >= 0.0 && cell == ivec2(scene_jitter.zw) / 2;
     vec3 sum = vec3(0.0);
+    float sum_weight = 0.0;
     // For the cell's hit distance (SpecHit*): the rays' weights and their weighted parallax.
     float hit_weight = 0.0, hit_parallax = 0.0;
     ReflectDirect direct[ReflectRaysMax];
@@ -5207,15 +5348,43 @@ void main() {
     HangBegin(4u, index); // the hang probe (reflection cells)
     for (uint i = 0u; i < rays; ++i) {
         const vec2 u = fract(noise + vec2(0.7548777, 0.5698403) * float(i + 1u));
-        // A half vector from the Blinn-Phong lobe: cos theta = u^(1 / (power + 1)).
-        const float cos_t = pow(max(u.x, 1e-6), 1.0 / (power + 1.0));
-        const float sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
-        const float phi = 6.2831853 * u.y;
-        const vec3 h = normalize(tangent * (cos(phi) * sin_t) + bitangent * (sin(phi) * sin_t) +
-                                 normal * cos_t);
-        vec3 direction = reflect(-v, h);
-        if (dot(direction, normal) <= 0.0) {
-            direction = reflect(-v, normal);
+        vec3 direction;
+        float sample_weight = 1.0;
+        if (ggx) {
+            direction = reflect(-v, SampleGgxVndf(normal, v, alpha, u));
+            float n_l = dot(normal, direction);
+            if (n_l <= 0.0) {
+                // Try another visible normal without advancing the cache's random sequence.
+                const uint retry = Hash(index ^ Hash(frame ^ Hash(i)));
+                const vec2 retry_u = vec2(Hash(retry ^ 0x846ca68bu) >> 8u,
+                                          Hash(retry ^ 0x9e3779b9u) >> 8u) * (1.0 / 16777216.0);
+                direction = reflect(-v, SampleGgxVndf(normal, v, alpha, retry_u));
+                n_l = dot(normal, direction);
+                if (n_l <= 0.0) {
+                    // Keep the sampled spread instead of concentrating misses in one direction.
+                    direction = reflect(direction, normal);
+                    n_l = -n_l;
+                }
+            }
+            // Normalize Smith G1 over the samples so constant incoming light keeps its level.
+            const float cosine = max(n_l, 1e-4);
+            const float a2 = alpha * alpha;
+            sample_weight = 2.0 * cosine / (cosine + sqrt(a2 + (1.0 - a2) * cosine * cosine));
+            sum_weight += sample_weight;
+        } else {
+            // A half vector from the Blinn-Phong lobe: cos theta = u^(1 / (power + 1)).
+            const float cos_t = pow(max(u.x, 1e-6), 1.0 / (power + 1.0));
+            const float sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
+            const float phi = 6.2831853 * u.y;
+            const vec3 h = normalize(tangent * (cos(phi) * sin_t) + bitangent * (sin(phi) * sin_t) +
+                                     normal * cos_t);
+            direction = reflect(-v, h);
+            if (dot(direction, normal) <= 0.0) {
+                direction = reflect(-v, normal);
+            }
+        }
+        if (use_origin && dot(direction, launch_normal) < 0.0) {
+            direction = reflect(direction, launch_normal);
         }
         const bool sampled = sampled_cell && i == 0u;
         uint kind = 97u;
@@ -5231,7 +5400,7 @@ void main() {
             vec3 hit_normal;
             bool glow_here = true;
             // Hidden layers apply to the first segment only; later segments leave glass.
-            layer_normal = b == 0 && !pane && !contact_floor ? normal : vec3(0.0);
+            layer_normal = b == 0 && !pane && !contact_floor ? launch_normal : vec3(0.0);
             first_floor_segment = b == 0 && plain && !window;
             const bool hit_any = FirstHit(ray_origin, ray_dir, sky.w, t, hit_normal);
             first_floor_segment = false;
@@ -5277,7 +5446,7 @@ void main() {
                 kind = 99u;
             } else {
                 direct[directs++] = ReflectDirect(hit, hit_normal, albedo * throughput, glow, t,
-                                                  travelled + t, sampled);
+                                                  travelled + t, sample_weight, sampled);
                 kind = 100u;
             }
             break;
@@ -5286,16 +5455,18 @@ void main() {
             continue;
         }
         ReflectRayDone(light * throughput + glow, glow, kind, sky_from_picture, t, travelled + t,
-                       sampled, probed, distance, sum, hit_weight, hit_parallax);
+                       sampled, probed, distance, sample_weight, sum, hit_weight, hit_parallax);
     }
     for (uint k = 0u; k < directs; ++k) {
         const ReflectDirect d = direct[k];
         ReflectRayDone(d.weight * DirectLight(d.hit, d.normal) + d.glow, d.glow, 100u, false, d.t,
-                       d.way, d.sampled, probed, distance, sum, hit_weight, hit_parallax);
+                       d.way, d.sampled, probed, distance, d.sample_weight, sum, hit_weight,
+                       hit_parallax);
     }
     HangEnd();
     raw[index] =
-        PackCell(Cell(sum / float(rays), distance, normal, ReflectHistoryCap(base_gloss)));
+        PackCell(Cell(sum / (ggx ? sum_weight : float(rays)), distance, normal,
+                      ReflectHistoryCap(base_gloss)));
     reflect_hit[index] = SpecHitOf(hit_parallax / hit_weight, distance);
 }
 #endif // REFLECT
@@ -6072,10 +6243,12 @@ vec2 PixelNoise(ivec2 pixel) {
                 Ign(vec2(pixel.y, pixel.x) + 3.0 + 7.1 * float(frame & 63u)));
 }
 
+#endif // REFLECT_FINAL
+
+#if defined(REFLECT) || defined(REFLECT_FINAL)
 // A GGX microfacet normal around `n` sampled from the normals visible from `v` (toward the
 // camera; n.v > 0), roughness `alpha` (Heitz 2018, "Sampling the GGX Distribution of Visible
-// Normals"). A reflection along it needs only Fresnel times G1(l) as its weight (about 1 for
-// the glossy surfaces sampled here).
+// Normals"). Weight the reflected direction by G1(l), with Fresnel applied when shading.
 vec3 SampleGgxVndf(vec3 n, vec3 v, float alpha, vec2 u) {
     const vec3 helper = abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     const vec3 tx = normalize(cross(helper, n));
@@ -6095,7 +6268,9 @@ vec3 SampleGgxVndf(vec3 n, vec3 v, float alpha, vec2 u) {
     const vec3 m = normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 1e-6)));
     return normalize(m.x * tx + m.y * ty + m.z * n);
 }
+#endif
 
+#if defined(REFLECT_FINAL)
 // The reflection ray of a glossy surface at `world` (shading normal `n`, `v` toward the
 // camera) along one GGX-sampled direction, traced with lit hits. `above` is the side the rays
 // leave from.
@@ -6157,7 +6332,7 @@ float WaterReflectance(float fresnel) {
 // Water in a mesh marked Water: its flat, glossy pixels. A mark covers a whole mesh, and one
 // mesh can hold water and stone (a fountain: water gloss 0.78-0.93 on level triangles,
 // specular colour 0.345; the rim and walls gloss about 0.47, colour about 0.19).
-const float WaterMinGloss = 0.65, WaterLevel = 0.95;
+const float WaterMinGloss = WATER_MIN_GLOSS, WaterLevel = 0.95;
 
 // A water surface at a scene pixel on mesh `entry` (its face toward the camera; the pixel's
 // gloss already >= WaterMinGloss).

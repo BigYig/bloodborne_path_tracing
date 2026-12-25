@@ -2435,6 +2435,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 #ifndef BB_PT_PUBLIC
                      .stable_reflections = settings.rt_debug_stable_reflections,
 #endif
+                     .reflect_origins = settings.rt_precise_reflection_origins.load(),
+                     .precise_ray_origins = settings.rt_precise_ray_origins.load(),
                      .reflect_metal =
                          settings.rt_metal_reflections ? RtTuning::MetalReflections : 0.0f,
                      .sharp_metal = sharp_metal,

@@ -282,4 +282,44 @@ int main() {
     check_fog("rt_fog_quality=1\n", 4, "clamp fog environment override");
     Environment("BB_RT_FOG_QUALITY", nullptr);
     Environment("BB_RT_HIGH_RES_FOG", nullptr);
+
+    Expect(!Values{}.rt_precise_ray_origins, "precise ray origins default off");
+    Expect(!Values{}.rt_precise_reflection_origins, "precise reflection origins default off");
+    std::ofstream(path) << "rt_precise_ray_origins=1\n";
+    Load();
+    Check(High, high);
+    Expect(v.rt_precise_ray_origins && !v.rt_precise_reflection_origins,
+           "load diffuse preference independently without changing default quality");
+    std::ofstream(path) << "rt_precise_reflection_origins=1\n";
+    Load();
+    Check(High, high);
+    Expect(!v.rt_precise_ray_origins && v.rt_precise_reflection_origins,
+           "load reflection preference independently without changing default quality");
+
+    for (const bool precise_diffuse : {false, true}) {
+        for (const bool precise_reflection : {false, true}) {
+            v.rt_precise_ray_origins = precise_diffuse;
+            v.rt_precise_reflection_origins = precise_reflection;
+            for (const PtQuality quality : {Low, Med, High, Ultra, Custom}) {
+                SelectPtQuality(quality);
+                Expect(v.rt_precise_ray_origins == precise_diffuse &&
+                           v.rt_precise_reflection_origins == precise_reflection,
+                       "presets preserve both ray origin preferences independently");
+            }
+            SelectPtQuality(Ultra);
+            Save();
+            v.rt_precise_ray_origins = !precise_diffuse;
+            v.rt_precise_reflection_origins = !precise_reflection;
+            Load();
+            Check(Ultra, ultra);
+            Expect(v.rt_precise_ray_origins == precise_diffuse &&
+                       v.rt_precise_reflection_origins == precise_reflection,
+                   "restore both saved ray origin preferences");
+        }
+    }
+    std::ofstream(path) << "rt_quality=low\nrt_reflect=0\n";
+    Load();
+    Check(Low, low);
+    Expect(!v.rt_reflect && !v.rt_precise_ray_origins && !v.rt_precise_reflection_origins,
+           "older configurations retain reflections off and load missing preferences as off");
 }

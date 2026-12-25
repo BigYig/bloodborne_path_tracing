@@ -344,6 +344,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.rt_glare = key == "rt_glare" ? i != 0 : f > 0.0f;
     } else if (key == "rt_path") {
         v.rt_path = i != 0;
+    } else if (key == "rt_precise_ray_origins") {
+        v.rt_precise_ray_origins = i != 0;
+    } else if (key == "rt_precise_reflection_origins") {
+        v.rt_precise_reflection_origins = i != 0;
     } else if (key == "rt_path_denoiser") {
         v.rt_path_denoiser = std::clamp(i, 0, 1);
     } else if (key == "rt_close_bounces") {
@@ -457,6 +461,8 @@ void Load() {
     // Start from the old defaults so partial legacy files retain their original behavior.
     static const Values defaults;
     ApplyPtQuality(v, ReadPtQuality(defaults));
+    v.rt_precise_ray_origins = defaults.rt_precise_ray_origins.load();
+    v.rt_precise_reflection_origins = defaults.rt_precise_reflection_origins.load();
     v.rt_path_denoiser = defaults.rt_path_denoiser.load();
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
     v.rt_rr_problem = nullptr;
@@ -484,7 +490,9 @@ void Load() {
             // An explicit fog level takes precedence regardless of INI order.
             if (key == "rt_high_res_fog" && has_fog_quality) continue;
             has_fog_quality |= key == "rt_fog_quality";
-            has_rt_settings |= key.starts_with("rt_");
+            // Files with only ray origin preferences still use the default quality preset.
+            has_rt_settings |= key.starts_with("rt_") && key != "rt_precise_ray_origins" &&
+                               key != "rt_precise_reflection_origins";
             has_custom_values |= key == "rt_bounce_count" || key == "rt_reflect_rays" ||
                                  key == "rt_reflect_bounces" || key == "rt_half_bounce" ||
                                  key == "rt_close_bounces" || key == "rt_lamp_rays" ||
@@ -872,7 +880,8 @@ void Save() {
                  "rt_glass_reflect=%.2f\nrt_glass_grime=%.2f\n"
                  "rt_reflect_sharp=%d\n"
                  "rt_leaf_light=%d\n"
-                 "rt_path=%d\nrt_path_denoiser=%d\n"
+                 "rt_path=%d\nrt_precise_ray_origins=%d\n"
+                 "rt_precise_reflection_origins=%d\nrt_path_denoiser=%d\n"
                  "rt_reflect_bounces=%d\nrt_glass_refraction_on=%d\n"
                  "rt_water=%d\n"
                  "rt_close_bounces=%d\n"
@@ -936,6 +945,8 @@ void Save() {
                  int(v.rt_reflect_sharp.load()),
                  int(saved_pt.foliage.rt_leaf_light),
                  int(v.rt_path.load()),
+                 int(v.rt_precise_ray_origins.load()),
+                 int(v.rt_precise_reflection_origins.load()),
                  v.rt_path_denoiser.load(),
                  saved_pt.rt_reflect_bounces, int(v.rt_glass_refraction_on.load()),
                  int(v.rt_water.load()), int(saved_pt.rt_close_bounces),

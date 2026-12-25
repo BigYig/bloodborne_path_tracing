@@ -844,7 +844,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     }
     // BB_RT_PATH_TEST (PathTest* in rt_bounce_flags.h): cost tests that skip parts on every pixel.
     if (const char* env = std::getenv("BB_RT_PATH_TEST"); env) {
-        path_test = u32(std::strtoul(env, nullptr, 0));
+        path_test = u32(std::strtoul(env, nullptr, 0)) & ~(PathPreciseOrigins | PathTestReflectOrigins);
         std::printf("RT path: test %u (BB_RT_PATH_TEST):%s%s%s%s%s\n", path_test,
                     path_test & PathTestNoBounce ? " no bounce" : "",
                     path_test & PathTestNoDirect ? " no direct light" : "",
@@ -3132,6 +3132,13 @@ void RtBounce::NoteProjectiles(const std::array<float, 4>& camera) {
 bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_id,
                       VideoCore::ImageId depth_id, const CameraMotion::View& view,
                       vk::AccelerationStructureKHR tlas, const Options& options) {
+    const bool precise_reflections = options.reflect && options.reflect_origins;
+    if (precise_reflections != reflect_origins) {
+        // Clear both histories when the starting point of reflection rays changes.
+        reflect_history_valid = false;
+        reflect_final_history_valid = false;
+        reflect_origins = precise_reflections;
+    }
     // Only a successful dispatch can supply history to the next frame. The first frame
     // since the previous Record is normal, and additional frames mean one was skipped.
     const bool final_history_available =
@@ -5109,6 +5116,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     const bool camera_light_fits = bool(camera_classes[2]) == bool(path_camera_classes[2]);
     path_camera_classes = camera_classes;
+    if (options.precise_ray_origins != path_precise_origins) {
+        // Restart built-in accumulation when the first diffuse bounce starts at a different point.
+        path_history_valid = false;
+        path_precise_origins = options.precise_ray_origins;
+    }
     const bool path_fits = path_history_valid && camera_fits && camera_light_fits;
 
     frame.inv_view = view.inv_view;
@@ -5127,6 +5139,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                      camera_fits ? 1.0f : 0.0f, HistoryFrames};
     frame.frame = frame_index++;
     frame.test = path_test;
+    if (path_precise_origins) {
+        frame.test |= PathPreciseOrigins;
+    }
+    if (reflect_origins) {
+        frame.test |= PathTestReflectOrigins;
+    }
     frame.flags = (options.sky ? FlagSky : 0u) | (sun ? FlagSun : 0u);
     frame.light_count = count;
     if (hang_probe) {
@@ -6733,7 +6751,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                       .reflect_rays_glossy = rays.glossy,
                       .reflect_rays_mid = rays.mid,
                       .reflect_rays_rough = rays.rough,
-                      .sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f)},
+                      .sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
+                      .wet_gloss = RtTuning::WetGloss},
                      half_width, half_height);
         }
         {

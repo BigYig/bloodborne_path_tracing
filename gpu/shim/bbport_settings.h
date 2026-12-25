@@ -914,6 +914,10 @@ struct Values {
     std::atomic<bool> rt_extra_rough{false};
     std::atomic<int> rt_fog_quality{FogQualityCount - 1};
     std::atomic<bool> rt_path{false};
+    // Match the first diffuse ray origin to the visible surface to reduce light leaks. Saved, live.
+    std::atomic<bool> rt_precise_ray_origins{false};
+    // Match ordinary reflection ray origins to visible surfaces. Saved independently of diffuse.
+    std::atomic<bool> rt_precise_reflection_origins{false};
     std::atomic<int> rt_path_view{0};
     /// rt_close_bounces (docs/RT_SHADOWS.md, "Close bounces"): a path's hit closer than one
     /// radiance-cache patch takes its own direct light (shadow rays) and only the cache's

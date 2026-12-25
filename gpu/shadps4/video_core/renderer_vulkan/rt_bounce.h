@@ -411,6 +411,8 @@ public:
         bool extra_rough = false; ///< sample rougher reflections more often
         bool reflect_only = false; ///< debug: the picture shows the reflections alone
         bool stable_reflections = true; ///< filter resolved rough reflections across frames
+        bool reflect_origins = false; ///< reconstruct ordinary reflection starts
+        bool precise_ray_origins = false; ///< reconstruct the first diffuse bounce's start
         /// Scales the metals' reflections (rt_material.glsl Metalness), 0-1.
         float reflect_metal = 1.0f;
         /// Sharp highlights on metal (docs/RT_SHADOWS.md, "Sharp highlights"), 0-1; 0 leaves
@@ -701,7 +703,7 @@ public:
         std::array<float, 2> prev_jitter, half_size;
         std::array<float, 4> params;
         std::array<float, 4> params2;
-        u32 frame, test, flags, light_count; ///< test: BB_RT_PATH_TEST (PathTest* bits)
+        u32 frame, test, flags, light_count; ///< test: path cost tests and origin options
         std::array<float, 4> sky; ///< rgb: the sky's light, w: ray length with the sky
         std::array<float, 4> sun; ///< xyz: toward the sun, w: shadow ray length
         std::array<float, 4> gi;  ///< x: albedo boost
@@ -1976,6 +1978,8 @@ private:
     void ReportPathTiming();
     /// BB_RT_PATH_TEST: parts of TRACE PATH left out on every pixel (cost tests).
     u32 path_test = 0;
+    bool reflect_origins = false;
+    bool path_precise_origins = false;
     /// BB_RT_PATH_VARIANT=1/2: the trace pass with the bounce / the direct light compiled out.
     vk::UniquePipeline path_variant_pipeline;
     /// The "Path cost" view (Options::path_view PathViewCost): the trace pass showing its cost.

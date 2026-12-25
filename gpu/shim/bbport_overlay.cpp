@@ -1495,7 +1495,7 @@ void Menu() {
     }
     const bool pt_requested = s.rt_supported && s.rt_path && !bounce_problem;
     const bool pt_active = pt_requested && rt_started;
-    // Allow both preferences to be set before the first path tracing restart.
+    // Allow these preferences to be set before the first path tracing restart.
     ImGui::BeginDisabled(!pt_requested);
     ImGui::Indent();
     PtDenoiserControl(s, pt_active);
@@ -1503,6 +1503,14 @@ void Menu() {
         ImGui::TextWrapped("Ray Reconstruction turns on live resolution and turns off Sharp UI "
                            "and depth of field at startup.");
     }
+    Checkbox("Precise ray origins", s.rt_precise_ray_origins);
+    Hint("Starts the first bounced light rays closer to the visible surface to reduce light "
+         "leaks. This can increase GPU cost.");
+    ImGui::BeginDisabled(!s.rt_reflect);
+    Checkbox("Precise reflection origins", s.rt_precise_reflection_origins);
+    Hint("Starts ordinary reflection rays closer to the visible surface. "
+         "This can increase GPU cost.");
+    ImGui::EndDisabled();
     PtQualityControls(s);
     ImGui::Unindent();
     ImGui::EndDisabled();
