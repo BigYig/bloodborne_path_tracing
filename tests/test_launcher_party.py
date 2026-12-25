@@ -29,13 +29,14 @@ class PartyTest(unittest.TestCase):
 
         def urlopen(request, timeout):
             seen.update(url=request.full_url, body=json.loads(request.data), auth=request.get_header('Authorization'),
-                        method=request.get_method())
+                        method=request.get_method(), user_agent=request.get_header('User-agent'))
             return Reply(json.dumps({'name': 'Medo', 'party': None}).encode())
         with mock.patch.object(L.bbport_tls, 'urlopen', urlopen):
             status, answer = L.party_call('join', {'code': 'SM-ABCD-EFGH'}, 'k3y')
         self.assertEqual((status, answer), (200, {'name': 'Medo', 'party': None}))
         self.assertEqual(seen, {'url': L.COMMUNITY_SERVER + '/party/v1/join', 'body': {'code': 'SM-ABCD-EFGH'},
-                                'auth': 'Bearer k3y', 'method': 'POST'})
+                                'auth': 'Bearer k3y', 'method': 'POST',
+                                'user_agent': 'bbport-launcher/1.9.9'})
 
     def test_a_refusal_gives_the_servers_reason(self):
         def urlopen(request, timeout):

@@ -791,7 +791,7 @@ class SetupMixin:
             minutes = int(self.var('test_minutes', 'app').get() or 10)
             runs = _('{} minutes').format(minutes)
         w, h = self.display_size()
-        info = {'Launcher': f'v{L.VERSION}', 'Graphics card': self.gpu_line or '?',
+        info = {'Launcher': f'v{L.VERSION_TEXT}', 'Graphics card': self.gpu_line or '?',
                 'Processor': self.cpu.name if self.cpu else '?', 'Memory': f'{self.ram} GB', 'Display': f'{w} × {h}',
                 'Windows': platform.version(), 'Game': ' '.join(L.game_info(self.var('game_dir', 'app').get()) or ()),
                 'Settings': self.diagnostics().split('Settings: ', 1)[-1].split('\n', 1)[0]}
@@ -2197,7 +2197,7 @@ class SetupMixin:
     def diagnostics(self):
         """A plain summary for asking for help (Discord, forum), in English."""
         import platform
-        lines = [f'Bloodborne PC port launcher v{L.VERSION} - system check']
+        lines = [f'Bloodborne PC port launcher v{L.VERSION_TEXT} - system check']
         gpu, manual, _name = self.detected_gpu()
         lines.append(f'GPU: {self.gpu_line or "not detected"}'
                      + (f' -> {gpu.label} ({gpu.vram} GB, score {gpu.score})' if gpu else '')

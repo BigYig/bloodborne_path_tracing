@@ -75,13 +75,13 @@ class GameRunsAlreadyTests(unittest.TestCase):
         popen.assert_not_called()
         save_ini.assert_not_called()
 
-    def test_import_respec_and_update_wait_for_any_game(self):
+    def test_import_and_respec_wait_for_any_game(self):
         source = (ROOT / 'launcher' / 'bbport_launcher_win.py').read_text(encoding='utf-8')
         respec = source[source.index('def open_respec'):source.index('user = Path(', source.index('def open_respec'))]
-        update = source[source.index('def install_version'):source.index('if not FROZEN or not url')]
         setup = (ROOT / 'launcher' / 'bbport_setup.py').read_text(encoding='utf-8')
         imports = setup[setup.index('def import_save'):setup.index('user, here =', setup.index('def import_save'))]
-        for text in (respec, update, imports):
+        self.assertFalse(hasattr(L.Launcher, 'install_version'))
+        for text in (respec, imports):
             self.assertIn('self.game_running()', text)
         ui = bare_launcher()
         with mock.patch.object(L, 'game_underway', return_value=True):
@@ -489,7 +489,10 @@ class HandEditedFileTests(unittest.TestCase):
             popen.return_value.wait.return_value = 0
             settings = dict(L.APP_DEFAULTS, user_dir=str(self.folder / 'user'), auto_backup=False)
             self.assertEqual(L.play_without_window(settings), 0)
-        self.assertEqual((self.folder / 'user' / 'last_run.log').read_text(encoding='utf-8'), 'Settings: repaired\n')
+        log = (self.folder / 'user' / 'last_run.log').read_text(encoding='utf-8')
+        header, repair = log.splitlines()
+        self.assertRegex(header, r'^PT time: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$')
+        self.assertEqual(repair, 'Settings: repaired')
 
     def start_without_window(self, **online):
         """play_without_window with these online settings: the game's environment and the log's first lines."""
@@ -640,13 +643,13 @@ class WrongClockTests(unittest.TestCase):
         with mock.patch('http.client.HTTPConnection', return_value=answer) as connect:
             self.assertAlmostEqual(L.clock_off('example.org'), 7200, delta=60)
         connect.assert_called_once_with('example.org', 80, timeout=6)
+        answer.request.assert_called_once_with('HEAD', '/', headers={'User-Agent': 'bbport-launcher/1.9.9'})
         with mock.patch('http.client.HTTPConnection', side_effect=OSError('offline')):
             self.assertIsNone(L.clock_off('example.org'))
 
     def test_the_messages_that_show_it(self):
         source = (ROOT / 'launcher' / 'bbport_launcher_win.py').read_text(encoding='utf-8')
-        for call in ('connection_error(error, COMMUNITY_SERVER)', 'connection_error(failure, RELEASES_API)',
-                     'connection_error(failure, url)'):
+        for call in ('connection_error(error, COMMUNITY_SERVER)', 'connection_error(failure, FSR4_BASE)'):
             self.assertIn(call, source)
 
 

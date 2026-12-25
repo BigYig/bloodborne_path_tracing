@@ -10,14 +10,15 @@ import bbport_news  # noqa: E402
 
 
 class NewsTests(unittest.TestCase):
-    def test_this_version_has_notes(self):
-        notice, sections = bbport_news.notes(L.VERSION)
+    def test_base_port_version_has_notes(self):
+        notice, sections = bbport_news.notes(L.BASE_PORT_VERSION)
         self.assertTrue(sections and all(title and items for title, items in sections))
         with patch.object(bbport_news, 'L', L):
             self.assertTrue(notice is None or notice())
 
     def test_pt_launcher_has_no_upstream_news_surface(self):
-        self.assertTrue(L.VERSION_TEXT.endswith(' PT'))
+        self.assertEqual(L.VERSION, '1.0.0')
+        self.assertEqual(L.VERSION_TEXT, '1.0.0 PT')
         self.assertFalse(hasattr(L.Launcher, 'maybe_show_news'))
         self.assertFalse(hasattr(L.Launcher, 'open_news'))
 

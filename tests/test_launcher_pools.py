@@ -35,9 +35,11 @@ class PoolTests(unittest.TestCase):
 
     def test_the_supermedo_pool_plays_on_supermedo_server(self):
         settings = {**L.APP_DEFAULTS, 'online': True, 'online_pool': 'supermedo'}
-        env = L.game_environment(settings)
+        with mock.patch.dict(os.environ):
+            os.environ.pop('BB_CLIENT_VERSION', None)
+            env = L.game_environment(settings)
         self.assertEqual((env['BB_SHADNET_SERVER'], env['BB_COMMUNITY_SERVER']), (L.SUPERMEDO_SERVER, L.COMMUNITY_SERVER))
-        self.assertTrue(env['BB_CLIENT_VERSION'].startswith('bbport/'))
+        self.assertEqual(env['BB_CLIENT_VERSION'], 'bbport/1.9.9')
 
     def test_the_game_server_is_supermedo_servers(self):
         self.assertIn('supermedo.com', L.COMMUNITY_SERVER)

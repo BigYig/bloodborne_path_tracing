@@ -38,8 +38,10 @@ CONFIG_FILE = CONFIG_DIR / 'settings.json'
 PATCH_VERSION = '01.09'
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-VERSION = '1.9.9'
+VERSION = '1.0.0'
 VERSION_TEXT = f'{VERSION} PT'
+# Requests from the launcher and game use the base port version for server compatibility.
+BASE_PORT_VERSION = '1.9.9'
 # The port's Discord application (discord.com/developers: its Application ID; an art asset named
 # "bloodborne" is the picture). Empty: no Discord status, and its setting is not shown.
 DISCORD_APPLICATION_ID = '1563260197835907232'
@@ -1193,7 +1195,7 @@ def party_call(call, body=None, key=''):
     request = urllib.request.Request(COMMUNITY_SERVER + '/party/v1/' + call, data=json.dumps(body or {}).encode(),
                                      method='POST', headers={'Content-Type': 'application/json',
                                                              'Authorization': 'Bearer ' + key,
-                                                             'User-Agent': f'bbport-launcher/{VERSION}'})
+                                                             'User-Agent': f'bbport-launcher/{BASE_PORT_VERSION}'})
     try:
         with bbport_tls.urlopen(request, timeout=20) as response:
             return response.status, json.loads(response.read())
@@ -1454,9 +1456,8 @@ def game_environment(s, graphics=None, *, pt_diagnostics=False):
             env['BB_PROBE'] = str(BBSC_LAUNCH)
             env['BBSC_EMULATOR'] = str(PORT_DIR / 'bin' / 'bb-probe.exe')
             env.update(bbport_seamless.environment(s))  # the difficulty and options chosen on the Online page
-    # Which build a server sees (shadNet's client version).
-    # The servers tell clients apart by this User-Agent: name/version (bbport/1.9.1).
-    env.setdefault('BB_CLIENT_VERSION', f'bbport/{VERSION}')
+    # shadNet identifies the game by its client name and base port version.
+    env.setdefault('BB_CLIENT_VERSION', f'bbport/{BASE_PORT_VERSION}')
     # Started from Steam, the game gets Steam's Vulkan layers. Its shader pre-caching (Fossilize) cannot record
     # the port's pipelines ("Fossilize ERROR: Cannot copy unknown pNext"), and a tester's AMD driver crashed
     # right after; the port keeps its own pipeline cache. Steam's overlay stays.
@@ -6518,7 +6519,7 @@ def clock_off(host):
     try:
         connection = http.client.HTTPConnection(host, 80, timeout=6)
         try:
-            connection.request('HEAD', '/', headers={'User-Agent': f'bbport-launcher/{VERSION}'})
+            connection.request('HEAD', '/', headers={'User-Agent': f'bbport-launcher/{BASE_PORT_VERSION}'})
             date = connection.getresponse().getheader('Date')
         finally:
             connection.close()
