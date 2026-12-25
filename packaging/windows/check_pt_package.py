@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Reject incomplete PT packages and accidental developer builds before making the ZIP."""
+import csv
 from pathlib import Path
 import re
 import sys
 
 from stage_pt_notices import MSYS2_PACKAGES, VENDORED_PACKAGES
+from stage_release_notices import check as check_release_notices
 
 WORLD_FILES = ('rt_areas.txt', 'rt_lamp_marks.txt', 'rt_mesh_marks.txt', 'rt_sprite_marks.txt')
 REQUIRED = ('Bloodborne.exe', 'Play Bloodborne.exe', '_internal/base_library.zip',
             '_internal/python314.dll', 'bin/bb-probe.exe', 'bin/SDL3.dll', 'run.py',
+            'RELEASE_NOTES.md',
             'scripts/game_dir.py', 'scripts/prepare.py', 'patches/Bloodborne.xml',
             'bin/LocalChalice/catalog.bin', 'licenses/LICENSE-BB.Chalices.Reborn.txt',
             'bin/fsr24/amd_fidelityfx_upscaler_dx12.dll', 'bin/fsr24/amd_fidelityfx_upscaler_vk.dll',
@@ -43,11 +46,12 @@ def check_notices(root):
             raise ValueError(f'Missing README credit {credit}')
 
 
-def check(root):
+def check(root, msys2_root=None):
     check_notices(root)
     for name in REQUIRED:
         if not (root / name).is_file() or not (root / name).stat().st_size:
             raise ValueError(f'Missing package file {name}')
+    check_release_notices(root, msys2_root)
     for path in root.rglob('*'):
         if (path.name in PRIVATE or '.before-' in path.name or path.suffix in ('.bak', '.log')
                 or path.relative_to(root).as_posix() == '_internal/assets/tests'):
@@ -77,7 +81,8 @@ def check(root):
 
 if __name__ == '__main__':
     try:
-        check(Path(sys.argv[1]))
-    except (ValueError, OSError) as error:
+        msys2_root = Path(sys.argv[2]).absolute() if len(sys.argv) > 2 else None
+        check(Path(sys.argv[1]).absolute(), msys2_root)
+    except (ValueError, OSError, csv.Error) as error:
         sys.exit(str(error))
     print('PT package layout and public renderer verified')

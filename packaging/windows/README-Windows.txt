@@ -1,8 +1,18 @@
-Bloodborne Path Tracing for Windows
-===================================
+Bloodborne Path Tracing for Windows v1.0.0
+==========================================
 
-This unofficial path tracing preview builds on Supermedo's Windows 1.9.9 release.
-Extract it into its own writable folder, separate from any other installation.
+This unofficial project builds on Supermedo's Windows 1.9.9 release.
+Back up your saves before playing. See RELEASE_NOTES.md for known issues.
+Extract the player ZIP into its own writable folder, separate from any other installation.
+
+Graphics component terms
+- Review COMPONENT_TERMS.md and the supplier documents in the license list on first start.
+  Select the agreement checkbox and Continue to use the included graphics components.
+  Cancel closes the packaged launcher. Nothing is sent online by this step.
+- The launcher remembers the document fingerprint in
+  %APPDATA%\bbport-pt-launcher\component-terms.sha256. Changed terms require a new review.
+- See THIRD_PARTY.md for the free software licenses, corresponding source archives and
+  a guide to licenses/runtime-sources.csv. Source downloads are available separately.
 
 No game files are included. You need your own decrypted dump of Bloodborne, any retail edition
 (US CUSA00900, EU CUSA00207, the Game of the Year editions such as CUSA03173, ...): the folder
@@ -16,7 +26,8 @@ Requirements
   instructions of the PS4's processor (AVX, BMI1, MOVBE, LZCNT). Intel 2nd and 3rd generation
   (Sandy and Ivy Bridge) run with translated instructions, best effort. On a processor without
   AVX (many Pentium and Celeron models) the game says what is missing.
-- A Vulkan 1.3 graphics card with a current driver.
+- A Vulkan 1.3 graphics card with a current driver. Path tracing requires hardware ray tracing,
+  ray queries, acceleration structures and ray tracing position fetch.
 - About 6 GB of free memory commit (RAM + page file), 10 GB for 1440p/4K output.
 - Python is included. AMD's DirectX 12 FSR 4 and frame generation features may require
   the Microsoft Visual C++ Redistributable for x64.

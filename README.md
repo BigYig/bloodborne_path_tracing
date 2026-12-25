@@ -1,4 +1,4 @@
-# Bloodborne Path Tracing for Windows
+# Bloodborne Path Tracing for Windows v1.0.0
 
 **Unofficial Windows project based on [Supermedo’s Bloodborne for Windows 1.9.9](https://github.com/Supermedo/bloodborne_pc/releases/tag/windows-v1.9.9)** · [base source](https://github.com/Supermedo/bloodborne_pc/tree/17b8264ff178d46a90024a046293d16e35865fb6)
 
@@ -12,6 +12,14 @@ resolution and effects patches. This project is unaffiliated with Sony Interacti
 and FromSoftware.
 
 ## Player guide
+
+Download `Bloodborne-Path-Tracing-v1.0.0-Windows.zip` from Releases. Back up your saves
+before playing. See `RELEASE_NOTES.md` for preset tips, known issues and reporting instructions.
+
+Read [the graphics component terms](COMPONENT_TERMS.md) before using the Windows package.
+On first start, the launcher asks you to review the terms for the included graphics files.
+See [third-party software and sources](THIRD_PARTY.md) for the matching source packages,
+their manifests and the licenses for the individual components.
 
 Extract the Windows package to a writable folder kept separate from other port installations.
 Open `Bloodborne.exe`, select the game folder containing `eboot.bin`, choose a PT quality preset
@@ -65,7 +73,7 @@ worked on [the Windows port by Mohammed Albarghouthi (Supermedo)](https://github
 [bbport](https://github.com/deadinside28/bloodborne_pc) and [shadPS4](https://github.com/shadps4-emu/shadPS4).
 The [original bbport README](https://github.com/Supermedo/bloodborne_pc/blob/windows-v1.9.9/docs/original-readme/README.md) records the history of the port.
 
-As of 23 December 2026 this fork adds path-traced lighting, reflections, water, volumetric
+Bloodborne Path Tracing v1.0.0 adds path-traced lighting, reflections, water, volumetric
 fog, quality presets and optional DLSS Ray Reconstruction to Windows 1.9.9.
 
 Online play uses the network, NP and shadNet code of [shadPS4](https://github.com/shadps4-emu/shadPS4)

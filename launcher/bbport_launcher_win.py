@@ -6877,13 +6877,35 @@ def restore_benchmark_backup(user):
 def main():
     global LANG
     args = sys.argv[1:]
-    if args and args[0] in ('--run', '--script'):
+    if args[:1] == ['--script']:
         sys.exit(run_role(args))
+    game_runner = args[:1] == ['--run']
     if args[:1] == ['--after'] and len(args) >= 2:
         wait_for_exit(args[1])
         args = args[2:]
     if args[:1] == ['--install-update']:
         sys.exit('Updates are disabled in this path tracing build.')
+    if not game_runner:
+        # Set DPI awareness before either launcher window creates its Tk root.
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+    if FROZEN:
+        import bbport_component_terms
+
+        def report_terms_error(message):
+            if game_runner:
+                attach_stdio()
+                print(message, file=sys.stderr)
+            else:
+                ctypes.windll.user32.MessageBoxW(None, message, 'Graphics component terms', 0x10)
+
+        if not bbport_component_terms.ensure_accepted(PORT_DIR, CONFIG_DIR, interactive=not game_runner,
+                                                      report_error=report_terms_error):
+            sys.exit(1)
+    if game_runner:
+        sys.exit(run_role(args))
     saved = load_settings()
     settings = {**APP_DEFAULTS, **saved}
     settings.update(settled_online(settings, saved))  # also for --play: Steam and shortcuts skip the window
@@ -6929,10 +6951,6 @@ def main():
             # Ended with an error: the launcher opens on Help with what the log names, as after its own Play
             # (from Steam or a shortcut the game used to close without a word).
             page, failed = ('graphics', None) if result is None else ('help', result)
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled displays
-    except (AttributeError, OSError):
-        pass
     if not one_launcher():
         sys.exit(0)  # the open launcher comes to the front
     import tkinter as tk

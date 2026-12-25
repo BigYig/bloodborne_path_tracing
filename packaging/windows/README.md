@@ -66,7 +66,34 @@ For build/CI checks, `bash packaging/windows/package.sh --zip-only` creates the
 ZIP from fresh staging files and leaves an existing playable
 `dist/bbport-pt-windows/` copy untouched.
 Both modes also write `dist/fsr4vk-v0.4.3-amdfix-src.zip`. Publish this
-corresponding-source archive alongside `dist/bbport-pt-windows.zip`.
+corresponding-source archive alongside the player, project source, runtime source archive
+and SHA-256 checksums. Keep the filenames in `RELEASE_NOTES.md` and `THIRD_PARTY.md` in sync.
+
+### Runtime sources for v1.0.0
+
+The player package checks DLL names and SHA-256 hashes against
+[`runtime-sources.csv`](runtime-sources.csv). The inventory describes this release.
+A new MSYS2 toolchain may produce a different DLL set. Review its package ownership,
+matching source versions, hashes and notices before updating the inventory.
+
+For each distinct `source_url`, download the original MSYS2 archive and its adjacent
+`.sig` file into a local cache. Use the basename in `archive_member` for the file on disk.
+Verify each detached signature against a trusted MSYS2 keyring. Keep the signatures and
+archive bytes intact. For example, from an MSYS2 shell with a populated local cache, run
+
+```bash
+set -e
+for archive in out/runtime-cache/*.src.tar.zst; do
+    gpgv --keyring /etc/pacman.d/gnupg/pubring.gpg "$archive.sig" "$archive"
+done
+python packaging/windows/runtime_sources.py --cache out/runtime-cache --output out/bbport-pt-1.0.0-runtime-sources.zip
+python packaging/windows/runtime_sources.py --check out/bbport-pt-1.0.0-runtime-sources.zip
+```
+
+The helper checks hashes and archive contents. Verify signature authenticity separately.
+Use a fresh output path. The first-run graphics agreement is specific to the installed
+supplier files. Its local fingerprint covers the displayed documents. Changing the groups
+or the documents triggers a new review. The internal runner never accepts on a user's behalf.
 
 `run.py` is the Windows `run.sh` (same variables; works from a plain Windows Python too).
 The FSR 4.1 integration initializes installed-driver discovery for the GUI,

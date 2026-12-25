@@ -64,7 +64,7 @@ if [[ ! -x out/pyenv/Scripts/python.exe ]]; then
     "$python" -m venv out/pyenv
 fi
 # Pillow draws the launcher's look (launcher/bbport_theme.py) and scales the cover art.
-out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyinstaller pillow
+out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check 'pyinstaller==6.22.3' 'pillow==13.0.0'
 echo "Freezing the launcher with Python $(minor_of out/pyenv/Scripts/python.exe)," \
      "PyInstaller $(out/pyenv/Scripts/python.exe -m PyInstaller --version | tr -d '\r')"
 # The scripts run inside Bloodborne.exe (--script): the standard modules they import come along.
@@ -136,7 +136,8 @@ cp out/fsr24/amd_fidelityfx_framegeneration_dx12.dll "$dest/bin/fsr24/"
 out/pyenv/Scripts/python.exe packaging/windows/prepare_fsr4vk.py --stage "$dest/fsr4vk"
 # Legacy CPU (Intel 3rd generation and older): the translation plan scripts/cpu_compat.py applies.
 mkdir -p "$dest/tools" && cp tools/legacy-cpu-plan.json "$dest/tools/"
-cp run.py LICENSE packaging/windows/README-Windows.txt "$dest/"
+# Include the release notes beside the Windows setup guide for offline reference.
+cp run.py LICENSE RELEASE_NOTES.md packaging/windows/README-Windows.txt "$dest/"
 # Offline Chalice Glyphs (docs/LOCAL_CHALICE.md): the glyph catalog beside bb-probe.exe.
 mkdir -p "$dest/bin/LocalChalice"
 cp data/local_chalice/catalog.bin "$dest/bin/LocalChalice/"
@@ -183,9 +184,13 @@ cp launcher/assets/fonts/Inter-LICENSE.txt "$dest/licenses/Inter-OFL.txt"
 cp gpu/bbnet/SHADNET-PORT.md "$dest/licenses/online-code-NOTICE.md"
 out/pyenv/Scripts/python.exe packaging/windows/stage_pt_notices.py \
     "$(cygpath -w "$dest")" "$(cygpath -w "$msys2_root")"
+# Record the exact runtime DLLs and ship their notices before creating the archive.
+out/pyenv/Scripts/python.exe packaging/windows/stage_release_notices.py \
+    "$(cygpath -w "$dest")" "$(cygpath -w "$msys2_root")"
 find "$dest" -name __pycache__ -prune -exec rm -r {} +
 # The program files of this version (bbport-files.json): run.py and Help find mixed versions with it.
-out/pyenv/Scripts/python.exe packaging/windows/check_pt_package.py "$dest"
+out/pyenv/Scripts/python.exe packaging/windows/check_pt_package.py \
+    "$(cygpath -w "$dest")" "$(cygpath -w "$msys2_root")"
 out/pyenv/Scripts/python.exe scripts/package_files.py --write "$dest" "$(sed -n "s/^VERSION = '\(.*\)'$/\1/p" launcher/bbport_launcher_win.py)-pt"
 mkdir -p "$dist_dir"
 # Publish this source archive alongside the Windows ZIP; SOURCE.txt names both the

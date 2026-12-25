@@ -24,7 +24,7 @@ class PackageNotices(unittest.TestCase):
             path = self.license(name)
             path.parent.mkdir(parents=True)
             path.write_bytes(name.encode('ascii') + b' license\r\n')
-        for name in ('README-Windows.txt', 'LICENSE', 'docs/INPUT.md',
+        for name in ('README-Windows.txt', 'LICENSE', 'docs/INPUT.md', 'COMPONENT_TERMS.md', 'THIRD_PARTY.md',
                      'licenses/online-code-NOTICE.md', 'licenses/bbport_dlss-LICENSE.txt',
                      'licenses/GPL-3.0.txt'):
             path = self.dest / name
