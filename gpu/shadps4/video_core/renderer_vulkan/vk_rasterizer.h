@@ -474,6 +474,7 @@ private:
     bool rt_path_recorded = false;             // path tracing ran this frame
     bool rt_rr_guides_recorded = false;        // this frame's guides are recorded (RtRrGuides)
     const char* rt_rr_frame_problem = nullptr;  // status for this frame's denoiser selection
+    void UpdateMarkedGlass();
     std::vector<u32> rt_marked_glass; ///< the entries marked Glass (RtAccel::SetMarkedGlass)
     /// See-through glass: per cache entry, 1 = its G-buffer draws are left out (as of cache
     /// generation `rt_hidden_generation`). `rt_hide_draw`: the current draw is one of them.

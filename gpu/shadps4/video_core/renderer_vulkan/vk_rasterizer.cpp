@@ -1553,6 +1553,41 @@ static u64 RtGlassMesh(u64 shader, u64 indices, u32 index_count) {
     return shader ^ (indices * 0x9e3779b97f4a7c15ull) ^ (u64(index_count) << 1);
 }
 
+void Rasterizer::UpdateMarkedGlass() {
+    const auto& settings = BbSettings::Get();
+    // A Glass mark applies to all placements of a mesh except forward panes, which have
+    // their own placement marks. Tinted panes keep their original game draw.
+    rt_marked_glass.clear();
+    const auto marks = rt_marks ? std::span<const u32>{rt_marks->EntryMarks()}
+                                : std::span<const u32>{};
+    for (u32 e = 0; e < marks.size(); ++e) {
+        if ((marks[e] & RtMeshMarks::Glass) != 0) {
+            rt_marked_glass.push_back(e);
+        }
+    }
+    const bool glass_changed =
+        rt_accel->SetMarkedGlass(rt_cache->Generation(), rt_marked_glass, marks);
+    // See-through glass: from the next frame the glass's G-buffer draws are left out.
+    const bool see_through = settings.rt_glass_see_through &&
+                             settings.rt_glass_through && settings.rt_reflect;
+    if (glass_changed || see_through != rt_see_through) {
+        rt_see_through = see_through;
+        rt_hidden_generation = rt_cache->Generation();
+        rt_hidden_entries =
+            see_through ? rt_accel->MarkedGlassEntries() : std::vector<u8>{};
+        rt_hidden_meshes.clear();
+        const auto entries = rt_cache->Entries();
+        for (size_t i = 0; i < rt_hidden_entries.size() && i < entries.size(); ++i) {
+            // Only the pane's exact forward draw can use its glass mark.
+            if (rt_hidden_entries[i] && !entries[i].ForwardPane()) {
+                const auto& key = entries[i].key;
+                rt_hidden_meshes.insert(RtGlassMesh(key.shader, key.indices,
+                                                    key.index_count));
+            }
+        }
+    }
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     if (DrawPipe::OnStageB()) {
@@ -1663,11 +1698,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const RtCpuScope cpu{RtCpuProfile::CacheFrameStart};
             rt_cache->OnFrameStart();
         }
+        // A change of light set can keep the geometry cache. Refresh hidden meshes and
+        // glass before building the scene and drawing the first frame in the new area.
+        const bool scope_changed = rt_marks && rt_marks->UpdateScope();
+        const bool tracing = rt_cache->Active() && BbSettings::Get().rt_path;
+        if (scope_changed && tracing) {
+            rt_marks->Record();
+            if (rt_hidden_generation == rt_cache->Generation()) {
+                UpdateMarkedGlass();
+            }
+        }
+        if (!tracing && rt_see_through) {
+            rt_hidden_entries.clear();
+            rt_hidden_meshes.clear();
+            rt_see_through = false;
+        }
         {
             const RtCpuScope cpu{RtCpuProfile::AccelFrameStart};
-            rt_accel->OnFrameStart(rt_cache->Active() && BbSettings::Get().rt_path
-                                       ? rt_marks.get()
-                                       : nullptr);
+            rt_accel->OnFrameStart(tracing ? rt_marks.get() : nullptr);
         }
         // Opaque entries built on the GPU no longer need their world positions.
         rt_cache->ReleaseWorld();
@@ -2406,6 +2454,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                              ? rt_baked->CameraLightClasses()
                              : 0,
                      .cache_generation = rt_cache->Generation(),
+                     .mark_revision = rt_marks ? rt_marks->LightingRevision() : 0,
                      .probe_u = settings.probe_u,
                      .probe_v = settings.probe_v,
                      .surface_table = rt_cache->SurfaceTable(),
@@ -2619,38 +2668,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     }
                 }
             }
-            // A Glass mark applies to all placements of a mesh except forward panes, which have
-            // their own placement marks. Tinted panes keep their original game draw.
-            rt_marked_glass.clear();
-            const auto marks = rt_marks ? std::span<const u32>{rt_marks->EntryMarks()}
-                                        : std::span<const u32>{};
-            for (u32 e = 0; e < marks.size(); ++e) {
-                if ((marks[e] & RtMeshMarks::Glass) != 0) {
-                    rt_marked_glass.push_back(e);
-                }
-            }
-            const bool glass_changed =
-                rt_accel->SetMarkedGlass(rt_cache->Generation(), rt_marked_glass, marks);
-            // See-through glass: from the next frame the glass's G-buffer draws are left out.
-            const bool see_through = settings.rt_glass_see_through &&
-                                     settings.rt_glass_through && settings.rt_reflect;
-            if (glass_changed || see_through != rt_see_through) {
-                rt_see_through = see_through;
-                rt_hidden_generation = rt_cache->Generation();
-                rt_hidden_entries =
-                    see_through ? rt_accel->MarkedGlassEntries() : std::vector<u8>{};
-                rt_hidden_meshes.clear();
-                const auto entries = rt_cache->Entries();
-                for (size_t i = 0; i < rt_hidden_entries.size() && i < entries.size(); ++i) {
-                    // Only the pane's exact forward draw can use its glass mark.
-                    if (rt_hidden_entries[i] && !entries[i].ForwardPane()) {
-                        const auto& key = entries[i].key;
-                        rt_hidden_meshes.insert(RtGlassMesh(key.shader, key.indices,
-                                                            key.index_count));
-                    }
-                }
-            }
-            if (see_through && rt_cache->Frame() >= rt_glass_next_log) {
+            UpdateMarkedGlass();
+            if (rt_see_through && rt_cache->Frame() >= rt_glass_next_log) {
                 rt_glass_next_log = rt_cache->Frame() + 300;
                 const auto& n = rt_glass_counts;
                 std::printf("RT glass: see-through: %zu meshes; G-buffer draws of them %u (entry "

@@ -374,6 +374,8 @@ public:
         u32 camera_class_count = 0;         ///< valid rows in its camera-light table
         /// RtGeometryCache::Generation: a new area empties the radiance cache.
         u64 cache_generation = 0;
+        /// A mesh edit or a different set of active overrides changes cached lighting only.
+        u64 mark_revision = 0;
         /// The GI probe (`RT GI: probe` in the log): the menu's cursor over the frame, as a
         /// fraction of its size (negative: none).
         float probe_u = -1.0f, probe_v = -1.0f;
@@ -727,6 +729,8 @@ public:
         /// of its spread; its colour, 0. A placed beam: its rectangle's centre, -1; its
         /// half-width axis (m), the reach; the beam, the spread; its colour, its half height.
         std::array<float, 16 * MaxWindowLights> window_lights;
+        /// Rectangle normal and its dot product with the beam direction, zero for other beams.
+        std::array<float, 4 * MaxWindowLights> beam_planes;
         /// Three vec4 per light: world position, k; diffuse colour, flags (1: fresh in its
         /// slot; 2: a young effect's light that gives no bounce light, KnownLamp::drawn_records
         /// < EffectSettled); specular colour, specular exponent scale.
@@ -1552,6 +1556,7 @@ private:
     // Radiance cache: the light settings it was filled with (a change empties it) and its log.
     bool cache_filled = false;
     u64 cache_generation = 0;
+    u64 cache_mark_revision = 0;
     u32 cache_light_flags = 0;
     std::array<float, 18> cache_light_settings{}; ///< Record clears the cache when these change
     std::array<u32, 16> cache_stats_last{};

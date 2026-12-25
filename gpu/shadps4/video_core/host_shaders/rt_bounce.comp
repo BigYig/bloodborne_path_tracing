@@ -112,6 +112,9 @@ layout(binding = 0, std430) readonly buffer Frame {
                        // spread; its colour (WindowLightRay). A placed beam (PlacedBeam):
                        // its rectangle's centre and -1; the half-width axis (m) and the reach;
                        // the beam; its colour and the half height (m)
+    // A tilted placed beam keeps its panel fixed. Its normal and cosine to the beam are
+    // independent of the emitted direction. Zero means the original perpendicular beam.
+    vec4 beam_plane[32];
     vec4 lights[768]; // three per light (RtBounce::MaxLights): world position, k = 1/radius^2;
                        // diffuse colour, flags (LampFresh, LampTransient, LampFalloff);
                        // specular colour, the specular exponent scale (float 7 of the light's
@@ -1264,7 +1267,7 @@ vec3 Through(vec3 origin, vec3 direction, float t_max);
 // beam's spread, meets the window's glass before anything else.
 const uint MaxWindowLights = 32u; // RtBounce::MaxWindowLights
 // A slot can hold a placed beam instead (a placed light; docs/RT_SHADOWS.md, "Placed beams"):
-// a rectangle with no mesh that shines as a window's glass does, straight out of its face. A
+// a rectangle with no mesh that shines as a window's glass does, optionally tilted down. A
 // point is lit when the ray from it reaches the rectangle with nothing in the way.
 bool PlacedBeam(uint j) {
     return window_light[4u * j].w < 0.0;
@@ -2625,6 +2628,69 @@ vec3 ThroughExact(vec3 origin, vec3 direction, float t_min, float t_max) {
 const float WindowLightFacing = 0.25;
 const float WindowLightDeep = 1.0;
 
+// Project the fixed rectangle into the cone of directions from p toward a tilted beam.
+// Both surface shadows and the fog sample this cone and end at the actual panel plane.
+struct BeamProjection {
+    vec3 side, up;
+    vec2 lo, hi;
+    float share;
+};
+
+BeamProjection ProjectBeam(vec3 centre, vec3 across, vec3 along, vec2 extent, vec4 beam) {
+    BeamProjection proj;
+    const vec3 helper = abs(beam.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0);
+    proj.side = normalize(cross(helper, beam.xyz));
+    proj.up = cross(beam.xyz, proj.side);
+    proj.lo = vec2(1e30);
+    proj.hi = vec2(-1e30);
+    // The angular bounds come from the corners. If the panel straddles the eye plane,
+    // use the full cone and let the intersection below clip it.
+    for (int k = 0; k < 4; ++k) {
+        const vec3 corner = centre + across * ((k & 1) == 0 ? -extent.x : extent.x) +
+                            along * (k < 2 ? -extent.y : extent.y);
+        const float z = -dot(corner, beam.xyz);
+        if (z <= 1e-5) {
+            proj.lo = vec2(-beam.w);
+            proj.hi = vec2(beam.w);
+            break;
+        }
+        const vec2 a = vec2(dot(corner, proj.side), dot(corner, proj.up)) / z;
+        proj.lo = min(proj.lo, a);
+        proj.hi = max(proj.hi, a);
+    }
+    proj.lo = max(proj.lo, vec2(-beam.w));
+    proj.hi = min(proj.hi, vec2(beam.w));
+    const vec2 size = proj.hi - proj.lo;
+    const float disc = 3.14159265 * beam.w * beam.w;
+    proj.share = any(lessThan(size, vec2(0.0))) ? 0.0
+                 : disc > 1e-9 ? min(size.x * size.y / disc, 1.0) : 1.0;
+    return proj;
+}
+
+bool SamplePanel(BeamProjection proj, vec2 u, vec3 centre, vec3 across, vec3 along,
+                 vec2 extent, vec4 beam, vec3 normal, float reach, out vec3 toward,
+                 out float distance_to_panel, out vec2 uv) {
+    vec2 a = mix(proj.lo, proj.hi, u);
+    if (proj.share >= 1.0) {
+        const float angle = 6.2831853 * u.y;
+        a = beam.w * sqrt(u.x) * vec2(cos(angle), sin(angle));
+    } else if (dot(a, a) > beam.w * beam.w) {
+        return false;
+    }
+    toward = normalize(a.x * proj.side + a.y * proj.up - beam.xyz);
+    const float facing = -dot(toward, normal);
+    if (facing <= 1e-5) {
+        return false;
+    }
+    distance_to_panel = -dot(centre, normal) / facing;
+    if (distance_to_panel <= 0.0 || distance_to_panel >= reach) {
+        return false;
+    }
+    const vec3 hit = toward * distance_to_panel - centre;
+    uv = vec2(dot(hit, across), dot(hit, along));
+    return all(lessThanEqual(abs(uv), extent));
+}
+
 float WindowLightRay(uint j, vec3 p, vec2 u, out vec3 direction, out float t_max) {
     const vec4 box = window_light[4u * j + 1u];
     const vec4 beam = window_light[4u * j + 2u];
@@ -2632,6 +2698,23 @@ float WindowLightRay(uint j, vec3 p, vec2 u, out vec3 direction, out float t_max
     const vec3 side = normalize(cross(helper, beam.xyz)), up = cross(beam.xyz, side);
     const vec3 centre = window_light[4u * j].xyz - p;
     if (PlacedBeam(j)) {
+        const vec4 plane = beam_plane[j];
+        if (plane.w > 0.0) {
+            const float front = -dot(centre, plane.xyz);
+            if (front <= 0.02 || front >= box.w) {
+                return 0.0;
+            }
+            const vec2 extent = vec2(length(box.xyz), window_light[4u * j + 3u].w);
+            const vec3 across = box.xyz / max(extent.x, 1e-6);
+            const vec3 along = cross(plane.xyz, across);
+            const BeamProjection proj = ProjectBeam(centre, across, along, extent, beam);
+            vec2 uv;
+            if (proj.share <= 0.0 || !SamplePanel(proj, u, centre, across, along, extent,
+                                                 beam, plane.xyz, box.w, direction, t_max, uv)) {
+                return 0.0;
+            }
+            return proj.share;
+        }
         // Its rectangle lies across the beam (box.xyz: the half-width axis): the directions
         // of the spread that meet it, as below for a box's outline.
         const float depth = -dot(centre, beam.xyz);
@@ -7687,7 +7770,7 @@ void BeamMapFrame(uint j, out vec3 side, out vec3 up, out vec3 middle, out vec2 
     if (PlacedBeam(j)) {
         extent = vec2(length(box), window_light[4u * j + 3u].w);
         side = box / max(extent.x, 1e-6);
-        up = cross(beam, side);
+        up = cross(beam_plane[j].w > 0.0 ? beam_plane[j].xyz : beam, side);
         middle = window_light[4u * j].xyz;
         return;
     }
@@ -9696,6 +9779,21 @@ bool BeamStopped(uint j, vec2 at, vec2 slope, float d, float z, vec2 extent) {
     return false;
 }
 
+// Test the sampled column, the one midway and the one under the receiving point.
+// Coordinates lie on the emitting plane, depths run parallel to the beam.
+bool BeamBlocked(uint j, vec2 at, vec2 off, vec2 extent, float d, vec2 column, float own_landed) {
+    for (int e = 0; e < 3; ++e) {
+        const float landed = e == 0   ? column.y
+                             : e == 1 ? BeamColumn(j, at + 0.5 * off, extent).y
+                                      : own_landed;
+        if (landed > column.x && landed < d &&
+            BeamStopped(j, at, off / (d - column.x), d, landed, extent)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Window light `j`'s light at `p` read from its beam map: the share of the beam's light that
 // reaches p, as WindowLightRay and WindowLightThrough together give it on average.
 //
@@ -9720,11 +9818,48 @@ float BeamMapLight(uint j, vec3 p, vec2 dice, int first, out vec3 toward, out fl
     const vec4 box = window_light[4u * j + 1u];
     const vec4 beam = window_light[4u * j + 2u];
     const vec3 rel = p - middle;
-    const float d = dot(rel, beam.xyz);
-    const vec2 at = vec2(dot(rel, side), dot(rel, up));
     toward = -beam.xyz;
     reach = 0.0;
     unstopped = 0.0;
+    const vec4 plane = beam_plane[j];
+    if (plane.w > 0.0) {
+        const float front = dot(rel, plane.xyz);
+        if (front <= 0.0 || front >= box.w) {
+            return 0.0;
+        }
+        const BeamProjection proj = ProjectBeam(-rel, side, up, extent, beam);
+        if (proj.share <= 0.0) {
+            return 0.0;
+        }
+        // Trace back along the beam to find p's column on the original rectangle.
+        // Its depth differs from the distance a spread ray travels to the panel.
+        const float depth = front / plane.w;
+        const vec3 base = rel - depth * beam.xyz;
+        const vec2 point = vec2(dot(base, side), dot(base, up));
+        const float landing = BeamColumn(j, point, extent).y;
+        float sum = 0.0;
+        for (int k = 0; k < BeamTaps; ++k) {
+            const vec2 u = fract(dice + float(first + k) * vec2(0.7548777, 0.5698403));
+            vec3 ray;
+            float t;
+            vec2 uv;
+            if (!SamplePanel(proj, u, -rel, side, up, extent, beam, plane.xyz, box.w, ray, t, uv)) {
+                continue;
+            }
+            const float fade = 1.0 - t / box.w;
+            const float weight = proj.share * fade * fade / float(BeamTaps);
+            unstopped += weight;
+            const vec2 column = BeamColumn(j, uv, extent);
+            if (column.x >= 0.0 && !BeamBlocked(j, point, uv - point, extent, depth, column, landing)) {
+                reach += t * weight;
+                sum += weight;
+            }
+        }
+        reach = sum > 0.0 ? reach / sum : 0.0;
+        return sum;
+    }
+    const float d = dot(rel, beam.xyz);
+    const vec2 at = vec2(dot(rel, side), dot(rel, up));
     // The glass lies within the box: from the map's plane up to the box's far side.
     if (d <= 0.0 || d >= BeamBoxDepth(j) + box.w) {
         return 0.0;
@@ -9751,18 +9886,10 @@ float BeamMapLight(uint j, vec3 p, vec2 dice, int first, out vec3 toward, out fl
         if (dot(off, off) > radius * radius) {
             continue;
         }
-        bool stopped = false;
-        for (int e = 0; e < 3 && !stopped; ++e) {
-            const float landed = e == 0   ? column.y
-                                 : e == 1 ? BeamColumn(j, at + 0.5 * off, extent).y
-                                          : own_landed;
-            stopped = landed > column.x && landed < d &&
-                      BeamStopped(j, at, off / past, d, landed, extent);
-        }
         const float fade = 1.0 - past / box.w;
         const float weight = fade * fade / (radius * radius);
         open_sum += weight;
-        if (stopped) {
+        if (BeamBlocked(j, at, off, extent, d, column, own_landed)) {
             continue;
         }
         sum += weight;

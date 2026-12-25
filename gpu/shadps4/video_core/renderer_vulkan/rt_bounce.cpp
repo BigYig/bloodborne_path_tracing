@@ -85,8 +85,10 @@ constexpr u32 GlassEntries = 16384; ///< geometry cache entries; matches rt_boun
 namespace {
 
 /// Bytes of FrameData before the lights.
-constexpr u32 FrameHeader = 496 + 64 * RtBounce::MaxWindowLights;
+constexpr u32 FrameBeamPlanes = 496 + 64 * RtBounce::MaxWindowLights;
+constexpr u32 FrameHeader = FrameBeamPlanes + 16 * RtBounce::MaxWindowLights;
 static_assert(sizeof(RtBounce::FrameData) == FrameHeader + 96 * RtBounce::MaxLights);
+static_assert(offsetof(RtBounce::FrameData, beam_planes) == FrameBeamPlanes);
 static_assert(offsetof(RtBounce::FrameData, lights) == FrameHeader);
 /// Bytes of FrameData before the lamp shapes (`lamp_shape` in rt_bounce.comp), which follow the
 /// 3 x MaxLights vec4 of `lights`.
@@ -136,6 +138,31 @@ std::array<float, 12> PanelShape(const RtMeshMarks::PointLightAt& l, float reach
     return {n[0],      n[1],      n[2],      1.0f / (reach * reach),
             t[0] * hw, t[1] * hw, t[2] * hw, 0.0f,
             b[0] * hh, b[1] * hh, b[2] * hh, 0.0f};
+}
+
+// Aim in the vertical plane of the rectangle normal. For a vertical normal, aim toward
+// world +Z when tilting away from the pole so the choice of heading is stable.
+std::array<float, 3> PlacedBeamDirection(const std::array<float, 12>& shape, float tilt) {
+    const std::array<float, 3> normal{shape[0], shape[1], shape[2]};
+    if (tilt == 0.0f || !std::isfinite(tilt)) {
+        return normal;
+    }
+    constexpr float Radians = 3.14159265f / 180.0f;
+    constexpr float Pole = 90.0f * Radians;
+    const float horizontal = std::hypot(normal[0], normal[2]);
+    const float elevation = std::atan2(normal[1], horizontal) - tilt * Radians;
+    if (elevation <= -Pole) {
+        return {0.0f, -1.0f, 0.0f};
+    }
+    if (elevation >= Pole) {
+        return {0.0f, 1.0f, 0.0f};
+    }
+    const float level = std::cos(elevation);
+    const float y = std::sin(elevation);
+    if (horizontal == 0.0f) {
+        return {0.0f, y, level};
+    }
+    return {level * (normal[0] / horizontal), y, level * (normal[2] / horizontal)};
 }
 
 // Constants passed to rt_bounce.comp.
@@ -5290,7 +5317,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 RtTuning::LampNaturalEnd};
             cache_clear = !cache_filled || light_flags != cache_light_flags ||
                           light_settings != cache_light_settings ||
+                          options.mark_revision != cache_mark_revision ||
                           options.cache_generation != cache_generation || fresh_start;
+            cache_mark_revision = options.mark_revision;
             cache_filled = true;
             cache_light_flags = light_flags;
             cache_light_settings = light_settings;
@@ -10516,6 +10545,7 @@ void RtBounce::WriteWindowLights(FrameData& frame, const Options& options) {
     // beam.
     struct Beam {
         std::array<float, 16> rows; ///< its slot, as FrameData::window_lights holds it
+        std::array<float, 4> plane; ///< aperture plane of a tilted placed beam
         float away;                 ///< m from the camera to the air it lights
     };
     std::vector<Beam> beams;
@@ -10572,17 +10602,22 @@ void RtBounce::WriteWindowLights(FrameData& frame, const Options& options) {
         const float spread = std::tan(l.spread * 3.14159265f / 180.0f);
         float half_diagonal = 0.0f;
         const auto shape = PanelShape(l, reach, half_diagonal);
+        const auto direction = PlacedBeamDirection(shape, l.beam_tilt);
         Beam beam{};
-        std::array<float, 3> min, max, direction;
+        std::array<float, 3> min, max;
         for (size_t c = 0; c < 3; ++c) {
             const float half = std::abs(shape[4 + c]) + std::abs(shape[8 + c]);
             min[c] = l.position[c] - half;
             max[c] = l.position[c] + half;
-            direction[c] = shape[c];
             beam.rows[c] = l.position[c];
             beam.rows[4 + c] = shape[4 + c];
-            beam.rows[8 + c] = shape[c];
+            beam.rows[8 + c] = direction[c];
             beam.rows[12 + c] = CandleBrightness * l.colour[c];
+        }
+        if (direction != std::array<float, 3>{shape[0], shape[1], shape[2]}) {
+            const float cosine =
+                shape[0] * direction[0] + shape[1] * direction[1] + shape[2] * direction[2];
+            beam.plane = {shape[0], shape[1], shape[2], cosine};
         }
         beam.rows[3] = -1.0f;
         beam.rows[7] = reach;
@@ -10597,6 +10632,7 @@ void RtBounce::WriteWindowLights(FrameData& frame, const Options& options) {
     for (u32 i = 0; i < count; ++i) {
         std::memcpy(frame.window_lights.data() + 16 * i, beams[i].rows.data(),
                     16 * sizeof(float));
+        std::ranges::copy(beams[i].plane, frame.beam_planes.data() + 4 * i);
     }
     if (const u32 told = u32(placed) << 20 ^ u32(beams.size()) << 8 ^ count;
         told != window_lights_told) {

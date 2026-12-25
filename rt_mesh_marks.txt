@@ -3,11 +3,12 @@
 # <kind> model <vertex shader> <pixel shader> <triangles> <vertices>
 # hidden removes this placement or model from the picture and traced rays.
 # tinted-window carries its sliders first: tinted-window <light> <diffusion> [shine ...] <key>
-# shine: the window's own light: shine <on 0|1> <intensity> <reach in m> <r g b> <beam heading> <tilt down> <spread, degrees> <sides 1|2|4>
+# shine: the window's own light: shine <on 0|1> <intensity> <reach in m> <r g b> <beam heading> <tilt down> <spread, degrees> <sides 1|2|4> [force-direction 0|1]
 # point-light likewise: point-light <intensity> <reach in m> <r g b> <key>
 # cloth: cloth <light through, 0-1> <sheen, 0-1> <key>
 # A value written - is not stated: on an 'at' mark it is its model's, else the default.
 # (The lights placed at a clicked point are in rt_areas.txt.)
+# area <map number> time <light set> <mark> applies only in that area and light set. A dash inherits the previous value.
 format 2
 tinted-window - - shine - 1.00 - - - - - - 10.0 - at 4efb29f6 2390c887 52 -6777 30816 -16652 -6619 30963 -16323
 tinted-window - - at 4efb29f6 2390c887 52 -7507 30816 -16652 -7349 30963 -16323
@@ -46,7 +47,6 @@ foliage at 6a833138 bb10e440 4592 61 -64 -284 126 -10 -226
 foliage at 6a833138 bb10e440 4592 81 -52 -248 136 -1 -183
 foliage at 6a833138 bb10e440 4592 82 -131 -461 151 -79 -397
 tinted-window 1.00 0.00 shine 1 1.00 30.0 1.000 1.000 1.000 154.5 20.0 1.0 1 at 97f2d384 2390c887 108 -209 43 -95 22 83 279
-tinted-window - - shine - - - - - - - - 2.0 - at 97f2d384 2390c887 1488 -5618 -844 3360 -3954 -432 4478
 tinted-window 1.00 0.00 shine 1 1.00 30.0 1.000 1.000 1.000 179.5 20.0 10.0 1 at 97f2d384 2390c887 26 -6594 30816 -16652 -6548 30963 -16323
 tinted-window - - shine - 10.00 - - - - - - 20.0 - at 97f2d384 2390c887 52 -6777 30816 -16652 -6619 30963 -16323
 hidden at 97f2d384 b9bb200e 26 -7140 52 13990 -6330 704 15893
@@ -61,6 +61,8 @@ tinted-window 1.00 1.00 shine 1 15.00 100.0 0.671 0.977 1.000 90.0 40.0 2.0 1 mo
 tinted-window 1.00 1.00 shine 1 15.00 100.0 0.653 0.970 1.000 90.2 40.0 2.0 1 model 4efb29f6 2390c887 24 62
 tinted-window 1.00 0.00 shine 1 5.00 100.0 0.610 0.939 1.000 0.3 50.0 2.0 1 model 4efb29f6 2390c887 52 60
 tinted-window 0.10 0.00 shine 1 15.00 40.0 0.517 0.958 1.000 250.0 50.0 20.0 1 model 4efb29f6 2390c887 66 108
+tinted-window 1.00 1.00 shine 0 1.00 38.5 1.000 1.000 1.000 267.1 20.0 3.0 1 model 4efb29f6 2390c887 84 84
+not-foliage model 6a833138 1c3953c6 1038 1920
 not-foliage model 6a833138 1c3953c6 12 24
 not-foliage model 6a833138 1c3953c6 144 400
 not-foliage model 6a833138 1c3953c6 154 300
@@ -109,7 +111,6 @@ cloth 0.50 - model 97f2d384 0f54e5f9 388 230
 cloth 0.50 - model 97f2d384 0f54e5f9 618 358
 cloth 1.00 0.50 model 97f2d384 0f54e5f9 618 363
 tinted-window 0.80 0.70 model 97f2d384 2390c887 112 189
-tinted-window 0.10 0.00 shine 1 2.00 40.0 1.000 0.645 0.309 357.7 10.0 10.0 1 model 97f2d384 2390c887 1488 1572
 tinted-window 0.10 0.00 shine 1 1.00 30.0 0.160 0.482 0.728 284.9 17.0 1.0 1 model 97f2d384 2390c887 16 20
 tinted-window 1.00 1.00 shine 1 4.00 30.0 0.691 0.973 1.000 89.6 50.0 1.5 1 model 97f2d384 2390c887 288 576
 tinted-window 8.00 1.00 model 97f2d384 2390c887 352 477
@@ -164,6 +165,7 @@ glass model 9da6aacb 1c3953c6 28 54
 not-foliage model 9da6aacb 1c3953c6 282 543
 not-foliage model 9da6aacb 1c3953c6 2884 4777
 not-foliage model 9da6aacb 1c3953c6 29394 50390
+cloth 1.00 0.30 model 9da6aacb 1c3953c6 300 270
 not-foliage model 9da6aacb 1c3953c6 3002 6492
 not-foliage model 9da6aacb 1c3953c6 308 385
 not-foliage model 9da6aacb 1c3953c6 310 292
@@ -241,5 +243,8 @@ glass model c6cdba2b 6720ae0d 16 39
 glass model c6cdba2b 6720ae0d 26 30
 tinted-window 1.00 1.00 shine 1 0.50 20.0 0.760 0.988 1.000 270.5 20.7 3.0 1 model c6cdba2b 6720ae0d 27 45
 not-foliage model c77a0097 70bb42af 1806 1056
+cloth 1.00 0.30 model ecbef4c7 8aba0ecd 1492 1807
 cloth 0.70 0.60 model ecbef4c7 8aba0ecd 2255 2676
 cloth 0.70 0.50 model ecbef4c7 8aba0ecd 780 1091
+cloth 1.00 0.30 model ecbef4c7 8aba0ecd 918 741
+area 2401 time 0 tinted-window 0.10 0.00 shine 1 1.00 40.0 1.000 0.520 0.266 357.6 15.0 5.0 - at 97f2d384 2390c887 1488 -5618 -844 3360 -3954 -432 4478

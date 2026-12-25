@@ -89,13 +89,13 @@
 #                                      lighting only the side its facing vector
 #                                      (world) points to; turn: about that vector
 #                                      (0: the width runs level).
-#   ... panel ... beam <spread>        the rectangle shines as a window light does:
-#                                      straight out of its face within spread degrees,
-#                                      up to reach from it; sharp shadows, and beams
-#                                      in the fog.
+#   ... panel ... beam <spread>        the rectangle shines as a window light does,
+#       [tilt <degrees>]               within spread degrees and up to reach. Positive
+#                                      tilt aims the beam down from the panel's
+#                                      facing without moving the rectangle.
 
 [area 0]  # the fog's and the sun's defaults; marks made before the area was known
-rt_fog_density = 0.0015
+rt_fog_density = 0.003
 rt_fog_puff_density = 0.04
 rt_fog_height = 20
 rt_fog_wind = 2
@@ -256,6 +256,7 @@ horizon = 1
 overhead = 0.5
 
 [area 2100 time 0]  # m21_00, the game's light set 0
+rt_fog_density = 0.002
 rt_fog_ambient = 1
 rt_fog_window_beam = 2
 rt_fog_game = 0
@@ -268,8 +269,8 @@ rt_fog_far_sky = 1
 rt_fog_far_sun = 1
 rt_fog_far_colour = 1 1 1
 rt_fog_wind_follow = 1
-rt_fog_detail = 0
-rt_fog_mist_detail = 0.5
+rt_fog_detail = 0.3
+rt_fog_mist_detail = 0.7
 rt_fog_mist_detail_size = 7
 rt_fog_worley = 1
 rt_fog_level_density = 0.35
@@ -464,12 +465,16 @@ light = -7.034 -7.4259 125.541  intensity 2.01  reach 5  colour 1 0.56 0.36  off
 light = -174.7247 -40.2354 60.3792  intensity 2  reach 4  colour 1 0.56 0.36  offset 0 0.29 0  at 6a833138 bb10e440 8432 -3497 -880 1203 -3467 -766 1234
 light = -173.5474 -40.2421 61.564  intensity 2.01  reach 4  colour 1 0.56 0.36  offset 0 0.33 0  at 6a833138 bb10e440 8432 -3497 -880 1203 -3467 -766 1234
 light = -236.3771 -35.8672 59.1614  intensity 2  reach 6  colour 1 0.5027 0.0734  at 9da6aacb bb10e440 13398 -4752 -733 1159 -4720 -688 1200
+light = -200.4893 -34.5538 223.5509  intensity 0.5  reach 20  colour 1 0.56 0.36  panel 0.6 1.44  facing 1 -0.005 0  beam 2  tilt 36  at 9da6aacb bb10e440 2528 -4011 -707 4322 -4006 -676 4479
+light = -200.432 -34.5702 221.2428  intensity 0.5  reach 20  colour 1 0.56 0.36  panel 0.6 1.44  facing 1 -0.005 0  beam 2  tilt 36  at 9da6aacb bb10e440 2528 -4011 -707 4322 -4006 -676 4479
+light = -200.36 -34.5557 218.9195  intensity 0.5  reach 20  colour 1 0.56 0.36  panel 0.6 1.44  facing 1 -0.005 0  beam 2  tilt 36  at 9da6aacb bb10e440 2528 -4011 -707 4322 -4006 -676 4479
+light = -200.3077 -34.6105 216.4695  intensity 0.5  reach 20  colour 1 0.56 0.36  offset -0.02 0 0  panel 0.6 1.44  facing 1 -0.005 0  beam 2  tilt 36  at 9da6aacb bb10e440 2528 -4011 -707 4322 -4006 -676 4479
 light = -195.6669 -40.2614 82.4946  intensity 2  reach 5  colour 1 0.56 0.36  offset 0 0.33 0  at 9da6aacb bb10e440 8432 -3918 -880 1646 -3896 -766 1685
 light = -194.9543 -40.2515 84.0056  intensity 2  reach 5  colour 1 0.56 0.36  offset 0 0.33 0  at 9da6aacb bb10e440 8432 -3918 -880 1646 -3896 -766 1685
 light = -35.0112 -21.1854 88.1871  intensity 2  reach 30  colour 0.4138 0.4168 0.417  offset 0 -4.22 0  panel 20 20  facing 0 -1 0  turn 42  at c829ee58 dbb222eb 1509 -1375 -569 1076 -201 -284 2255
 
 [area 2401 time 0]  # m24_01, the game's light set 0
-rt_fog_density = 0.002
+rt_fog_density = 0.0015
 rt_fog_height = 20
 rt_fog_forward = 0.8
 rt_fog_ambient = 1
@@ -483,9 +488,12 @@ rt_fog_far_max = 0.5
 rt_fog_far_sky = 0.3
 rt_fog_far_colour = 1 1 1
 rt_fog_detail = 0.5
-rt_fog_level_density = 0.3
-rt_fog_level_reach = 30
+rt_fog_mist_detail = 0.8
+rt_fog_level_density = 0.1
+rt_fog_level_reach = 16
 rt_fog_level_height = 0.4
+rt_fog_forward_share = 0.5
+rt_fog_beam_dust = 0.02
 
 [area 2401 time 0 / sun 107 32]
 direction = 73.1184 13.742
@@ -495,6 +503,11 @@ radius = 45.8647
 reading = -204.0049 -42.7793 83.2199 0.2608 0.2698 0.9269
 reading = -237.3553 -29.9751 69.1398 0.3042 0.2367 0.9227
 reading = -222.5719 -29.5619 64.1014 0.2835 0.2371 0.9292
+
+[area 2401 time 0 / sky -20 40]
+brightness = 1
+horizon = 1
+overhead = 1
 
 [area 2401 time 3]  # m24_01, the game's light set 3
 rt_fog_density = 0.0015

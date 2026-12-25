@@ -2136,7 +2136,10 @@ bool RtAccel::SetMarkedGlass(u64 generation, const std::vector<u32>& glass,
     }
     u32 same_mesh = 0;
     for (size_t i = 0; i < now.size(); ++i) {
-        if (!now[i] && !entries[i].dynamic && meshes.contains(mesh_of(entries[i])) &&
+        // A matching copy must not turn a locally excluded pane back into glass.
+        const bool excluded = i < marks.size() &&
+                              (marks[i] & (RtMeshMarks::NotGlass | RtMeshMarks::Mirror)) != 0;
+        if (!now[i] && !excluded && !entries[i].dynamic && meshes.contains(mesh_of(entries[i])) &&
             !entries[i].ForwardPane()) {
             now[i] = 1;
             ++same_mesh;

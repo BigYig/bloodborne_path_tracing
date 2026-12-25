@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -104,6 +105,11 @@ public:
     RtMeshMarks(const Instance& instance, Scheduler& scheduler, const RtGeometryCache& cache);
     ~RtMeshMarks();
 
+    /// Refresh scoped marks before visibility and foliage are decided for this frame.
+    /// A light set or standing area can change without a new geometry cache.
+    bool UpdateScope();
+    [[nodiscard]] u64 LightingRevision() const noexcept { return lighting_revision; }
+
     /// Runs each frame before the RT passes that read the marks, outside rendering: applies
     /// the menu's request on the picked mesh (BbSettings rt_probe_entry), uploads the marks
     /// when they or the cache's entries changed, and gives the menu the picked mesh's marks.
@@ -153,6 +159,7 @@ public:
         /// window light's slot. `spread`: degrees, its half angle.
         bool beam = false;
         float spread = 0.0f;
+        float beam_tilt = 0.0f; ///< degrees down from the panel facing
     };
     /// A tinted window's own light (docs/RT_SHADOWS.md, "Window lights"): the window shines by
     /// itself, a beam from its glass.
@@ -162,7 +169,7 @@ public:
         float reach = 30.0f;    ///< m from the glass
         std::array<float, 3> colour{1.0f, 1.0f, 1.0f};
         float heading = 0.0f;  ///< degrees about the vertical: the way the beam goes
-        float tilt = 20.0f;    ///< degrees below level
+        float tilt = 20.0f;    ///< degrees down from the panel facing
         float spread = 3.0f;   ///< degrees: the beam's half angle
         /// 1, 2 or 4: the beam also leaves the panes facing the other ways, the heading turned
         /// in equal steps (for one mesh holding the windows of a room's walls).
@@ -221,13 +228,27 @@ public:
     }
     /// One key's marks in the file: its kind bits and the values it states itself (a bit each
     /// in `stated`; the rest hold the defaults). A value a placement's mark does not state is
-    /// its model's (ValuesOf).
+    /// its model's (Resolve).
     struct Mark {
         u32 bits = 0;
         u32 stated = 0;
         ValueArray values = BbSettings::MarkDefaults;
     };
     using MarkMap = std::unordered_map<std::string, Mark>;
+    /// Only known area and time pairs have local marks. Unprefixed file entries stay shared.
+    using Scope = std::pair<u32, int>;
+    using ScopedMarks = std::map<Scope, MarkMap>;
+    static bool ReadScopedMark(const char* line, bool older, MarkMap& shared, ScopedMarks& scoped);
+    static Mark Resolve(const MarkMap& shared, const MarkMap* local, const std::string& model,
+                        const std::string& placement);
+    static std::string FindModel(const MarkMap& layer, const std::string& model, u32 bit);
+    static u32 Conflicts(u32 bits);
+    /// A null local layer edits shared marks, even where an override is visible.
+    static bool ChangeMark(MarkMap& shared, MarkMap* local, const std::string& model,
+                           const std::string& placement, u32 bit, bool every, bool add,
+                           const ValueArray& sent);
+    static u32 EditValues(MarkMap& shared, MarkMap* local, const std::string& model,
+                          const std::string& placement, u32 bit, bool every, const ValueArray& sent);
     /// A value as the marks keep it: within its slider's range.
     [[nodiscard]] static float Kept(u32 value, float x);
     /// Copies `fields` of `from` onto a mark. A value equal to `under` (the model's values) is
@@ -238,7 +259,7 @@ public:
     /// default). Null: no such kind, or a shine with values missing.
     static const Kind* ReadMark(const char* line, bool older, MarkMap& marks);
     /// The file's head and its marks, in the keys' order.
-    static void WriteMarks(std::FILE* file, const MarkMap& marks);
+    static void WriteMarks(std::FILE* file, const MarkMap& marks, const ScopedMarks& scoped = {});
     /// In an older file a placed mesh's mark states every value; unstates those equal to its
     /// model's. Returns the number of marks changed.
     static int FollowModels(MarkMap& marks);
@@ -248,29 +269,9 @@ private:
     /// steps) or its model (shaders, triangles, vertices). Empty: no such entry.
     std::string PlacementKey(u32 entry) const;
     std::string ModelKey(u32 entry) const;
-    u32 MarksOf(u32 entry) const;
-    /// The marks on a model: its own key's and those of the same model under another vertex
-    /// shader. The static and the animated copy of one prop share the pixel shader, triangles
-    /// and vertices but not the vertex shader.
-    u32 ModelMarks(u64 shader, u64 pixel_shader, u32 triangles, u32 vertices) const;
-    /// The model key whose mark gives the entry this kind: its own, else the same model's
-    /// under another vertex shader (as ModelMarks; the first in order). Empty: none.
-    std::string MarkedModelKey(u32 entry, u32 bit) const;
-    /// The values of these kinds a mark on the entry's model gives (the defaults where it
-    /// states none, or there is none).
-    ValueArray ModelValues(u32 entry, u32 bits) const;
-    /// The entry's values of these kinds: each its placement's mark's when that states it,
-    /// else its model's.
-    ValueArray ValuesOf(u32 entry, u32 bits = TintedWindow | PointLight | Cloth) const;
-    /// The values the entry's placement's mark states itself (a bit each).
-    u32 OwnValues(u32 entry) const;
-    /// Applies the menu's sliders to the picked mesh's mark of this kind; the changed values are
-    /// those that differ from the mesh's current ones. A value its placement's mark states stays
-    /// there; the others go to its model's mark, or with the scope "This mesh only" to the
-    /// placement's (created if needed). Returns the changed values, a bit each.
-    u32 EditValues(u32 entry, u32 bit, const ValueArray& sent);
-    /// Takes a kind and its values off a key's mark. False: it had none.
-    bool TakeKind(const std::string& key, u32 bit);
+    Mark Applied(u32 entry) const;
+    /// The scope is applied at runtime. This selection edits shared marks.
+    u32 EditSelection();
     /// The marked meshes and models, for the menu (BbSettings rt_mark_count).
     void PublishCounts() const;
     /// An entry's first word: the file's marks (FirstKinds), the packed sliders and the
@@ -286,11 +287,15 @@ private:
     Scheduler& scheduler;
     const RtGeometryCache& cache;
     std::unique_ptr<RtBuffer> buffer;
-    MarkMap marks; ///< key -> marks (the file's)
-    /// Which meshes `marks` can name at all (IndexMarks): most entries are in neither set and
-    /// skip the key strings. `indexed` is marks.size() when they were built.
+    MarkMap marks;
+    ScopedMarks scoped;
+    Scope scope{0, -1};
+    MarkMap* active = nullptr;
+    bool pending_save = false;
+    u64 lighting_revision = 0;
+    /// Only index shared and current marks. Most entries skip building either key string.
     mutable std::unordered_set<u64> marked_models, marked_placements;
-    mutable size_t indexed = ~size_t(0);
+    mutable bool indexed = false;
     mutable bool odd_keys = false; ///< a key of another form: no shortcut
     void IndexMarks() const;
     /// "placed-light" lines left in the file. Placed lights live in rt_areas.txt and RtAreaLights
@@ -300,7 +305,7 @@ private:
     std::vector<u32> entry_more;                ///< and its second words
     std::vector<u64> entry_states;              ///< StateOf when entry_marks were applied
     /// Per entry when its marks were applied: with PointLight in entry_marks, its mark's
-    /// intensity, reach and colour (ValuesOf).
+    /// intensity, reach and colour (Applied).
     struct EntryLight {
         float intensity = 0.0f, reach = 0.0f;
         std::array<float, 3> colour{};

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_mesh_marks.h"
 
@@ -189,6 +190,197 @@ void TestState() {
     assert(mark.stated == fields);
 }
 
+void TestScopedFile() {
+    RtMeshMarks::MarkMap shared;
+    RtMeshMarks::ScopedMarks scoped;
+    const auto read = [&](const std::string& line, bool older = false) {
+        return RtMeshMarks::ReadScopedMark(line.c_str(), older, shared, scoped);
+    };
+    assert(read(std::string("cloth 0.30 ") + Curtain, true));
+    assert(shared.at(Curtain).stated == RtMeshMarks::ClothValues);
+    assert(read(std::string("area 2500 time 10 hidden ") + Curtain));
+    assert(read(std::string("area 2500 time 0 hidden ") + Curtain));
+    assert(read(std::string("area 2500 time 0 cloth - 0.50 ") + Curtain, true));
+    assert(read(std::string("area 2401 time 3 not-foliage ") + WallModel));
+    assert(scoped.at({2500, 0}).at(Curtain).stated == Bit(MarkClothSheen));
+    for (const char* prefix : {"area 0 time 0 ", "area -1 time 0 ", "area 2500 time -1 ",
+                               "area 2500 time unknown ", "area 2500 time 2147483648 ",
+                               "area 4294967296 time 0 ", "area 2500 skipped 0 ",
+                               "area 2500 time ", "area 2500 time 0x2 ",
+                               "area 2500time 0 "}) {
+        assert(!read(std::string(prefix) + "hidden " + Window));
+    }
+    assert(!read("area 2500 time 1"));
+    assert(!read("area 2500 time 1 hidden at 1234"));
+    assert(!read("area 2500 time 1 water"));
+    assert(shared.size() == 1 && scoped.size() == 3);
+
+    const char* path = "rt_mesh_marks_scoped_test.tmp";
+    auto* file = std::fopen(path, "w+");
+    assert(file != nullptr);
+    RtMeshMarks::WriteMarks(file, shared, scoped);
+    std::rewind(file);
+    RtMeshMarks::MarkMap shared_back;
+    RtMeshMarks::ScopedMarks scoped_back;
+    std::vector<std::string> rows;
+    char line[256];
+    while (std::fgets(line, sizeof(line), file)) {
+        if (line[0] == '#' || std::strncmp(line, "format ", 7) == 0) {
+            continue;
+        }
+        assert(RtMeshMarks::ReadScopedMark(line, false, shared_back, scoped_back));
+        rows.emplace_back(line);
+    }
+    std::fclose(file);
+    std::remove(path);
+    assert(rows.size() == 5);
+    assert(rows[0].starts_with("cloth "));
+    assert(rows[1].starts_with("area 2401 time 3 not-foliage "));
+    assert(rows[2].starts_with("area 2500 time 0 cloth - 0.50 "));
+    assert(rows[3].starts_with("area 2500 time 0 hidden "));
+    assert(rows[4].starts_with("area 2500 time 10 hidden "));
+    const auto check = [](const auto& source, const auto& back) {
+        assert(source.size() == back.size());
+        for (const auto& [key, mark] : source) {
+            const auto& other = back.at(key);
+            assert(mark.bits == other.bits && mark.stated == other.stated);
+            assert(mark.values == other.values);
+        }
+    };
+    check(shared, shared_back);
+    assert(scoped.size() == scoped_back.size());
+    for (const auto& [scope, layer] : scoped) {
+        check(layer, scoped_back.at(scope));
+    }
+}
+
+void TestResolve() {
+    using Marks = RtMeshMarks;
+    const std::string alias = "model 00000001 2390c887 66 108";
+    const std::string other = "model 00000002 2390c887 66 108";
+    Marks::MarkMap shared, local;
+    Read(shared, "tinted-window 7.00 0.70 " + other, false);
+    Read(shared, "tinted-window 2.00 0.20 " + alias, false);
+    Read(shared, "glass " + other, false);
+    Read(shared, "point-light 3.00 4.00 1.00 0.50 0.25 " + other, false);
+    Read(shared, std::string("foliage ") + Window, false);
+    Read(shared, std::string("tinted-window 5.00 - ") + Window, false);
+    assert(Marks::FindModel(shared, WindowModel, Marks::TintedWindow) == alias);
+    auto mark = Marks::Resolve(shared, nullptr, WindowModel, Window);
+    const u32 shared_bits = Marks::TintedWindow | Marks::Foliage | Marks::Glass | Marks::PointLight;
+    assert(mark.bits == shared_bits);
+    assert(mark.values[MarkWindowLight] == 5.0f && mark.values[MarkWindowDiffusion] == 0.2f);
+    assert(mark.values[MarkPointIntensity] == 3.0f);
+
+    Read(local, "tinted-window 4.00 0.90 " + alias, false);
+    Read(local, std::string("tinted-window 3.00 - ") + WindowModel, false);
+    Read(local, std::string("tinted-window - - shine 1 - - - - - - - - - ") + Window, false);
+    Read(local, std::string("hidden ") + WindowModel, false);
+    Read(local, std::string("not-foliage ") + WindowModel, false);
+    Read(local, std::string("mirror ") + Window, false);
+    assert(Marks::FindModel(local, WindowModel, Marks::TintedWindow) == WindowModel);
+    mark = Marks::Resolve(shared, &local, WindowModel, Window);
+    assert(mark.bits == (Marks::TintedWindow | Marks::NotFoliage | Marks::Mirror | Marks::PointLight |
+                         Marks::Hidden));
+    assert(mark.values[MarkWindowLight] == 3.0f && mark.values[MarkWindowDiffusion] == 0.2f);
+    assert(mark.values[MarkPointIntensity] == 3.0f && mark.values[ShineOn] == 1.0f);
+    assert(mark.stated ==
+           (Bit(MarkWindowLight) | Bit(MarkWindowDiffusion) | Marks::PointValues | Bit(ShineOn)));
+    assert((Marks::Resolve(shared, &local, {}, Window).bits & Marks::Hidden) == 0);
+    assert((Marks::Resolve(shared, &local, WindowModel, {}).bits & Marks::Hidden) != 0);
+    assert(Marks::Resolve(shared, &local, {}, {}).bits == 0);
+
+    Read(local, std::string("not-glass ") + WindowModel, false);
+    mark = Marks::Resolve(shared, &local, WindowModel, Window);
+    // A local placement can be a mirror even when the local model says not glass.
+    assert((mark.bits & (Marks::Mirror | Marks::NotGlass)) == Marks::Mirror);
+    assert((mark.bits & Marks::Glass) == 0);
+    local.erase(WindowModel);
+    local.erase(Window);
+    local.erase(alias);
+    mark = Marks::Resolve(shared, &local, WindowModel, Window);
+    assert(mark.bits == shared_bits && mark.values[MarkWindowLight] == 5.0f);
+    assert(mark.values[ShineOn] == MarkDefaults[ShineOn]);
+}
+
+void TestScopedEditing() {
+    using M = RtMeshMarks;
+    M::MarkMap shared;
+    M::ScopedMarks scopes;
+    auto& day = scopes[{2500, 0}];
+    auto& night = scopes[{2500, 1}];
+    const auto read = [&](const M::MarkMap* local) {
+        return M::Resolve(shared, local, WindowModel, Window);
+    };
+    Read(shared, std::string("tinted-window 1.00 0.50 shine 1 4 30 1 1 1 90 20 3 1 ") +
+                     WindowModel, false);
+    Read(shared, std::string("tinted-window - - shine - - - - - - 45 - - - ") + Window, false);
+
+    // A local edit of one pane must not copy its other fields or edit another copy.
+    auto values = read(nullptr).values;
+    values[ShineIntensity] = 10.0f;
+    assert(M::EditValues(shared, &day, WindowModel, Window, M::TintedWindow, false, values) ==
+           Bit(ShineIntensity));
+    assert(day.at(Window).stated == Bit(ShineIntensity));
+    assert(read(&day).values[ShineIntensity] == 10.0f);
+    assert(read(&day).values[ShineHeading] == 45.0f);
+    assert(M::Resolve(shared, &day, WindowModel, {}).values[ShineIntensity] == 4.0f);
+    assert(read(&night).values[ShineIntensity] == 4.0f);
+    assert(read(nullptr).values[ShineIntensity] == 4.0f);
+
+    // A shared edit behind the override affects only inherited settings there.
+    values = read(nullptr).values;
+    values[ShineIntensity] = 5.0f;
+    values[ShineReach] = 60.0f;
+    M::EditValues(shared, nullptr, WindowModel, Window, M::TintedWindow, true, values);
+    assert(read(&day).values[ShineIntensity] == 10.0f);
+    assert(read(&day).values[ShineReach] == 60.0f);
+    assert(read(&night).values[ShineIntensity] == 5.0f);
+
+    // A local model can override a shared placement. Removing either local scope
+    // preserves the other and ultimately returns to the shared values.
+    values = read(&day).values;
+    values[ShineHeading] = 135.0f;
+    assert(M::EditValues(shared, &day, WindowModel, Window, M::TintedWindow, true, values) ==
+           Bit(ShineHeading));
+    assert(read(&day).values[ShineHeading] == 135.0f);
+    assert(M::ChangeMark(shared, &day, WindowModel, Window, M::TintedWindow, true, false, values));
+    assert(read(&day).values[ShineHeading] == 45.0f);
+    assert(read(&day).values[ShineIntensity] == 10.0f);
+    assert(M::ChangeMark(shared, &day, WindowModel, Window, M::TintedWindow, false, false, values));
+    assert(day.empty() && read(&day).values == read(nullptr).values);
+    assert(!M::ChangeMark(shared, &day, WindowModel, Window, M::TintedWindow, false, false, values));
+
+    // Explicitly adding an area mark copies the sliders including the window's own beam.
+    values = read(nullptr).values;
+    assert(M::ChangeMark(shared, &night, WindowModel, Window, M::TintedWindow, false, true, values));
+    assert(night.at(Window).stated == M::ValuesOfKind(M::TintedWindow));
+    assert(read(&night).values == values);
+    assert(M::ChangeMark(shared, &night, WindowModel, Window, M::Hidden, false, true, values));
+    assert((read(&night).bits & M::Hidden) && !(read(&day).bits & M::Hidden));
+    assert(M::ChangeMark(shared, &night, WindowModel, Window, M::Hidden, false, false, values));
+    assert(read(&night).bits == M::TintedWindow);
+
+    // The marked model may be drawn with another vertex shader in the same scene.
+    const std::string alias = "model 11111111 22222222 40 52";
+    Read(shared, std::string("point-light 3 4 1 0.5 0.25 ") + CandleModel, false);
+    auto point = M::Resolve(shared, &day, alias, Candle);
+    point.values[MarkPointIntensity] = 2.0f;
+    point.values[MarkPointG] = 0.25f;
+    assert(M::EditValues(shared, &day, alias, Candle, M::PointLight, true, point.values) ==
+           (Bit(MarkPointIntensity) | M::PointColour));
+    assert(M::Resolve(shared, &day, CandleModel, {}).values[MarkPointIntensity] == 2.0f);
+    assert(M::Resolve(shared, &night, alias, Candle).values[MarkPointIntensity] == 3.0f);
+    assert(M::ChangeMark(shared, &day, CandleModel, Candle, M::PointLight, true, false, values));
+    assert(day.empty() && shared.at(CandleModel).values[MarkPointIntensity] == 3.0f);
+
+    // A new cloth mark in one area stays absent everywhere else.
+    assert(M::ChangeMark(shared, &day, CurtainModel, Curtain, M::Cloth, true, true, MarkDefaults));
+    assert(M::Resolve(shared, &day, CurtainModel, Curtain).bits == M::Cloth);
+    assert(M::Resolve(shared, &night, CurtainModel, Curtain).bits == 0);
+    assert(M::Resolve(shared, nullptr, CurtainModel, Curtain).bits == 0);
+}
+
 } // namespace
 
 int main() {
@@ -196,6 +388,9 @@ int main() {
     TestWrittenAndReadBack();
     TestLines();
     TestState();
+    TestScopedFile();
+    TestResolve();
+    TestScopedEditing();
     std::puts("rt mesh marks: ok");
     return 0;
 }

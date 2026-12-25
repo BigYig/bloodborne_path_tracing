@@ -71,6 +71,8 @@ public:
     };
     /// A beam's spread bounds (degrees: its half angle).
     static constexpr float BeamSpreadMax = 20.0f;
+    /// Keep the tilted direction on the emitting side of the panel.
+    static constexpr float BeamTiltMax = 89.0f;
 
     /// A light placed from the menu (RtAreaLights; docs/RT_SHADOWS.md, "Lights per area").
     /// Area 0's lights serve every area.
@@ -93,10 +95,12 @@ public:
         /// Rotation about `facing` in degrees, -180..180. At 0 the width runs level.
         float turn = 0.0f;
         /// A beam (docs/RT_SHADOWS.md, "Placed beams"; needs `panel`): the rectangle shines as
-        /// a window light's glass does, straight out of its face within `spread` degrees (the
-        /// half angle), up to `reach` from it. It takes a window light's slot, not a lamp's.
+        /// a window light's glass does, within `spread` degrees (the half angle) of its beam
+        /// direction, up to `reach` from it. It takes a window light's slot, not a lamp's.
         bool beam = false;
         float spread = 1.0f;
+        /// Degrees down from `facing` in the vertical plane. The rectangle keeps its orientation.
+        float beam_tilt = 0.0f;
         /// For a light that is not distant: the mesh it is kept with
         /// (RtMeshMarks::PlacementKey, "at ..."). The light comes and goes with that mesh.
         std::string mesh;

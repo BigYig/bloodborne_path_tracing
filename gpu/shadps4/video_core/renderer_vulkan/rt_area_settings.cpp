@@ -90,8 +90,8 @@ void WriteKey(FILE* file, const char* key, const std::string& value) {
 }
 
 /// Parses a light line's value: "<x> <y> <z> [intensity <x>] [reach <m>] [colour <r> <g> <b>]
-/// [offset <x> <y> <z>] [panel <w> <h>] [facing <x> <y> <z>] [turn <degrees>] [beam <spread,
-/// degrees>] [at <the mesh's placement key>]". Returns false if the text is not a light.
+/// [offset <x> <y> <z>] [panel <w> <h>] [facing <x> <y> <z>] [turn <degrees>]
+/// [beam <spread> [tilt <degrees>]] [at <the mesh's placement key>]".
 bool ParseLight(std::string_view value, RtAreaSettings::Light& light) {
     std::vector<std::string> words;
     for (size_t at = 0; at < value.size();) {
@@ -164,6 +164,14 @@ bool ParseLight(std::string_view value, RtAreaSettings::Light& light) {
                 return false;
             }
             light.beam = true;
+            if (next < words.size() && words[next] == "tilt") {
+                ++next;
+                if (!numbers(&light.beam_tilt, 1) || !std::isfinite(light.beam_tilt)) {
+                    return false;
+                }
+                light.beam_tilt = std::clamp(light.beam_tilt, -RtAreaSettings::BeamTiltMax,
+                                            RtAreaSettings::BeamTiltMax);
+            }
         } else if (word == "at") {
             // The rest of the line is the mesh's placement key, as RtMeshMarks writes it.
             light.mesh = "at";
@@ -175,6 +183,9 @@ bool ParseLight(std::string_view value, RtAreaSettings::Light& light) {
         }
     }
     light.beam = light.beam && light.panel;
+    if (!light.beam) {
+        light.beam_tilt = 0.0f;
+    }
     return light.intensity > 0.0f && light.reach > 0.0f;
 }
 
@@ -193,6 +204,9 @@ std::string LightLine(const RtAreaSettings::Light& light) {
         }
         if (light.beam) {
             s += "  beam " + Number(light.spread);
+            if (light.beam_tilt != 0.0f) {
+                s += "  tilt " + Number(light.beam_tilt);
+            }
         }
     }
     if (!light.distant && !light.mesh.empty()) {
@@ -666,10 +680,10 @@ bool RtAreaSettings::Save() {
         "#                                      lighting only the side its facing vector\n"
         "#                                      (world) points to; turn: about that vector\n"
         "#                                      (0: the width runs level).\n"
-        "#   ... panel ... beam <spread>        the rectangle shines as a window light does:\n"
-        "#                                      straight out of its face within spread degrees,\n"
-        "#                                      up to reach from it; sharp shadows, and beams\n"
-        "#                                      in the fog.\n");
+        "#   ... panel ... beam <spread>        the rectangle shines as a window light does,\n"
+        "#       [tilt <degrees>]               within spread degrees and up to reach. Positive\n"
+        "#                                      tilt aims the beam down from the panel's\n"
+        "#                                      facing without moving the rectangle.\n");
     for (const auto& area : areas) {
         // The section's name: "area 2401" or "area 2401 time 0".
         std::string name = "area " + std::to_string(area.map);

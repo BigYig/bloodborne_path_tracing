@@ -63,6 +63,10 @@ void Clamp(RtAreaSettings::Light& light) {
     light.beam = light.beam && light.panel;
     light.spread = std::clamp(std::isfinite(light.spread) ? light.spread : 1.0f, 0.0f,
                               RtAreaSettings::BeamSpreadMax);
+    light.beam_tilt = light.beam && std::isfinite(light.beam_tilt)
+                         ? std::clamp(light.beam_tilt, -RtAreaSettings::BeamTiltMax,
+                                      RtAreaSettings::BeamTiltMax)
+                         : 0.0f;
     light.reach = light.distant ? std::clamp(light.reach, RtAreaLights::DistantReachMin,
                                              RtAreaLights::DistantReachMax)
                                 : std::clamp(light.reach, 0.1f,
@@ -109,8 +113,7 @@ std::array<float, 3> PlacedFacing(bool distant) {
     return n2 > 0.25f ? normal : p.toward;
 }
 
-/// ", an area light W x H m facing (X Y Z) turned T deg" (a beam: with its spread), or nothing
-/// for a point light: for the log.
+/// Describes a panel's geometry for the log, with spread and tilt for beams.
 std::string PanelText(const RtAreaSettings::Light& light) {
     if (!light.panel) {
         return {};
@@ -121,8 +124,8 @@ std::string PanelText(const RtAreaSettings::Light& light) {
         light.beam ? "a beam" : "an area light", light.width, light.height, light.facing[0],
         light.facing[1], light.facing[2], light.turn);
     if (light.beam && length > 0 && size_t(length) < sizeof(text)) {
-        std::snprintf(text + length, sizeof(text) - size_t(length), ", spread %.2f deg",
-                      light.spread);
+        std::snprintf(text + length, sizeof(text) - size_t(length),
+                      ", spread %.2f deg, tilt %.2f deg", light.spread, light.beam_tilt);
     }
     return text;
 }
@@ -559,7 +562,8 @@ std::vector<RtMeshMarks::PointLightAt> RtAreaLights::Lights() const {
                        light.facing,
                        light.turn,
                        light.beam,
-                       light.spread});
+                       light.spread,
+                       light.beam_tilt});
     };
     // The long distance lights first: RtBounce gives the first DistantMax of them their slots
     // before every other lamp.
