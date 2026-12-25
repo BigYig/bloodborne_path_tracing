@@ -109,6 +109,8 @@ Cheats
   follow). They are game patches for 1.09, applied when the game starts.
 
 Problems
+- For help with path tracing or to report a bug, join BigYig's Discord
+  https://discord.gg/U3JJJhCj8
 - Help checks the game folder and this PC and has the known problems with their fixes; after a
   game that ended with an error it names the cause its log shows.
 - Black screen at start: Help -> "Only a black screen" -> "Clear the shader cache", then start

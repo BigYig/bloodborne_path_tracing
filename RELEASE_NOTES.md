@@ -32,6 +32,8 @@ Try **Med** for lit fog or **Low** to turn volumetric fog off. **Custom** lets y
 
 ## Reporting a problem
 
+Report path tracing bugs on [BigYig's Discord](https://discord.gg/U3JJJhCj8).
+
 For a visual issue, take two screenshots from the same spot and angle, using **F10** between them. Include the nearest lamp, how to reach the spot, your GPU and driver, PT preset and upscaler.
 
 For a crash, click **Report** beside **Play**. If you've already started the game again, choose **Help → Report an earlier session**. Review the ZIP in `reports` for personal information before sharing it with the path tracing maintainers.

@@ -13,6 +13,8 @@ and FromSoftware.
 
 ## Player guide
 
+Join [BigYig's Discord](https://discord.gg/U3JJJhCj8) for help with path tracing and to report bugs.
+
 Download `Bloodborne-Path-Tracing-v1.0.0-Windows.zip` from Releases. Back up your saves
 before playing. See `RELEASE_NOTES.md` for preset tips, known issues and reporting instructions.
 
