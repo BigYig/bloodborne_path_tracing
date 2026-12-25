@@ -47,3 +47,11 @@ four files beside the active configuration. Their headers document the record fo
 Area 0 supplies defaults. For example, map `m24_01` uses section `[area 2401]`.
 Back up edited files before replacing the defaults. See [PT settings](PATH_TRACING.md)
 for quality presets and [build instructions](../packaging/windows/README.md) for the two builds.
+
+### Circular particles
+
+The World Editor lists the 64 x 64 circular particle under **Effect textures**.
+The Windows player reads its saved mark from `rt_sprite_marks.txt`. **Mist hint**
+uses the visible particles' heights to place ground mist. **Hide** and **Show**
+change visibility independently. The effect does not provide individual positions
+for wind measurement, light sources or bursts.

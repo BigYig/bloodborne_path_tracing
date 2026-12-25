@@ -55,6 +55,9 @@ hint-texture 86c3f4255bfcb9bf 128 32
 hint-texture 85e6d71692471641 256 256
 hint-texture 81bd7a2073708695 512 512
 hint-texture 8c307669503d46bb 128 128
+hint-texture 823c7b6782a51928 64 64
+
+lit-only-texture c471edcf47f14928 512 256
 
 burst-texture b324c7d5e3b151d3 128 128
 burst-texture 9c459b2e933829ea 512 256
@@ -80,4 +83,4 @@ light-texture 96213d50ed920c99 256 256 intensity 0.600 reach 7.50 colour 1.0000 
 light-texture ed2fbe86269ce1d4 512 512 intensity 2.500 reach 8.48 colour 1.0000 0.5610 0.2520 size 1.225
 light-texture af60d7adb9d26c58 512 512 intensity 5.000 reach 6.00 colour 1.0000 0.5600 0.3600 size 3.131
 light-texture 9c459b2e933829ea 512 256 intensity 48.167 reach 10.00 colour 1.0000 0.5571 0.3035 size 15.986
-light-texture ead9e3d93d6f0a1a 1024 1024 intensity 1.823 reach 5.45 colour 1.0000 0.4983 0.1538 size 1.201
+light-texture ead9e3d93d6f0a1a 1024 1024 intensity 4.000 reach 5.45 colour 1.0000 0.4983 0.1538 size 1.201

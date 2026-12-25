@@ -1107,6 +1107,32 @@ vec3 CosineDirection(vec2 u, vec3 normal, vec3 tangent, vec3 bitangent) {
                      sqrt(max(0.0, 1.0 - u.x)) * normal);
 }
 
+#if defined(REFLECT) || (defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE))
+// A normal offset can push a ray under a nearby floor. Find the closest opaque static
+// triangle along that offset and accept it only when the side facing the ray faces up.
+float ContactFloorDistance(vec3 world, vec3 normal, float reach) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, MaskOpaque, world,
+                          0.001, normal, reach);
+    while (rayQueryProceedEXT(query)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return 0.0;
+    }
+    const float floor_t = rayQueryGetIntersectionTEXT(query, true);
+    vec3 corners[3];
+    rayQueryGetIntersectionTriangleVertexPositionsEXT(query, true, corners);
+    const mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(query, true);
+    vec3 face = cross(to_world * vec4(corners[1] - corners[0], 0.0),
+                      to_world * vec4(corners[2] - corners[0], 0.0));
+    if (dot(face, normal) > 0.0) {
+        face = -face;
+    }
+    const float area = length(face);
+    return area > 1e-12 && face.y > 0.7 * area && floor_t < reach ? floor_t : 0.0;
+}
+#endif
+
 // --- Hidden layers (FlagHiddenLayers; docs/RT_SHADOWS.md, "Black street patches: hidden
 // layers") ---
 // RT traces every triangle from both sides, while the game culls back faces. Some far-LOD
@@ -1124,6 +1150,9 @@ const uint RasterCullBack = 1u, RasterFrontCw = 2u; // Rt::RasterCullBack, Rt::R
 const uint RasterMerged = 4u; // RtAccel::RasterMerged: merged BLAS, state in the raster table
 const float HiddenLayerHeight = 0.2, HiddenLayerFacing = 0.7;
 vec3 layer_normal = vec3(0.0);
+#if defined(REFLECT) || (defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE))
+bool first_floor_segment = false;
+#endif
 // CACHE: this invocation's work for the stats (CacheStats; stats 180-183): entries updated,
 // their bounce rays, the shadow rays traced for them (Through and the lamp cores, for the lamps
 // and the sun, at the entry and at the bounce hits) and the lamps the lamp loops visited.
@@ -1165,6 +1194,13 @@ bool HiddenLayer(rayQueryEXT query, vec3 direction) {
     if (dot(face, direction) > 0.0) {
         face = -face; // the side the ray met, turned toward its start
     }
+#if defined(REFLECT) || (defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE))
+    // Keep the floor when a downward first bounce would treat it as a hidden layer.
+    if (first_floor_segment && layer_normal.y < -0.7 && direction.y < 0.0 && face.y > 0.7 &&
+        dot(face, layer_normal) < -HiddenLayerFacing && HitEntry(query, true) < EntryCount) {
+        return false;
+    }
+#endif
     return dot(face, layer_normal) < -HiddenLayerFacing;
 }
 
@@ -4296,8 +4332,13 @@ void main() {
     if (dot(direction, side) <= 0.0) {
         direction = reflect(direction, side); // below the surface (a normal map's slope)
     }
-    vec3 from = world + side * offset;
-    vec3 from_normal = side; // the surface the bounce leaves (hidden layers)
+    const bool check_floor = !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
+    // Search twice the bias so the origin can always keep half the gap to a detected floor.
+    const float floor_t = check_floor ? ContactFloorDistance(world, side, 2.0 * offset) : 0.0;
+    const float bounce_offset = floor_t > 0.0 ? 0.5 * floor_t : offset;
+    vec3 from = world + side * bounce_offset;
+    // Keep a nearby floor eligible as a hit on this first segment.
+    vec3 from_normal = floor_t > 0.0 ? vec3(0.0) : side;
     vec3 throughput = vec3(1.0);
     // Physical materials: the diffuse gives up what the Fresnel reflects toward the
     // camera. The grazing Fresnel is capped at F90 = max(gloss, F0) (the Disney/UE4
@@ -4356,7 +4397,13 @@ void main() {
 #endif
         {
             layer_normal = from_normal;
+#if !defined(PATH_CLOSE)
+            first_floor_segment = b == 0u && !back && leaf_factor <= 0.0;
+#endif
             const bool hit_any = FirstHit(from, direction, ray_length, t, hit_normal);
+#if !defined(PATH_CLOSE)
+            first_floor_segment = false;
+#endif
             layer_normal = vec3(0.0);
             TimingLap(6u);
             if (!hit_any) {
@@ -5131,7 +5178,12 @@ void main() {
     if (n_v < 0.02) {
         normal = normalize(normal + v * (0.02 - n_v)); // normal maps can face away
     }
-    const vec3 origin = world + normal * (0.02 + 0.002 * distance);
+    const float offset = 0.02 + 0.002 * distance;
+    const float floor_t = plain && !window && normal.y < -0.7
+                              ? ContactFloorDistance(world, normal, offset)
+                              : 0.0;
+    const bool contact_floor = floor_t > 0.0;
+    const vec3 origin = world + normal * (contact_floor ? 0.5 * floor_t : offset);
     const float front = view_pos.z;
     const vec3 helper = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     const vec3 tangent = normalize(cross(helper, normal));
@@ -5179,8 +5231,10 @@ void main() {
             vec3 hit_normal;
             bool glow_here = true;
             // Hidden layers apply to the first segment only; later segments leave glass.
-            layer_normal = b == 0 && !pane ? normal : vec3(0.0);
+            layer_normal = b == 0 && !pane && !contact_floor ? normal : vec3(0.0);
+            first_floor_segment = b == 0 && plain && !window;
             const bool hit_any = FirstHit(ray_origin, ray_dir, sky.w, t, hit_normal);
+            first_floor_segment = false;
             layer_normal = vec3(0.0);
             if (!hit_any) {
                 if (use_screen && SceneSky(ray_dir, front, light)) {

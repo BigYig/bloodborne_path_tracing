@@ -35,6 +35,7 @@
 #include "video_core/host_shaders/rt_water_surface_frag.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/rt_bounce.h"
+#include "video_core/renderer_vulkan/rt_circular_particles.h"
 #include "video_core/renderer_vulkan/rt_forward_pane.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
@@ -1027,7 +1028,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // bbport: a particle shader compiled lit (GetProgram) is a pipeline of its own.
     const auto& fs_runtime = sel.runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
     key.particle_light = fs_runtime.particle_light == 1 ||
-                         fs_runtime.particle_light == Shader::ParticleLight::OverlayShader;
+                         fs_runtime.particle_light == Shader::ParticleLight::OverlayShader ||
+                         fs_runtime.particle_light == Shader::ParticleLight::IndirectShader;
     if (sel.motion) {
         constexpr u32 mv = Shader::MotionVectors::Output;
         key.motion_vectors = 1;
@@ -1282,6 +1284,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             runtime_info.hw.fs.particle_light = Shader::ParticleLight::OverlayShader;
         }
 #endif
+        // The draw supplies a mode only for the matching circular particle texture.
+        if (Shader::ParticleLight::address && !sel.motion && !sel.rt_capture &&
+            u32(params.hash) == RtCircularParticles::PixelShader) {
+            runtime_info.hw.fs.particle_light = Shader::ParticleLight::IndirectShader;
+        }
         if (sel.graphics_key.pane_light && u32(params.hash) == Rt::ForwardPanePS) {
             runtime_info.hw.fs.particle_light = Shader::ParticleLight::PaneShader;
         }

@@ -83,6 +83,7 @@ int main() {
     Expect(!v.rt_path && !v.rt_shadows, "stock lighting on clean load");
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
            "prefer RR without claiming it is running");
+    Expect(!v.rt_sprite_probe_indirect[0], "no circular particle picked on startup");
     SelectPtQuality(Low);
     Check(Low, low);
     SelectPtQuality(Custom);

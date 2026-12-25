@@ -147,6 +147,8 @@ struct ParticleLight {
     static constexpr u8 PaneShader = 2;
     /// The additive overlay can report a texture hit but never receives sprite lighting.
     static constexpr u8 OverlayShader = 3;
+    /// Additive indirect sprites use their original colour to test fragment visibility.
+    static constexpr u8 IndirectShader = 4;
     /// The draw's mode is PushData::motion_param's low byte. Bits 8-15 carry the sprite
     /// texture's slot this frame, by which the smoke probe and the debug colours name textures.
     /// Below MistSlots it is a mist mark's index (its row in the header's amount table); from
@@ -175,10 +177,17 @@ struct ParticleLight {
     /// Debug: the sprite painted flat. White for mist the fog replaces, pink for a lit sprite,
     /// a hue per texture for any other.
     static constexpr u32 ModeDebug = 32;
+    /// Mark occupied world cells in the indirect sprite's fog hint buffer.
+    static constexpr u32 ModeHintCells = 64;
+    /// Clear the indirect sprite's final colour and alpha everywhere.
+    static constexpr u32 ModeHideOutput = 128;
 
     /// The buffer, fixed for the session: the header, two light halves written in turn (a
     /// vec4 per cell: light rgb, w = confidence), then RtBounce's regions (rt_bounce.h).
     static inline u64 address = 0;
+    /// The fragment shader marks occupied light cells for the mist height map.
+    static inline u64 hint_cells_address = 0;
+    static constexpr u32 HintCellCount = 96 * 32 * 96;
     /// The header's rows, 16 B each. RtBounce writes them every frame; VolumeHeader in
     /// rt_bounce.comp reads the first nine.
     static constexpr u32 DimsOffset = 0;      ///< u32: cells x, y, z, the light half written

@@ -2911,8 +2911,7 @@ void Menu() {
                 s.rt_sprite_mark_target = texture;
                 s.rt_sprite_mark_action = action;
             };
-            // "Its bursts punch the fog" is independent of the sprite's kind, so every listed
-            // texture has the button.
+            // "Its bursts punch the fog" is independent of the sprite's kind.
             const auto bursts_marked = [&](unsigned long long texture) {
                 const int count = std::min(s.rt_sprite_burst_count.load(), 16);
                 for (int i = 0; i < count; ++i) {
@@ -2982,6 +2981,10 @@ void Menu() {
                 const int places = s.rt_sprite_probe_places[i].load();
                 const bool hidden = s.rt_sprite_probe_hidden[i].load();
                 const bool overlay = s.rt_sprite_probe_overlay[i].load();
+                const bool circular = s.rt_sprite_probe_indirect[i].load();
+                // Circular particles provide a texture for marking, but no per-particle data
+                // for light sources or bursts.
+                const bool place_scope = scope == 1 && !circular;
                 // Keyed by texture, so a click reaches the texture it was aimed at.
                 ImGui::PushID(reinterpret_cast<const void*>(static_cast<uintptr_t>(probed)));
                 ImGui::BeginDisabled(!hidden && hidden_count == BbSettings::SpritePlainMost);
@@ -2991,11 +2994,12 @@ void Menu() {
                 }
                 ImGui::EndDisabled();
                 ImGui::SameLine();
-                ImGui::BulletText("%s %012llx, %d x %d%s",
-                                  overlay ? "Additive overlay" : "Texture", probed >> 16,
+                const char* const texture_label =
+                    circular ? "Circular particle" : (overlay ? "Additive overlay" : "Texture");
+                ImGui::BulletText("%s %012llx, %d x %d%s", texture_label, probed >> 16,
                                   (dims >> 16) & 0xFFFF, dims & 0xFFFF,
                                   i == front ? " (in front)" : "");
-                if (overlay) {
+                if (overlay && !circular) {
                     ImGui::PopID();
                     continue;
                 }
@@ -3004,10 +3008,10 @@ void Menu() {
                                                     "Light source", "Lit",
                                                     "As the game draws it"};
                 char preview[64];
-                if (kind == BbSettings::SpriteUnmarked && places > 0) {
+                if (!circular && kind == BbSettings::SpriteUnmarked && places > 0) {
                     std::snprintf(preview, sizeof(preview), "Light source at %d place%s", places,
                                   places == 1 ? "" : "s");
-                } else if (kind == BbSettings::SpriteLight && places > 0) {
+                } else if (!circular && kind == BbSettings::SpriteLight && places > 0) {
                     std::snprintf(preview, sizeof(preview), "Light source (+%d place%s)", places,
                                   places == 1 ? "" : "s");
                 } else {
@@ -3016,21 +3020,26 @@ void Menu() {
                 ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0f);
                 if (ImGui::BeginCombo("##ptkind", preview)) {
                     for (const int k : {0, 1, 2, 5, 3, 4, 6}) { // SpriteKind, in menu order
+                        if (circular && k == BbSettings::SpriteLight) {
+                            continue;
+                        }
                         // Place scope offers only a light source or removing the place mark.
-                        const bool offered = scope == 0 || k == BbSettings::SpriteUnmarked ||
+                        const bool offered = !place_scope || k == BbSettings::SpriteUnmarked ||
                                              k == BbSettings::SpriteLight;
-                        const char* const label =
-                            scope == 1 && k == BbSettings::SpriteUnmarked   ? "Unmarked at this place"
-                            : scope == 1 && k == BbSettings::SpriteLight ? "Light source at this place"
-                                                                         : kinds[k];
+                        const char* label = kinds[k];
+                        if (place_scope && k == BbSettings::SpriteUnmarked) {
+                            label = "Unmarked at this place";
+                        } else if (place_scope && k == BbSettings::SpriteLight) {
+                            label = "Light source at this place";
+                        }
                         ImGui::BeginDisabled(!offered);
-                        if (ImGui::Selectable(label, scope == 0 && k == kind)) {
+                        if (ImGui::Selectable(label, !place_scope && k == kind)) {
                             static constexpr int all[] = {
                                 BbSettings::SpriteActionUnmark, BbSettings::SpriteActionMist,
                                 BbSettings::SpriteActionRelit, BbSettings::SpriteActionHint,
                                 BbSettings::SpriteActionLight, BbSettings::SpriteActionLit,
                                 BbSettings::SpriteActionKept};
-                            if (scope == 1) {
+                            if (place_scope) {
                                 request(probed, k == BbSettings::SpriteLight
                                                     ? BbSettings::SpriteActionLightPlace
                                                     : BbSettings::SpriteActionLightPlaceOff);
@@ -3044,10 +3053,17 @@ void Menu() {
                     ImGui::EndCombo();
                 }
                 ImGui::SameLine();
-                bool bursts = bursts_marked(probed);
-                if (ImGui::Checkbox("Its bursts punch the fog##pt", &bursts)) {
-                    request(probed, bursts ? BbSettings::SpriteActionBursts
-                                           : BbSettings::SpriteActionBurstsOff);
+                if (circular) {
+                    ImGui::TextDisabled("Texture only");
+                    Hint("Mist hint uses visible particle locations to place ground mist. "
+                         "These particles supply no wind measurement or light source tracking. "
+                         "Hide is a separate texture setting.");
+                } else {
+                    bool bursts = bursts_marked(probed);
+                    if (ImGui::Checkbox("Its bursts punch the fog##pt", &bursts)) {
+                        request(probed, bursts ? BbSettings::SpriteActionBursts
+                                               : BbSettings::SpriteActionBurstsOff);
+                    }
                 }
                 ImGui::PopID();
             }

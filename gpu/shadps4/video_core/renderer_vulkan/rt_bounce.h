@@ -193,6 +193,7 @@ public:
         u64 key = 0;
         u32 width = 0, height = 0;
         bool overlay = false;
+        bool indirect = false; ///< No CPU sprite list for wind, bursts or placed lights.
     };
     [[nodiscard]] bool TextureHidden(u64 key) const {
         return key && sprite_marks.Hidden(key);
@@ -209,6 +210,7 @@ public:
     /// menu's probe and the debug view, and 0 for every sprite until this frame's resolve has
     /// filled the light volume.
     [[nodiscard]] u32 ParticleLightMode(const SpriteTexture& texture, bool covers);
+    [[nodiscard]] u32 IndirectParticleMode(const SpriteTexture& texture);
     [[nodiscard]] bool ParticleLightReady() const {
         return particle_ready && recorded && !problem;
     }
@@ -812,7 +814,19 @@ private:
     static constexpr u64 FroxelMarksOffset = RelitFogHalvesOffset + 2 * PresenceHalfBytes;
     static constexpr u64 FroxelMarkCapacity = 1ull << 21; ///< ParticleLight's (asserted)
     static constexpr u64 FroxelMarksBytes = FroxelMarkCapacity * 4;
-    static constexpr u64 ParticleGridBytes = FroxelMarksOffset + FroxelMarksBytes;
+    // Indirect particles only expose positions in the shader. One bit per occupied cell
+    // keeps a large sprite from teaching the mist map once per covered pixel.
+    static constexpr u64 HintCellsOffset = FroxelMarksOffset + FroxelMarksBytes;
+    static constexpr u64 HintCellsBytes = VolumeCount / 32 * sizeof(u32);
+    static constexpr u64 ParticleGridBytes = HintCellsOffset + HintCellsBytes;
+    std::unique_ptr<RtBuffer> hint_readback;
+    bool hint_cells_written = false;
+    bool hint_read_pending = false;
+    u64 hint_read_tick = 0;
+    u64 hint_read_generation = 0;
+    u32 hint_read_area = 0;
+    std::array<float, 3> hint_read_window{};
+    void UpdateIndirectHints(vk::CommandBuffer cmdbuf, const Options& options);
     bool fog_sprites_splat = false; ///< Options::fog on with a sprite source: mist splats
     bool fog_relit_splat = false;   ///< Options::fog on with a relit fog amount: relit splats
     bool particle_ready = false;   ///< this frame's resolve ran: the particle draws read it
@@ -844,6 +858,7 @@ private:
     /// sprite_slots). Empty if the slot is unused.
     [[nodiscard]] SpriteTexture SpriteTextureOfSlot(u32 slot) const;
     [[nodiscard]] u32 WithTextureSlot(const SpriteTexture& texture, u32 mode, bool mist);
+    std::array<u64, RtSpriteMarks::Most> indirect_mist_keys{};
     /// Sprite lights (docs/RT_SHADOWS.md, "Sprite lights"): the fires among the sprites of
     /// light source textures. Record adds a lamp for each (sprite_lamps).
     RtSpriteLights sprite_lights;

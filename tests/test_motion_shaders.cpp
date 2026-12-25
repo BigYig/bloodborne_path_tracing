@@ -21,14 +21,16 @@ void WriteMotionShaders(const std::filesystem::path& dir, uint64_t params_addres
     RtCapture::positions_address = 0x40000;
     RtCapture::attributes_address = 0x48000;
     ParticleLight::address = 0x50000;
+    ParticleLight::hint_cells_address = 0x60000;
     for (bool vertex : {true, false}) {
         // Cover capture and all fragment epilogues, including the picker-only overlay.
-        for (int variant = 0; variant < (vertex ? 4 : 5); ++variant) {
+        for (int variant = 0; variant < (vertex ? 4 : 6); ++variant) {
             const bool motion = vertex ? (variant & 1) != 0 : variant == 1;
             const bool rt = vertex && variant >= 2;
             const bool sprite = !vertex && variant == 2;
             const bool pane = !vertex && variant == 3;
             const bool overlay = !vertex && variant == 4;
+            const bool indirect = !vertex && variant == 5;
             Info info{};
             info.hw_stage = vertex ? HwStage::Vertex : HwStage::Fragment;
             info.sw_stage = vertex ? SwStage::Vertex : SwStage::Fragment;
@@ -39,12 +41,13 @@ void WriteMotionShaders(const std::filesystem::path& dir, uint64_t params_addres
                 runtime.hw.vs.rt_capture = rt;
             } else {
                 runtime.hw.fs.motion_vectors = motion;
-                runtime.hw.fs.particle_light = overlay ? ParticleLight::OverlayShader
+                runtime.hw.fs.particle_light = indirect ? ParticleLight::IndirectShader
+                                               : overlay ? ParticleLight::OverlayShader
                                                : pane ? ParticleLight::PaneShader
                                                       : (sprite ? 1 : 0);
                 runtime.hw.fs.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
             }
-            if (runtime.EmbedsSessionAddresses() != (rt || sprite || pane || overlay)) {
+            if (runtime.EmbedsSessionAddresses() != (rt || sprite || pane || overlay || indirect)) {
                 throw std::runtime_error("incorrect shader disk cache eligibility");
             }
             Common::ObjectPool<IR::Inst> pool;
@@ -67,7 +70,7 @@ void WriteMotionShaders(const std::filesystem::path& dir, uint64_t params_addres
                     info.loads.Set(IR::Attribute::FragCoord, component);
                     ir.SetAttribute(output, ir.GetAttribute(IR::Attribute::FragCoord, component), component);
                 } else {
-                    const float alpha = pane || sprite || overlay ? 0.5f : 1.0f;
+                    const float alpha = pane || sprite || overlay || indirect ? 0.5f : 1.0f;
                     ir.SetAttribute(output, ir.Imm32(component == 3 ? alpha : 0.0f), component);
                 }
             }
@@ -83,7 +86,9 @@ void WriteMotionShaders(const std::filesystem::path& dir, uint64_t params_addres
             Backend::Bindings bindings{};
             const auto code = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
             const char* suffix = motion ? "-motion" : "-plain";
-            if (overlay) {
+            if (indirect) {
+                suffix = "-indirect";
+            } else if (overlay) {
                 suffix = "-overlay";
             } else if (pane) {
                 suffix = "-pane";

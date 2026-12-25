@@ -31,6 +31,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/rt_forward_pane.h"
+#include "video_core/renderer_vulkan/rt_circular_particles.h"
 #include "video_core/renderer_vulkan/rt_profile.h"
 #include "video_core/renderer_vulkan/rt_tuning.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -2876,6 +2877,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 push_data.motion_param = rt_bounce->ParticleLightMode(overlay, false);
             }
         }
+    } else if (capture_key.particle_light && effect_ps &&
+               effect_ps->pgm_hash == RtCircularParticles::PixelShader) {
+        // Only the matching indirect draw reads the sprite mode for this shader.
+        push_data.motion_param = 0;
     } else if (capture_key.particle_light && rt_bounce) {
         const RtBounce::SpriteTexture sprite = SpriteTextureOf(pipeline, used_prepared);
         hidden_texture = texture_marks && rt_bounce->TextureHidden(sprite.key);
@@ -4639,6 +4644,51 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         draw_jitter = upscaler->Jitter();
     }
     SetProjectionJitter(push_data, Regs(), draw_jitter);
+    const auto* marked_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    RtBounce::SpriteTexture circular_sprite{};
+    const auto& settings = BbSettings::Get();
+    const auto& key = pipeline->GetGraphicsKey();
+    if (marked_ps && marked_ps->pgm_hash == RtCircularParticles::PixelShader &&
+        key.particle_light && !key.motion_vectors && !key.rt_capture && rt_bounce &&
+        settings.rt_shadows && settings.rt_path && rt_path_recorded && rt_bounce_done &&
+        !rt_second_view && rt_cache && rt_cache->Active()) {
+        using Blend = AmdGpu::BlendControl;
+        const auto& blend = key.blend_controls[0];
+        const bool additive = blend.enable && blend.color_func == Blend::BlendFunc::Add &&
+                              blend.color_src_factor == Blend::BlendFactor::SrcAlpha &&
+                              blend.color_dst_factor == Blend::BlendFactor::One;
+        const u64 vs = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        // This shader pair also draws a different effect, so check the sprite's descriptor.
+        if (RtCircularParticles::IsDraw(vs, marked_ps->pgm_hash, is_indexed, count_address != 0,
+                                        max_count, additive) &&
+            marked_ps->images.size() == 1) {
+            const auto& image = marked_ps->images.front();
+            const auto sharp = image.GetSharp(*marked_ps);
+            const bool bc7_unorm = sharp.GetDataFmt() == AmdGpu::DataFormat::FormatBc7 &&
+                                   sharp.GetNumberFmt() == AmdGpu::NumberFormat::Unorm;
+            const bool storage_image =
+                image.is_written || image.is_atomic ||
+                image.mip_fallback_mode != Shader::MipStorageFallbackMode::None;
+            if (RtCircularParticles::IsTexture(sharp.Address(), u32(sharp.width) + 1,
+                                              u32(sharp.height) + 1, bc7_unorm,
+                                              u32(marked_ps->images.size()), storage_image) &&
+                std::ranges::none_of(pipeline->GetStages(), [](const auto* stage) {
+                    return stage &&
+                           (std::ranges::any_of(stage->buffers, [](const auto& b) {
+                                return b.is_written;
+                            }) ||
+                            std::ranges::any_of(stage->images, [](const auto& i) {
+                                return i.is_written || i.is_atomic;
+                            }));
+                })) {
+                // Use the same texture fingerprint as the Effect textures picker.
+                circular_sprite = SpriteTextureOf(pipeline, nullptr);
+                if (circular_sprite.key != 0) {
+                    push_data.motion_param = rt_bounce->IndirectParticleMode(circular_sprite);
+                }
+            }
+        }
+    }
     pipeline->BindResources(set_writes, push_data);
     // Indirect motion draws use the zero parameter record (camera-only fallback),
     // but the SSBO shader still requires its parameter/history descriptors.
@@ -4658,7 +4708,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
-    const auto* marked_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const u32 checkpoint = Checkpoints::Note("draw indirect vs/ps/count",
                                        pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                                        marked_ps ? marked_ps->pgm_hash : 0, max_count);

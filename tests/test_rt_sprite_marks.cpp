@@ -6,9 +6,38 @@
 
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/rt_area_settings.h"
+#include "video_core/renderer_vulkan/rt_circular_particles.h"
 #include "video_core/renderer_vulkan/rt_sprite_marks.h"
 
 namespace {
+
+using Vulkan::RtCircularParticles::IsDraw;
+using Vulkan::RtCircularParticles::IsTexture;
+using Vulkan::RtCircularParticles::CellCentre;
+
+// The same wrapped cell can refer to different world locations as the camera moves.
+static_assert(CellCentre(0, {-1, -1, -1}) == std::array{0.5f, 0.5f, 0.5f});
+static_assert(CellCentre(96 * 32 * 96 - 1, {-96, -32, -96}) ==
+              std::array{-0.5f, -0.5f, -0.5f});
+static_assert(CellCentre(7 + 96 * (5 + 32 * 17), {100, -40, -190}) ==
+              std::array{103.5f, -26.5f, -174.5f});
+
+constexpr u64 CircularVs = 0x16e3fa9f;
+constexpr u64 CircularPs = Vulkan::RtCircularParticles::PixelShader;
+static_assert(IsDraw(CircularVs, CircularPs, false, false, 1, true));
+static_assert(!IsDraw(0, CircularPs, false, false, 1, true));
+static_assert(!IsDraw(CircularVs, 0, false, false, 1, true));
+static_assert(!IsDraw(CircularVs, CircularPs, true, false, 1, true));
+static_assert(!IsDraw(CircularVs, CircularPs, false, true, 1, true));
+static_assert(!IsDraw(CircularVs, CircularPs, false, false, 2, true));
+static_assert(!IsDraw(CircularVs, CircularPs, false, false, 1, false));
+static_assert(IsTexture(0x100, 64, 64, true, 1, false));
+static_assert(!IsTexture(0x100, 128, 32, true, 1, false));
+static_assert(!IsTexture(0x100, 64, 64, false, 1, false));
+static_assert(!IsTexture(0, 64, 64, true, 1, false));
+static_assert(!IsTexture(0x100, 64, 64, true, 0, false));
+static_assert(!IsTexture(0x100, 64, 64, true, 2, false));
+static_assert(!IsTexture(0x100, 64, 64, true, 1, true));
 
 std::filesystem::path settings_directory;
 
@@ -83,6 +112,32 @@ void VisibilityPreservesOtherMarks() {
     assert(shown_fire && shown_fire->intensity == 4.0f);
 }
 
+void CircularParticleHintPersists() {
+    using Vulkan::RtSpriteMarks;
+    constexpr u64 Circular = 0xabc003;
+    constexpr u64 OtherParticle = 0xabc004;
+    auto& settings = BbSettings::Get();
+    RtSpriteMarks marks;
+    marks.Mark(RtSpriteMarks::Kind::Hint, Circular, 64, 64);
+    marks.MarkHidden(Circular, true, 64, 64);
+
+    RtSpriteMarks reloaded;
+    assert(reloaded.KindOf(Circular) == RtSpriteMarks::Kind::Hint);
+    assert(reloaded.Hidden(Circular));
+    assert(settings.rt_sprite_hint_count.load() == 1);
+    assert(settings.rt_sprite_hint_key[0].load() == Circular);
+    assert(settings.rt_sprite_hint_dims[0].load() == ((64 << 16) | 64));
+    // The 128x32 draw shares the shader but remains outside the circular particle controls.
+    assert(!IsTexture(0x100, 128, 32, true, 1, false));
+    assert(reloaded.KindOf(OtherParticle) == RtSpriteMarks::Kind::None);
+    assert(!reloaded.Hidden(OtherParticle));
+
+    reloaded.MarkHidden(Circular, false, 0, 0);
+    const RtSpriteMarks shown;
+    assert(!shown.Hidden(Circular));
+    assert(shown.KindOf(Circular) == RtSpriteMarks::Kind::Hint);
+}
+
 void VisibilityLimit() {
     using Vulkan::RtSpriteMarks;
     RtSpriteMarks marks;
@@ -117,5 +172,6 @@ BbSettings::Values& BbSettings::Get() {
 int main() {
     const ScratchSettings scratch;
     VisibilityPreservesOtherMarks();
+    CircularParticleHintPersists();
     VisibilityLimit();
 }

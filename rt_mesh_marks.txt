@@ -54,6 +54,7 @@ tinted-window 2.85 0.44 at 9da6aacb bb10e440 1751 873 746 6218 1356 904 7095
 not-metal at 9da6aacb bb10e440 3429 -57 75 -129 43 184 -73
 not-metal at 9da6aacb ca7226ec 289 -230 42 -107 26 323 301
 cloth 1.00 0.30 model 3eaa5555 dbeccd9c 1214 1014
+not-foliage model 4efb29f6 0f54e5f9 12 24
 tinted-window 1.00 1.00 shine 1 10.00 100.0 0.645 0.957 1.000 360.0 50.0 20.0 1 model 4efb29f6 2390c887 14 19
 tinted-window 1.00 1.00 shine 1 10.00 100.0 0.665 0.953 1.000 360.0 50.0 20.0 1 model 4efb29f6 2390c887 14 20
 tinted-window 1.00 1.00 shine 1 15.00 100.0 0.671 0.977 1.000 90.0 40.0 2.0 1 model 4efb29f6 2390c887 20 40
@@ -113,7 +114,9 @@ tinted-window 0.10 0.00 shine 1 1.00 30.0 0.160 0.482 0.728 284.9 17.0 1.0 1 mod
 tinted-window 1.00 1.00 shine 1 4.00 30.0 0.691 0.973 1.000 89.6 50.0 1.5 1 model 97f2d384 2390c887 288 576
 tinted-window 8.00 1.00 model 97f2d384 2390c887 352 477
 tinted-window 1.00 1.00 shine 1 10.00 100.0 0.656 0.952 1.000 360.0 50.0 20.0 1 model 97f2d384 2390c887 56 74
+not-foliage model 97f2d384 b9bb200e 1010 986
 not-foliage model 9da6aacb 1c3953c6 1013 1991
+cloth 1.00 1.00 model 9da6aacb 1c3953c6 10150 12649
 not-foliage model 9da6aacb 1c3953c6 1079 2175
 not-foliage model 9da6aacb 1c3953c6 108 216
 not-foliage model 9da6aacb 1c3953c6 1106 1522
@@ -147,6 +150,7 @@ not-foliage model 9da6aacb 1c3953c6 20120 39374
 not-foliage model 9da6aacb 1c3953c6 2160 3168
 not-foliage model 9da6aacb 1c3953c6 2223 2968
 not-foliage model 9da6aacb 1c3953c6 2226 4308
+cloth 0.80 0.30 model 9da6aacb 1c3953c6 2274 2088
 not-foliage model 9da6aacb 1c3953c6 23210 16699
 not-foliage model 9da6aacb 1c3953c6 242 308
 not-foliage model 9da6aacb 1c3953c6 2454 4908
@@ -184,11 +188,14 @@ not-foliage model 9da6aacb 1c3953c6 4740 5940
 not-foliage model 9da6aacb 1c3953c6 47704 66551
 not-foliage model 9da6aacb 1c3953c6 48 96
 cloth 1.00 0.50 model 9da6aacb 1c3953c6 480 297
+not-foliage model 9da6aacb 1c3953c6 492 984
 not-foliage model 9da6aacb 1c3953c6 5036 9792
 not-foliage model 9da6aacb 1c3953c6 5036 9810
 not-foliage model 9da6aacb 1c3953c6 5113 9732
 not-foliage model 9da6aacb 1c3953c6 5314 9006
+not-foliage model 9da6aacb 1c3953c6 54954 30764
 not-foliage model 9da6aacb 1c3953c6 5541 4554
+not-foliage model 9da6aacb 1c3953c6 562 1124
 not-foliage model 9da6aacb 1c3953c6 595 625
 not-foliage model 9da6aacb 1c3953c6 597 751
 not-foliage model 9da6aacb 1c3953c6 5997 11816
@@ -232,6 +239,7 @@ mirror model 9da6aacb ca7226ec 8 10
 glass model 9da6aacb ca7226ec 85 149
 glass model c6cdba2b 6720ae0d 16 39
 glass model c6cdba2b 6720ae0d 26 30
+tinted-window 1.00 1.00 shine 1 0.50 20.0 0.760 0.988 1.000 270.5 20.7 3.0 1 model c6cdba2b 6720ae0d 27 45
 not-foliage model c77a0097 70bb42af 1806 1056
 cloth 0.70 0.60 model ecbef4c7 8aba0ecd 2255 2676
 cloth 0.70 0.50 model ecbef4c7 8aba0ecd 780 1091

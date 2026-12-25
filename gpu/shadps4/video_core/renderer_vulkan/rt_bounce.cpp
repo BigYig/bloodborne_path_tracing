@@ -61,6 +61,7 @@
 #include "video_core/renderer_vulkan/rt_breadcrumbs.h"
 #include "video_core/renderer_vulkan/rt_baked.h"
 #include "video_core/renderer_vulkan/rt_buffer.h"
+#include "video_core/renderer_vulkan/rt_circular_particles.h"
 #include "video_core/renderer_vulkan/rt_profile.h"
 #include "video_core/renderer_vulkan/rt_tuning.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -1034,14 +1035,21 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     // The light volume for smoke and mist. The pipeline cache bakes its address into the
     // particle shaders' variant (Shader::ParticleLight), so it lives as long as the device.
     static_assert(VolumeHeaderBytes == Shader::ParticleLight::HeaderBytes);
+    static_assert(VolumeCells == RtCircularParticles::Cells && VolumeCellSize == 1.0f);
+    static_assert(VolumeCount == Shader::ParticleLight::HintCellCount && VolumeCount % 32 == 0);
     particle_grid = RtBuffer::Create(instance, ParticleGridBytes,
-                                     vk::BufferUsageFlagBits::eTransferDst,
+                                     vk::BufferUsageFlagBits::eTransferDst |
+                                         vk::BufferUsageFlagBits::eTransferSrc,
                                      RtBuffer::Memory::Device);
     static_assert(FroxelMarkCapacity == Shader::ParticleLight::FroxelCapacity);
     if (particle_grid) {
         Shader::ParticleLight::address = particle_grid->address;
         Shader::ParticleLight::froxel_marks_address =
             particle_grid->address + FroxelMarksOffset;
+        hint_readback = RtBuffer::Create(instance, HintCellsBytes, vk::BufferUsageFlagBits::eTransferDst,
+                                         RtBuffer::Memory::Readback);
+        Shader::ParticleLight::hint_cells_address =
+            hint_readback ? particle_grid->address + HintCellsOffset : 0;
     }
     lamp_glow = RtBuffer::Create(instance, MaxLights * 48, vk::BufferUsageFlagBits::eTransferSrc,
                                  RtBuffer::Memory::Device);
@@ -1061,7 +1069,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 }
 
 RtBounce::~RtBounce() {
-    if (eye || local_exposure_readback || no_albedo_image) {
+    if (eye || local_exposure_readback || hint_readback || no_albedo_image) {
         // Submit pending commands before waiting for GPU writes to mapped storage to finish.
         scheduler.Finish();
         std::scoped_lock lock{Scheduler::submit_mutex};
@@ -1586,6 +1594,83 @@ u32 RtBounce::ParticleLightMode(const SpriteTexture& texture, bool covers) {
     return WithTextureSlot(texture, mode, kind == Kind::Mist);
 }
 
+u32 RtBounce::IndirectParticleMode(const SpriteTexture& texture) {
+    using Shader::ParticleLight;
+    if (!ParticleLightReady() || !texture.key) {
+        return 0;
+    }
+    // Use the same marks, but keep the draw alive when hidden so the probe and fog
+    // still see its fragments. There is no ordered sprite list for tracking wind.
+    SpriteTexture sprite = texture;
+    sprite.indirect = true;
+    u32 mode = ParticleLightMode(sprite, false);
+    if (TextureHidden(sprite.key)) {
+        mode |= ParticleLight::ModeHideOutput;
+    }
+    if (HintSprite(sprite) && fog_options.reactive_mist && fog_options.on && fog_options.area) {
+        if (hint_readback) {
+            hint_cells_written = true;
+            mode |= ParticleLight::ModeHintCells;
+        } else {
+            mode &= ~ParticleLight::ModeInvisible;
+        }
+    }
+    return mode;
+}
+
+void RtBounce::UpdateIndirectHints(vk::CommandBuffer cmdbuf, const Options& options) {
+    // The transfer may finish several frames later. Never wait for it or apply a result
+    // after an area change or the removal of a hint mark.
+    if (hint_read_pending && scheduler.IsFree(hint_read_tick)) {
+        hint_read_pending = false;
+        if (hint_read_area && hint_read_area == options.fog.area && hint_read_area == fog_options.area &&
+            hint_read_generation == options.cache_generation) {
+            const auto* words = static_cast<const u32*>(hint_readback->mapped);
+            std::array<RtMistLevels::Point, 256> points;
+            size_t count = 0;
+            for (u32 w = 0; w < VolumeCount / 32 && count < points.size(); ++w) {
+                for (u32 bits = words[w]; bits && count < points.size(); bits &= bits - 1) {
+                    const u32 cell = w * 32 + u32(std::countr_zero(bits));
+                    points[count++] = RtCircularParticles::CellCentre(cell, hint_read_window);
+                }
+            }
+            if (count) {
+                NoteHintSprites(std::span(points.data(), count));
+            }
+        }
+    }
+    if (!std::exchange(hint_cells_written, false)) {
+        return;
+    }
+    // Copy the previous draw's compact occupancy mask. Clear it even if the last
+    // transfer is still in flight so the next window never inherits stale locations.
+    const auto barrier = [&](vk::PipelineStageFlags2 src, vk::AccessFlags2 reads,
+                             vk::PipelineStageFlags2 dst, vk::AccessFlags2 writes) {
+        const vk::MemoryBarrier2 sync{.srcStageMask = src, .srcAccessMask = reads,
+                                      .dstStageMask = dst, .dstAccessMask = writes};
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &sync});
+    };
+    using Stage = vk::PipelineStageFlagBits2;
+    using Access = vk::AccessFlagBits2;
+    barrier(Stage::eFragmentShader, Access::eShaderWrite, Stage::eTransfer,
+            Access::eTransferRead | Access::eTransferWrite);
+    if (!hint_read_pending && fog_options.area == options.fog.area &&
+        particle_generation == options.cache_generation && particle_previous_valid) {
+        cmdbuf.copyBuffer(particle_grid->buffer, hint_readback->buffer,
+                          vk::BufferCopy{HintCellsOffset, 0, HintCellsBytes});
+        barrier(Stage::eTransfer, Access::eTransferRead | Access::eTransferWrite,
+                Stage::eHost | Stage::eTransfer, Access::eHostRead | Access::eTransferWrite);
+        hint_read_tick = scheduler.CurrentTick();
+        hint_read_pending = true;
+        hint_read_area = fog_options.area;
+        hint_read_generation = particle_generation;
+        hint_read_window = particle_previous;
+    }
+    if (particle_cleared && particle_generation == options.cache_generation) {
+        cmdbuf.fillBuffer(particle_grid->buffer, HintCellsOffset, HintCellsBytes, 0u);
+    }
+}
+
 u32 RtBounce::WithTextureSlot(const SpriteTexture& texture, u32 mode, bool mist) {
     using Shader::ParticleLight;
     // The texture's slot, by which the probe and the debug colours refer to it: a mist
@@ -1594,6 +1679,9 @@ u32 RtBounce::WithTextureSlot(const SpriteTexture& texture, u32 mode, bool mist)
     u32 slot = ParticleLight::SlotMask;
     if (mist) {
         slot = u32(sprite_marks.MistSlot(texture.key));
+        if (slot < indirect_mist_keys.size()) {
+            indirect_mist_keys[slot] = texture.indirect ? texture.key : 0;
+        }
     } else {
         size_t index = size_t(std::ranges::find(sprite_slots, texture.key, &SpriteTexture::key) -
                               sprite_slots.begin());
@@ -1791,7 +1879,7 @@ RtBounce::SpriteTexture RtBounce::SpriteTextureOfSlot(u32 slot) const {
             return {};
         }
         const auto& mark = sprite_marks.Mists()[slot];
-        return {mark.key, mark.width, mark.height};
+        return {mark.key, mark.width, mark.height, false, indirect_mist_keys[slot] == mark.key};
     }
     const u32 other = slot - ParticleLight::MistSlots;
     return other < sprite_slots.size() ? sprite_slots[other] : SpriteTexture{};
@@ -1846,6 +1934,7 @@ void RtBounce::PublishProbedSprites(u32* stats_words, const SpriteTexture& last_
         settings.rt_sprite_probe_dims[i] = int(texture.width << 16 | texture.height);
         settings.rt_sprite_probe_hidden[i] = sprite_marks.Hidden(texture.key);
         settings.rt_sprite_probe_overlay[i] = texture.overlay;
+        settings.rt_sprite_probe_indirect[i] = texture.indirect;
         const RtSpriteMarks::Kind kind = sprite_marks.KindOf(texture.key);
         settings.rt_sprite_probe_kind[i] =
             kind == RtSpriteMarks::Kind::None && sprite_marks.LightEverywhere(texture.key)
@@ -6173,6 +6262,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 };
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &reads_done});
+                UpdateIndirectHints(cmdbuf, options);
                 if (!particle_cleared || options.cache_generation != particle_generation) {
                     cmdbuf.fillBuffer(particle_grid->buffer, 0, VK_WHOLE_SIZE, 0u);
                     particle_cleared = true;
@@ -6383,6 +6473,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                          action == BbSettings::SpriteActionLightPlace) &&
                         sprite_marks.KindOf(target) == Kind::Hint) {
                         mist_levels.Forget();
+                        hint_read_area = 0;
                         std::printf("RT fog: a mist hint mark removed; the levels learned from "
                                     "the hints are dropped\n");
                     }
@@ -6468,7 +6559,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 const vk::MemoryBarrier2 header_written{
                     .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
                     .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
                     .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
                                      vk::AccessFlagBits2::eShaderWrite,
                 };

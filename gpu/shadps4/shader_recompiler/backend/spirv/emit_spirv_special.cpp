@@ -465,6 +465,10 @@ public:
             return;
         }
         When(ctx.OpINotEqual(bool_type, mode, ctx.u32_zero_value), [&] {
+            if (ctx.runtime_info.hw.fs.particle_light == ParticleLight::IndirectShader) {
+                EmitIndirect(param);
+                return;
+            }
             Locate();
             // The probe and the splat read the draw's colour: its first output, when that is
             // a float colour with alpha (every particle shader's is).
@@ -472,14 +476,59 @@ public:
                 Probe(param, colour);
                 Splat(X(colour, 3));
             }
-            const Id factor = RelitFactor();
-            const Id hidden = HiddenShare();
-            const Id debug_colour = DebugColour();
-            Write(factor, hidden, debug_colour);
+            WriteSprite();
         });
     }
 
 private:
+    void WriteSprite() {
+        const Id factor = RelitFactor();
+        const Id hidden = HiddenShare();
+        const Id debug_colour = DebugColour();
+        Write(factor, hidden, debug_colour);
+    }
+
+    void EmitIndirect(Id param) {
+        if (const Id colour = FirstColour(); Sirit::ValidId(colour)) {
+            // Only fragments that contribute to the original additive draw can report hits
+            // or feed fog.
+            const Id alpha = X(colour, 3);
+            const Id peak =
+                ctx.OpFMax(f32_type, X(colour, 0),
+                           ctx.OpFMax(f32_type, X(colour, 1), X(colour, 2)));
+            const Id visible = And(ctx.OpFOrdGreaterThan(bool_type, alpha, zero),
+                                   ctx.OpFOrdGreaterThan(bool_type, peak, zero));
+            When(visible, [&] {
+                Locate();
+                Probe(param, colour);
+                Splat(alpha);
+                MarkHintCell();
+                WriteSprite();
+            });
+            When(Has(ParticleLight::ModeHideOutput), [&] {
+                ctx.OpStore(ctx.frag_outputs[0].id, ctx.ConstantNull(vec4_type));
+            });
+        }
+    }
+
+    void MarkHintCell() {
+        if (ParticleLight::hint_cells_address == 0) {
+            return;
+        }
+        const Id valid =
+            ctx.OpULessThan(bool_type, cell_index, ctx.ConstU32(ParticleLight::HintCellCount));
+        When(And(Has(ParticleLight::ModeHintCells), And(inside_window, valid)), [&] {
+            const Id index = ctx.OpShiftRightLogical(u32_type, cell_index, ctx.ConstU32(5u));
+            const Id bit = ctx.OpShiftLeftLogical(
+                u32_type, ctx.ConstU32(1u),
+                ctx.OpBitwiseAnd(u32_type, cell_index, ctx.ConstU32(31u)));
+            const Id word = Offset(ctx.Constant(ctx.U64, ParticleLight::hint_cells_address),
+                                   index, 4);
+            ctx.OpAtomicOr(u32_type, ctx.OpConvertUToPtr(u32_ptr, word), device_scope,
+                           ctx.u32_zero_value, bit);
+        });
+    }
+
     void EmitPane() {
         const auto& output = ctx.frag_outputs[0];
         if (!Sirit::ValidId(output.id) || output.is_integer || output.num_components < 3 ||

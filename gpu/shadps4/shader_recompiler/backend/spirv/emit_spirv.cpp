@@ -430,9 +430,10 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         }
         if (info.stores.GetAny(IR::Attribute::Depth)) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
-        } else if (ctx.runtime_info.hw.fs.particle_light == ParticleLight::OverlayShader &&
-                   !info.has_discard) {
-            // Occluded fragments must not register an overlay behind the picked surface.
+        } else if (!info.has_discard && ctx.FragmentParticleLight() &&
+                   (ctx.runtime_info.hw.fs.particle_light == ParticleLight::OverlayShader ||
+                    ctx.runtime_info.hw.fs.particle_light == ParticleLight::IndirectShader)) {
+            // Occluded fragments must not report hits or mark fog cells.
             // Leave depth and stencil ordering alone on variants that can discard.
             ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
         }

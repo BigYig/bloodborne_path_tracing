@@ -613,6 +613,8 @@ struct Values {
     std::atomic<int> rt_sprite_probe_kind[ProbedSpritesMost]{};
     std::atomic<bool> rt_sprite_probe_hidden[ProbedSpritesMost]{};
     std::atomic<bool> rt_sprite_probe_overlay[ProbedSpritesMost]{};
+    // Circular particles support texture marks but provide no position stream for place marks.
+    std::atomic<bool> rt_sprite_probe_indirect[ProbedSpritesMost]{};
     /// Each listed texture's number of place marks, and the index of the texture drawn
     /// last at the probe (-1: none). Rows keep their order while listed.
     std::atomic<int> rt_sprite_probe_places[ProbedSpritesMost]{};
