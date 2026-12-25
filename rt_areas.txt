@@ -95,7 +95,7 @@
 #                                      in the fog.
 
 [area 0]  # the fog's and the sun's defaults; marks made before the area was known
-rt_fog_density = 0.003
+rt_fog_density = 0.0015
 rt_fog_puff_density = 0.04
 rt_fog_height = 20
 rt_fog_wind = 2
@@ -540,7 +540,7 @@ rt_fog_far_start = 50
 rt_fog_far_height = 30
 rt_fog_far_colour = 0.4104 0.4033 0.4033
 rt_fog_detail = 0.2
-rt_fog_level_density = 0.3
+rt_fog_level_density = 0.1
 rt_fog_forward_share = 0.5
 rt_fog_far_floor_on = 1
 
