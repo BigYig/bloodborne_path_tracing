@@ -3871,6 +3871,22 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                  "of the Hunter's Nightmare's blood).");
         }
 
+        ImGui::SeparatorText("Reflections");
+        ImGui::BeginDisabled(!s.rt_reflect);
+        Slider("Reflection strength", s.rt_reflect_strength, 0.0f, 4.0f);
+        Hint("1: as the game's materials say. Higher: stronger reflections, for taste.");
+        ImGui::BeginDisabled(!s.rt_glass_through || !s.rt_glass_see_through);
+        Slider("Glass reflections", s.rt_glass_reflect, 0.0f, 4.0f);
+        Hint("How strongly see-through glass reflects the room and the lamps (their highlights "
+             "on the glass). 1: physical glass; higher: more visible, like old glass in a dark "
+             "room.");
+        Slider("Glass grime", s.rt_glass_grime, 0.0f, 2.0f);
+        Hint("Keeps the pane's own texture over see-through glass: scuff marks and crackle "
+             "catch the room's reflection and dim what shows through them. 0: perfectly "
+             "clean glass; 1: the texture as drawn; higher: dirtier.");
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+
         ImGui::SeparatorText("Reflection diagnostics");
         {
             bool only = s.rt_reflect_only;
@@ -3977,18 +3993,6 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
 
         ImGui::SeparatorText("Reflections");
         ImGui::BeginDisabled(!s.rt_reflect);
-        Slider("Reflection strength", s.rt_reflect_strength, 0.0f, 4.0f);
-        Hint("1: as the game's materials say. Higher: stronger reflections, for taste.");
-        ImGui::BeginDisabled(!s.rt_glass_through || !s.rt_glass_see_through);
-        Slider("Glass reflections", s.rt_glass_reflect, 0.0f, 4.0f);
-        Hint("How strongly see-through glass reflects the room and the lamps (their highlights "
-             "on the glass). 1: physical glass; higher: more visible, like old glass in a dark "
-             "room.");
-        Slider("Glass grime", s.rt_glass_grime, 0.0f, 2.0f);
-        Hint("Keeps the pane's own texture over see-through glass: scuff marks and crackle "
-             "catch the room's reflection and dim what shows through them. 0: perfectly "
-             "clean glass; 1: the texture as drawn; higher: dirtier.");
-        ImGui::EndDisabled();
         bool marked_glass = s.rt_debug_marked_glass;
         if (ImGui::Checkbox("Marked glass only", &marked_glass)) {
             LogToggle("Marked glass only", marked_glass);

@@ -503,6 +503,7 @@ int main() {
     assert(text.find("Show local exposure gain map") == std::string::npos);
     assert(text.find("Path tracing view") == std::string::npos);
     const auto editor = tab("World Editor");
+    check_reflection_controls(editor, false, true);
     assert(editor.find("Mesh marks") != std::string::npos);
     assert(editor.find("Lit sprites") != std::string::npos);
     constexpr const char* area_fog_controls[] = {
@@ -657,7 +658,7 @@ int main() {
     assert(text.find(baked_light) != std::string::npos);
     assert(text.find(baked_reflections) != std::string::npos);
     assert(text.find(measure_baked) != std::string::npos);
-    check_reflection_controls(text, false, true);
+    check_reflection_controls(text, false, false);
     assert(s.rt_path_view == 0);
     choose_combo(path_view, "Indirect light only");
     assert(s.rt_path_view == 2);
