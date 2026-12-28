@@ -2020,7 +2020,6 @@ private:
     std::array<u32, 12> reflect_probe_last{}; ///< the reflection probe's counters (log)
     bool reflect_origins = false;
 #ifndef BB_PT_PUBLIC
-    bool marked_glass_only = false;
     bool selective_origins = false;
     // Reports crossing the switch cannot compare origins until older GPU work finishes.
     u64 reflect_origins_transition_tick = 0;

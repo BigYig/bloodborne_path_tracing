@@ -99,7 +99,7 @@ RT_FLAG(PathCombinedLampCore, 10) // trace static and character lamp blockers to
 #endif
 
 #if defined(REFLECTION_TESTS) || defined(__cplusplus)
-RT_FLAG(PathMarkedGlassOnly, 12)  // classify only marked glass and use projected coverage
+RT_FLAG(PathHasGlass, 12)        // the current frame has projected bounds for marked glass
 RT_FLAG(PathSelectiveOrigins, 13) // keep the ordinary bias on smooth interiors
 RT_FLAG(PathNoGlassPanes, 14)     // the current TLAS has no instance with the glass mask
 #endif

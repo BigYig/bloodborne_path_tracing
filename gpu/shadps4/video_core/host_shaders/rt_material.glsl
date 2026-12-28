@@ -15,14 +15,8 @@ float Metalness(vec3 f0, vec3 normal) {
            (1.0 - smoothstep(GroundSlope, GroundUp, normal.y));
 }
 
-// The game's glass look: a pure white specular colour (window panes, the bed of the Research
-// Hall's pools), made for a renderer that does not reflect the scene. Read as F0 it is a
-// perfect mirror, so the ray-traced passes give such a surface glass's reflectance over its
-// albedo and a smooth surface (at least GlassGloss) whatever the game's gloss.
+// Material values for marked glass panes.
 const float GlassF0 = 0.04, GlassGloss = 0.9;
-bool IsGlass(vec3 specular_colour) {
-    return min(specular_colour.r, min(specular_colour.g, specular_colour.b)) >= 0.99;
-}
 
 // Glass's reflectance toward the viewer: Schlick with the full grazing term.
 float GlassFresnel(float n_v) {

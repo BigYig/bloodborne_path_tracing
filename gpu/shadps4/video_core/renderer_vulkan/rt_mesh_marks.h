@@ -122,6 +122,8 @@ public:
     /// For RtGeometryCache::leaf_verdict: +1 when the model is marked Foliage, -1 when Not
     /// foliage, 0 when neither.
     int LeafVerdict(u64 shader, u64 pixel_shader, u32 triangles, u32 vertices) const;
+    /// Changes when the resolved marks or their cache slots change, including streamed meshes.
+    [[nodiscard]] u64 EntryRevision() const noexcept { return entry_revision; }
     /// The applied marks per cache entry (the buffer's CPU copy; empty before the first
     /// Record). The glass admission reads Glass and NotGlass from it.
     [[nodiscard]] const std::vector<u32>& EntryMarks() const noexcept {
@@ -330,6 +332,7 @@ private:
 #endif
     bool dirty = true;
     bool uploaded = false;
+    u64 entry_revision = 0;
     bool show_hidden = false;
     bool has_hidden = false;
     int values_stamp = 0; ///< BbSettings rt_probe_entry_values_stamp

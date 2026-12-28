@@ -477,10 +477,7 @@ private:
     bool rt_rr_guides_recorded = false;        // this frame's guides are recorded (RtRrGuides)
     const char* rt_rr_frame_problem = nullptr;  // status for this frame's denoiser selection
     void UpdateMarkedGlass();
-    std::vector<u32> rt_marked_glass; ///< the entries marked Glass (RtAccel::SetMarkedGlass)
-    /// See-through glass: per cache entry, 1 = its G-buffer draws are left out (as of cache
-    /// generation `rt_hidden_generation`). `rt_hide_draw`: the current draw is one of them.
-    std::vector<u8> rt_hidden_entries;
+    /// A glass draw can be hidden only for the generation that supplied its marks.
     u64 rt_hidden_generation = 0;
     /// Set by RtInstancePlacements: the root matrix's address when the draw is keyed by it
     /// (its palette reads as zeros because the GPU places it), else 0.
@@ -517,12 +514,6 @@ private:
     int rt_light_skip_logged = -1; ///< last logged state (1 skipped, 0 kept, -1 none)
     bool rt_sun_shaft_skip_logged = false;
     std::unordered_set<u64> rt_hidden_meshes; ///< RtGlassMesh of the hidden entries
-    /// See-through counters (log): 0 G-buffer draws of a glass mesh, 1 their entry hidden,
-    /// 2 left out, 3 drawn to capture, 4 instanced, 5 not cached, 6 other passes' draws left
-    /// out, 7 other passes' draws kept (no scene depth).
-    std::array<u32, 8> rt_glass_counts{};
-    u64 rt_glass_next_log = 0;
-    std::unordered_set<u64> rt_glass_logged; ///< other passes' pixel shaders logged
     VideoCore::ImageId rt_albedo_image{};      ///< this frame's G-buffer 2 (sRGB albedo)
     VideoCore::ImageId rt_diffuse_image{};     ///< this frame's diffuse light target
     VideoCore::ImageId rt_specular_image{};    ///< this frame's specular light target

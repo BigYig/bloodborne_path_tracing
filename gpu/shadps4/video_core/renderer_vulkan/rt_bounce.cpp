@@ -5682,22 +5682,17 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     path_camera_classes = camera_classes;
     const auto& settings = BbSettings::Get();
 #ifndef BB_PT_PUBLIC
-    const bool use_marks = options.reflect && settings.rt_debug_marked_glass.load();
     const bool select_origins = (options.precise_ray_origins || precise_reflections) &&
                                 settings.rt_debug_selective_origins.load();
-    if (use_marks != marked_glass_only || select_origins != selective_origins) {
-        // A different glass verdict or ray start can change both the reflected and bounced light.
+    if (select_origins != selective_origins) {
+        // A different ray start can change both the reflected and bounced light.
         path_history_valid = rr_history_valid = restir_history_valid = false;
         reflect_history_valid = final_history_available = false;
         reflect_origins_transition_tick = scheduler.CurrentTick();
         path_precise_origins_change = frame_index;
-        marked_glass_only = use_marks;
         selective_origins = select_origins;
-        std::printf("RT path: marked glass only %s, selective ray origins %s\n",
-                    use_marks ? "on" : "off", select_origins ? "on" : "off");
+        std::printf("RT path: selective ray origins %s\n", select_origins ? "on" : "off");
     }
-#else
-    const bool use_marks = options.reflect;
 #endif
     const bool manual_foliage = path && settings.rt_manual_static_foliage.load();
     if (manual_static_foliage != manual_foliage) {
@@ -5787,8 +5782,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         frame.test |= PathSelectiveOrigins;
     }
 #endif
-    if (use_marks) {
-        frame.test |= PathMarkedGlassOnly;
+    // When marks change, the previous bounds may be stale. The shader still verifies
+    // the exact hit against the current marks before treating it as glass.
+    const bool has_glass = !options.glass_coverage || !options.glass_coverage->Empty();
+    if (has_glass) {
+        frame.test |= PathHasGlass;
         if (options.glass_coverage && !options.glass_coverage->MaskGlassInstances()) {
             frame.test |= PathNoGlassPanes;
         }
@@ -6605,7 +6603,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     // The lights' shapes follow all MaxLights slots (`lamp_shape` after `lights[]`).
     cmdbuf.updateBuffer(frame_buffer->buffer, 0, FrameShapes + 48 * count, &frame);
-    if (use_marks) {
+    if (has_glass) {
         // Reproject every frame, including camera turns and subpixel jitter.
         const auto tiles = options.glass_coverage
                                ? options.glass_coverage->Project(frame.view, frame.proj, frame.size,
@@ -8606,7 +8604,7 @@ void RtBounce::ReportReflectProbe(u32 x, u32 y) {
     if (finals == 0) {
         return;
     }
-    float v[23]; // 22: the mesh's share of pure white glass votes (-1: none)
+    float v[23]; // The final slot holds water depth when probing water.
     std::memcpy(v, &now[104], sizeof(v));
     if (v[20] <= 0.0f) {
         std::printf("RT reflect: probe (%u, %u): not reflecting (%s, gloss %.2f)\n", x, y,
@@ -8636,13 +8634,12 @@ void RtBounce::ReportReflectProbe(u32 x, u32 y) {
                 "(%.2f %.2f %.2f), n.v %.2f, F (%.3f %.3f %.3f); light (%.4f %.4f %.4f) x F = "
                 "added (%.4f %.4f %.4f); the game's specular before (%.4f %.4f %.4f); rays %u: "
                 "sky %.0f%%, picture %.0f%%, cache %.0f%%, direct %.0f%%, light %.4f, hits at "
-                "%.1f m; mesh glass votes %.0f%%\n",
+                "%.1f m\n",
                 x, y, v[20], v[21] > 0.5f ? " (glass)" : "", v[0], v[1], v[2], v[3], v[4],
                 v[5], v[6], v[7], v[8], v[9], v[10],
                 v[11], v[12], v[13], v[14], v[15], v[16], v[17], v[18], v[19], rays,
                 share(kinds[0]), share(kinds[1]), share(kinds[2]), share(kinds[3]),
-                rays ? kinds[4] / 256.0 / rays : 0.0, hits ? kinds[5] / 64.0 / hits : 0.0,
-                v[22] < 0.0f ? -1.0 : 100.0 * v[22]);
+                rays ? kinds[4] / 256.0 / rays : 0.0, hits ? kinds[5] / 64.0 / hits : 0.0);
     // Lamps seen (material[211-220]): the sprite lights the pixel's own reflection ray met.
     {
         std::array<float, 9> seen{};

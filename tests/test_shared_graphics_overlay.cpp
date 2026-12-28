@@ -622,7 +622,7 @@ int main() {
     constexpr const char* measure_baked = "Measure the game's baked light (log)";
     assert(text.find(gain_map) != std::string::npos);
     assert(text.find(stabilize) == std::string::npos);
-    assert(text.find(marked_glass) != std::string::npos);
+    assert(text.find(marked_glass) == std::string::npos);
     assert(text.find(stagger_indices) == std::string::npos);
     assert(text.find(selective_origins) != std::string::npos);
     assert(text.find(foliage_classification) == std::string::npos);
@@ -655,7 +655,7 @@ int main() {
     choose_combo(path_view, "All light");
     assert(s.rt_path_view == 0);
     assert(s.rt_reflect && !s.rt_stable_reflections);
-    assert(s.rt_debug_marked_glass && !s.rt_debug_selective_origins);
+    assert(!s.rt_debug_selective_origins);
     const bool saved_precise_ray_origins = s.rt_precise_ray_origins;
     const bool saved_precise_reflection_origins = s.rt_precise_reflection_origins;
     s.rt_precise_ray_origins = false;
@@ -663,8 +663,6 @@ int main() {
     activate(selective_origins);
     assert(!s.rt_debug_selective_origins);
     s.rt_reflect = false;
-    activate(marked_glass);
-    assert(s.rt_debug_marked_glass);
     s.rt_precise_reflection_origins = true;
     activate(selective_origins);
     assert(!s.rt_debug_selective_origins);
@@ -677,10 +675,6 @@ int main() {
     assert(!s.rt_debug_selective_origins);
     s.rt_precise_ray_origins = saved_precise_ray_origins;
     s.rt_precise_reflection_origins = saved_precise_reflection_origins;
-    activate(marked_glass);
-    assert(!s.rt_debug_marked_glass);
-    activate(marked_glass);
-    assert(s.rt_debug_marked_glass);
     for (const char* label : {"Smaller fog physics area", "Update offscreen fog lighting less often",
                               "Fewer nearby fog layers", "Parallel fog filter",
                               "GPU-local reflection counters", "GPU-local fog counters",
@@ -1063,10 +1057,9 @@ int main() {
     activate(gain_map);
     activate("Restart lighting");
     s.rt_precise_ray_origins = true;
-    activate(marked_glass);
     activate(selective_origins);
     s.rt_precise_ray_origins = saved_precise_ray_origins;
-    assert(s.rt_debug_marked_glass && !s.rt_debug_selective_origins);
+    assert(!s.rt_debug_selective_origins);
     assert(!s.rt_debug_local_exposure_map && !s.rt_path_restart && s.rt_path_view == 0);
     const auto toggle_scene_debug = [&] {
         for (const char* label : {rt_geometry, baked_light, baked_reflections, measure_baked}) {

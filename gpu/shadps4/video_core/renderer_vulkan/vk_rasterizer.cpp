@@ -1547,39 +1547,30 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
 }
 
-// A mesh's signature for see-through glass: its vertex shader, index list and index count,
-// shared by all its placements. Must match the signature in RtAccel::SetMarkedGlass.
+// A quick rejection before looking up the exact placement. This signature alone
+// never hides a draw because multiple placements can share an index buffer.
 static u64 RtGlassMesh(u64 shader, u64 indices, u32 index_count) {
     return shader ^ (indices * 0x9e3779b97f4a7c15ull) ^ (u64(index_count) << 1);
 }
 
 void Rasterizer::UpdateMarkedGlass() {
     const auto& settings = BbSettings::Get();
-    // A Glass mark applies to all placements of a mesh except forward panes, which have
-    // their own placement marks. Tinted panes keep their original game draw.
-    rt_marked_glass.clear();
-    const auto marks = rt_marks ? std::span<const u32>{rt_marks->EntryMarks()}
-                                : std::span<const u32>{};
-    for (u32 e = 0; e < marks.size(); ++e) {
-        if ((marks[e] & RtMeshMarks::Glass) != 0) {
-            rt_marked_glass.push_back(e);
-        }
-    }
-    const bool glass_changed =
-        rt_accel->SetMarkedGlass(rt_cache->Generation(), rt_marked_glass, marks);
+    const bool glass_changed = rt_accel->SetMarkedGlass(rt_cache->Generation(), rt_marks.get());
     // See-through glass: from the next frame the glass's G-buffer draws are left out.
     const bool see_through = settings.rt_glass_see_through &&
                              settings.rt_glass_through && settings.rt_reflect;
     if (glass_changed || see_through != rt_see_through) {
         rt_see_through = see_through;
         rt_hidden_generation = rt_cache->Generation();
-        rt_hidden_entries =
-            see_through ? rt_accel->MarkedGlassEntries() : std::vector<u8>{};
         rt_hidden_meshes.clear();
+        if (!see_through) {
+            return;
+        }
+        const auto& glass = rt_accel->MarkedGlassEntries();
         const auto entries = rt_cache->Entries();
-        for (size_t i = 0; i < rt_hidden_entries.size() && i < entries.size(); ++i) {
+        for (size_t i = 0; i < glass.size() && i < entries.size(); ++i) {
             // Only the pane's exact forward draw can use its glass mark.
-            if (rt_hidden_entries[i] && !entries[i].ForwardPane()) {
+            if (glass[i] && !entries[i].ForwardPane()) {
                 const auto& key = entries[i].key;
                 rt_hidden_meshes.insert(RtGlassMesh(key.shader, key.indices,
                                                     key.index_count));
@@ -1739,7 +1730,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
         if (!tracing && rt_see_through) {
-            rt_hidden_entries.clear();
             rt_hidden_meshes.clear();
             rt_see_through = false;
         }
@@ -1764,7 +1754,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         rt_foliage_done = false;
         rt_marks_done = false;
         if (rt_hidden_generation != rt_cache->Generation()) {
-            rt_hidden_entries.clear(); // another area's entries
+            rt_see_through = false;
             rt_hidden_meshes.clear();
             rt_scene_source_last = {};
         }
@@ -1836,31 +1826,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     rt_hide_draw = false;
     rt_hidden_instances.clear();
     rt_skip_light_draw = false;
-    if (!rt_hidden_meshes.empty() && is_indexed) {
-        const u32 glass_index_size =
-            regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
-        const VAddr glass_indices =
-            regs.index_base_address.Address<VAddr>() + u64(index_offset) * glass_index_size;
-        const auto& glass_vs = pipeline->GetStage(Shader::SwStage::Vertex);
-        if (rt_hidden_meshes.contains(
-                RtGlassMesh(glass_vs.pgm_hash, glass_indices, regs.num_indices))) {
-            if (gbuffer_draw) {
-                ++rt_glass_counts[0];
-            } else {
-                const bool scene = db_desc.first && db_desc.first == camera_motion->Depth();
-                rt_hide_draw = scene;
-                ++rt_glass_counts[scene ? 6 : 7];
-                const auto* glass_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-                const u32 ps_hash = glass_ps ? u32(glass_ps->pgm_hash) : 0u;
-                if (rt_glass_logged.insert(u64(ps_hash) << 1 | (scene ? 1u : 0u)).second) {
-                    std::printf("RT glass: another pass draws a glass mesh: ps %08x, %d colour "
-                                "targets, scene depth %d -> %s\n",
-                                ps_hash, std::popcount(pipeline->GetGraphicsKey().mrt_mask),
-                                int(scene), scene ? "left out" : "kept");
-                }
-            }
-        }
-    }
     if (rt_gbuffer && !rt_draw) {
         NoteRtSkip(pipeline, !is_indexed ? Rt::Skip::NotIndexed : Rt::Skip::Variant);
     }
@@ -2724,9 +2689,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             // again.
             for (const auto& box : rt_cache->TakeMovedBoxes()) {
                 const auto entries = rt_cache->Entries();
-                for (size_t i = 0; i < rt_hidden_entries.size() && i < entries.size(); ++i) {
+                if (!rt_see_through) {
+                    break;
+                }
+                const auto& glass = rt_accel->MarkedGlassEntries();
+                for (size_t i = 0; i < glass.size() && i < entries.size(); ++i) {
                     const auto& e = entries[i];
-                    if (!rt_hidden_entries[i] || e.evicted || !e.bounded) {
+                    if (!glass[i] || e.evicted || !e.bounded) {
                         continue;
                     }
                     bool inside = true;
@@ -2744,16 +2713,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
             }
             UpdateMarkedGlass();
-            if (rt_see_through && rt_cache->Frame() >= rt_glass_next_log) {
-                rt_glass_next_log = rt_cache->Frame() + 300;
-                const auto& n = rt_glass_counts;
-                std::printf("RT glass: see-through: %zu meshes; G-buffer draws of them %u (entry "
-                            "hidden %u, left out %u, drawn to capture %u, instanced %u, not "
-                            "cached %u); other passes' draws left out %u, kept %u\n",
-                            rt_hidden_meshes.size(), n[0], n[1], n[2], n[3], n[4], n[5], n[6],
-                            n[7]);
-                rt_glass_counts = {};
-            }
         }
         // After the G-buffer, RtFoliage records the opaque foliage votes (path tracing's leaves),
         // the meshes not in the picture (far LOD left around the detailed pieces) and the mesh
@@ -3061,9 +3020,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool hidden =
         (rt_hide_draw && (push_data.motion_param >> Shader::RtCapture::ParamShift) == 0) ||
         rt_skip_light_draw || hidden_texture;
-    if (rt_hide_draw) {
-        ++rt_glass_counts[hidden ? 2 : 3];
-    }
     rt_hide_draw = false;
     rt_skip_light_draw = false;
     if (!hidden) {
@@ -3423,51 +3379,43 @@ void Rasterizer::RtCaptureDraw(const GraphicsPipeline* pipeline, u32 index_offse
             }
         }
     }
-    // See-through glass: a glass mesh's draw is left out and never captured again. Packed
-    // batches have an entry per instance (RtGeometryCache::PrepareDraw's mesh key: one
-    // instance, its placement), so each placement is looked up. One glass placement hides the
-    // whole draw.
-    // The later pane draw can use this frame's marks directly. A reused cache slot
-    // must not inherit the last pane's visibility from the previous frame.
-    const auto& hidden_entries =
-        rt_forward_pane_draw ? rt_accel->MarkedGlassEntries() : rt_hidden_entries;
-    if (!hidden_entries.empty() &&
-        (rt_forward_pane_draw ? rt_bounce_done && rt_see_through &&
-                                   rt_hidden_generation == rt_cache->Generation()
-                              : rt_hidden_meshes.contains(
-                                    RtGlassMesh(vs.pgm_hash, index_address, count)))) {
-        bool glass = false, missing = false;
-        const auto check = [&](const Rt::DrawKey& key) {
+    // Hide only confirmed placements. A packed draw may include unmarked neighbours
+    // that still need to be drawn and captured, even if their mesh is identical.
+    if (rt_marks && rt_see_through && rt_hidden_generation == rt_cache->Generation() &&
+        (rt_forward_pane_draw
+             ? rt_bounce_done
+             : rt_hidden_meshes.contains(RtGlassMesh(vs.pgm_hash, index_address, count)))) {
+        const auto& glass = rt_accel->MarkedGlassEntries();
+        const auto pane = [&](const Rt::DrawKey& key) {
             const auto entry = rt_cache->Lookup(key);
-            if (!entry) {
-                missing = true;
-            } else if (*entry < hidden_entries.size() && hidden_entries[*entry]) {
-                rt_cache->LeftOutDraw(*entry);
-                glass = true;
+            if (!entry || *entry >= glass.size() || !glass[*entry] ||
+                !(rt_marks->CurrentEntryMarks(*entry).value_or(0) & RtMeshMarks::Glass)) {
+                return false;
             }
-            // A placement not hidden yet (recaptured after its door moved) needs nothing here:
-            // SetMarkedGlass runs every frame and re-admits it by its mesh.
+            rt_cache->LeftOutDraw(*entry);
+            return true;
         };
         if (instance_placements.empty()) {
-            check(draw_key);
-        } else {
-            ++rt_glass_counts[4];
+            rt_hide_draw = pane(draw_key);
+        } else if (instance_placements.size() == instances) {
             Rt::DrawKey key = draw_key;
             key.instances = 1;
             key.first_instance = 0;
-            for (const u64 instance_placement : instance_placements) {
-                key.placement = instance_placement;
-                check(key);
+            u32 panes = 0;
+            for (u32 i = 0; i < instances; ++i) {
+                key.placement = instance_placements[i];
+                if (pane(key)) {
+                    if (rt_hidden_instances.empty()) {
+                        rt_hidden_instances.resize(instances);
+                    }
+                    rt_hidden_instances[i] = 1;
+                    ++panes;
+                }
             }
+            rt_hide_draw = panes == instances;
         }
-        if (glass) {
-            // Not captured either: a new placement's capture would draw the whole batch.
-            rt_hide_draw = true;
-            ++rt_glass_counts[1];
+        if (rt_hide_draw) {
             return;
-        }
-        if (missing) {
-            ++rt_glass_counts[5];
         }
     }
     RtGeometryCache::DrawInfo::Alpha alpha_storage{};

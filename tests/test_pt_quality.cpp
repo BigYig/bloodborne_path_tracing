@@ -103,10 +103,7 @@ int main() {
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
     v.rt_debug_combined_lamp_core = true;
-    Expect(v.rt_debug_marked_glass &&
-               !v.rt_debug_selective_origins,
-           "reflection comparisons default to marked glass and regular origins");
-    v.rt_debug_marked_glass = false;
+    Expect(!v.rt_debug_selective_origins, "selective ray origins default off");
     v.rt_debug_selective_origins = true;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
     SelectLightSampling(LightSampling::Adaptive);
@@ -146,20 +143,18 @@ int main() {
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
-    Expect(!v.rt_debug_marked_glass &&
-               v.rt_debug_selective_origins,
-           "quality preserves the reflection and ray origin comparisons");
+    Expect(v.rt_debug_selective_origins, "quality preserves the ray origin comparison");
     Save();
     {
         std::ifstream file(path);
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
         Expect(ini.find("combined_lamp_core") == std::string::npos,
                "combined lamp shadow checks are session-only");
-        for (const char* key : {"marked_glass", "selective_origins"}) {
-            Expect(ini.find(key) == std::string::npos, "reflection comparisons are session-only");
+        Expect(ini.find("selective_origins") == std::string::npos,
+               "selective ray origins are session-only");
+        for (const char* key : {"marked_glass", "stagger_indices"}) {
+            Expect(ini.find(key) == std::string::npos, "removed switches are omitted from settings");
         }
-        Expect(ini.find("stagger_indices") == std::string::npos,
-               "the removed index switch is omitted from settings");
         Expect(ini.find("rt_light_sampling=") == std::string::npos,
                "temporary sampling does not create an explicit saved choice");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
@@ -180,9 +175,7 @@ int main() {
            "a new session clears light sampling selection and status");
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
-    Expect(v.rt_debug_marked_glass &&
-               !v.rt_debug_selective_origins,
-           "a new session resets the reflection and ray origin comparisons");
+    Expect(!v.rt_debug_selective_origins, "a new session resets the ray origin comparison");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif

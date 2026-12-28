@@ -34,6 +34,9 @@ to adjust bounce count, reflection rays, fog quality and foliage separately.
   refraction and mirror detail. Glass reflections default to 1.00 and glass grime to 0.30.
   In developer builds, **World Editor > Reflections** contains both sliders and
   the overall reflection strength slider.
+- Only meshes marked **Glass** get glass shading. Mark one placement to affect just that
+  copy or mark the model to affect every matching copy. A placement can override its
+  model with **Not glass or mirror**. Mirrors and tinted windows have separate marks.
 - **Keep game’s own fog** restores the original fog and disables PT far haze. Local mist and
   authored area settings remain active.
 - **F10** switches to stock game lighting. Re-enable PT with F10. If the RT scene was not prepared

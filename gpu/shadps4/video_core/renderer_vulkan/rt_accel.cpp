@@ -365,6 +365,7 @@ void RtAccel::Reset() {
     held_live = false;
     held_triangles = 0;
     marked_hidden.clear();
+    glass_revision = ~0ull;
     marked_glass.clear();
     marked_tinted_panes.clear();
     glass_changed = false;
@@ -697,10 +698,12 @@ bool RtAccel::BuildBlas() {
             continue; // the old BLAS retires first (RetireEvicted, Compact)
         }
         if (i < marked_glass.size() && marked_glass[i]) {
+            glass_revision = ~0ull;
             marked_glass[i] = 0; // the old entry's mark
             glass_changed = true;
         }
         if (i < marked_tinted_panes.size() && marked_tinted_panes[i]) {
+            glass_revision = ~0ull;
             marked_tinted_panes[i] = 0;
             glass_changed = true;
         }
@@ -1397,7 +1400,7 @@ void RtAccel::DescribeRay(const float* origin, const float* direction, float t_m
 //
 // Membership follows the entries' state each frame: an eligible entry not in its cell's BLAS
 // is an addition, a member no longer eligible (evicted, hidden, gone, superseded, animated,
-// learned glass) a removal. A cell with a removal rebuilds soon (the member is traced until
+// marked glass) a removal. A cell with a removal rebuilds soon (the member is traced until
 // then); additions wait until the cell's set has not changed for MergeStableFrames (or
 // MergeMaxWait since the first one), so a streaming burst costs one build. One cell a frame.
 // A build goes into a buffer of its own, its compacted size is queried, and the BLAS is then
@@ -2300,82 +2303,38 @@ void RtAccel::NoteDrawOfWatched(u64 draw_frame, u32 vs, u32 ps, u32 index_count,
     }
 }
 
-bool RtAccel::SetMarkedGlass(u64 generation, const std::vector<u32>& glass,
-                           std::span<const u32> marks) {
-    if (!enabled || generation != cache_generation) {
-        return false; // marks of an area left since
-    }
-    const auto entries = cache.Entries();
-    std::vector<u8> now(entries.size(), 0);
-    for (const u32 e : glass) {
-        if (e < now.size()) {
-            now[e] = 1;
-        }
-    }
-    // Expand glass marks by mesh for legacy glass. Forward panes keep their exact marks.
-    const auto mesh_of = [](const Rt::Entry& e) {
-        return e.key.shader ^ (e.key.indices * 0x9e3779b97f4a7c15ull) ^
-               (u64(e.key.index_count) << 1);
-    };
-    std::unordered_set<u64> meshes;
-    for (size_t i = 0; i < now.size(); ++i) {
-        if (now[i] && !entries[i].ForwardPane()) {
-            meshes.insert(mesh_of(entries[i]));
-        }
-    }
-    u32 same_mesh = 0;
-    for (size_t i = 0; i < now.size(); ++i) {
-        // A matching copy must not turn a locally excluded pane back into glass.
-        const bool excluded = i < marks.size() &&
-                              (marks[i] & (RtMeshMarks::NotGlass | RtMeshMarks::Mirror)) != 0;
-        if (!now[i] && !excluded && !entries[i].dynamic && meshes.contains(mesh_of(entries[i])) &&
-            !entries[i].ForwardPane()) {
-            now[i] = 1;
-            ++same_mesh;
-        }
-    }
-    marked_glass.resize(entries.size(), 0);
-    marked_tinted_panes.resize(entries.size(), 0);
-    u32 added = 0, removed = 0, total = 0;
-    for (size_t i = 0; i < now.size(); ++i) {
-        added += now[i] && !marked_glass[i];
-        removed += !now[i] && marked_glass[i];
-        total += now[i];
-        const bool tinted = i < marks.size() && (marks[i] & RtMeshMarks::TintedWindow) &&
-                            entries[i].ForwardPane();
-        glass_changed |= marked_tinted_panes[i] != tinted;
-        marked_tinted_panes[i] = tinted;
-    }
-    if (added == 0 && removed == 0) {
+bool RtAccel::SetMarkedGlass(u64 generation, const RtMeshMarks* marks) {
+    const u64 revision = marks ? marks->EntryRevision() : 0;
+    if (!enabled || generation != cache_generation || revision == glass_revision) {
         return false;
     }
-    std::printf("RT glass: %u marked glass meshes (+%u, -%u; %u of them other placements "
-                "of a marked mesh)\n",
-                total, added, removed, same_mesh);
-    u32 lines = 0;
+    glass_revision = revision;
+    // Model marks and placement overrides have already been resolved. Sharing a shader
+    // or an index buffer with a marked entry does not grant another entry its mark.
+    const auto entries = cache.Entries();
+    const auto bits = marks ? std::span<const u32>{marks->EntryMarks()} : std::span<const u32>{};
+    marked_glass.resize(entries.size(), 0);
+    marked_tinted_panes.resize(entries.size(), 0);
     marked_glass_indices.clear();
-    for (size_t i = 0; i < now.size(); ++i) {
-        if (now[i]) {
-            marked_glass_indices.push_back(u32(i));
-        }
-        if (now[i] && !marked_glass[i] && ++lines <= 16) {
-            const auto& entry = entries[i];
-            std::printf("RT glass:   + entry %zu: ps %08x, %u triangles, %.2f x %.2f x %.2f m "
-                        "at (%.1f %.1f %.1f)\n",
-                        i, u32(entry.pixel_shader), entry.indices / 3,
-                        entry.max[0] - entry.min[0], entry.max[1] - entry.min[1],
-                        entry.max[2] - entry.min[2], 0.5f * (entry.min[0] + entry.max[0]),
-                        0.5f * (entry.min[1] + entry.max[1]),
-                        0.5f * (entry.min[2] + entry.max[2]));
-        }
-    }
-    for (size_t i = 0; i < now.size(); ++i) {
-        if (!now[i] && marked_glass[i] && ++lines <= 24) {
-            std::printf("RT glass:   - entry %zu: ps %08x\n", i, u32(entries[i].pixel_shader));
+    u32 added = 0, removed = 0;
+    for (u32 i = 0; i < entries.size(); ++i) {
+        const u32 resolved = i < bits.size() && !entries[i].evicted ? bits[i] : 0u;
+        const bool glass = (resolved & RtMeshMarks::Glass) != 0;
+        const bool tinted = (resolved & RtMeshMarks::TintedWindow) && entries[i].ForwardPane();
+        added += glass && !marked_glass[i];
+        removed += !glass && marked_glass[i];
+        glass_changed |= marked_tinted_panes[i] != tinted;
+        marked_tinted_panes[i] = tinted;
+        marked_glass[i] = glass;
+        if (glass) {
+            marked_glass_indices.push_back(i);
         }
     }
-    marked_glass = std::move(now);
-    glass_changed = true;
+    if (added || removed) {
+        glass_changed = true;
+        std::printf("RT glass: %zu marked entries (+%u, -%u)\n",
+                    marked_glass_indices.size(), added, removed);
+    }
     return true;
 }
 

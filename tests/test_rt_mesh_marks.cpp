@@ -448,6 +448,28 @@ void TestScopedEditing() {
     assert(M::Resolve(shared, nullptr, CurtainModel, Curtain).bits == 0);
 }
 
+void TestGlassPlacements() {
+    using M = RtMeshMarks;
+    const std::string neighbour = "at 4efb29f6 2390c887 66 1 2 3 4 5 6";
+    M::MarkMap shared, local;
+    const auto bits = [&](const std::string& placement) {
+        return M::Resolve(shared, &local, WindowModel, placement).bits;
+    };
+    Read(shared, std::string("glass ") + Window, false);
+    assert(bits(Window) == M::Glass && bits(neighbour) == 0);
+    Read(shared, std::string("glass ") + WindowModel, false);
+    assert(bits(neighbour) == M::Glass);
+    Read(shared, "not-glass " + neighbour, false);
+    assert(bits(Window) == M::Glass && bits(neighbour) == M::NotGlass);
+    Read(local, "mirror " + neighbour, false);
+    assert(bits(Window) == M::Glass && bits(neighbour) == M::Mirror);
+    Read(local, std::string("not-glass ") + Window, false);
+    assert(bits(Window) == M::NotGlass);
+    assert(M::ChangeMark(shared, nullptr, WindowModel, neighbour, M::Glass,
+                         false, true, BbSettings::MarkDefaults));
+    assert(M::Resolve(shared, nullptr, WindowModel, neighbour).bits == M::Glass);
+}
+
 void TestGlassCoverage() {
     using Vulkan::Rt::ForwardPaneMask;
     using Vulkan::Rt::GlassCoverage;
@@ -463,10 +485,12 @@ void TestGlassCoverage() {
     assert(project(positive_z) == empty);
     assert(coverage.MarkedInstances() == 0 && coverage.MaskGlassInstances() == 0);
 
+    assert(coverage.Empty());
     // A marked pane remains a surface when light through glass is off.
     constexpr u32 GlassMask = 0x20u;
     coverage.AddMarkedInstance((ForwardPaneMask(false, true) & GlassMask) != 0, true,
                                {0.9f, 0.9f, 5}, {1.1f, 1.1f, 5});
+    assert(!coverage.Empty());
     const auto marked = project(positive_z);
     assert(marked != full && (marked[6] & Bit(19)) != 0);
     assert(coverage.MarkedInstances() == 1 && coverage.MaskGlassInstances() == 0);
@@ -496,6 +520,7 @@ void TestGlassCoverage() {
     assert(project(positive_z) == full);
     coverage.Clear();
     coverage.SetUncertain();
+    assert(!coverage.Empty());
     assert(project(positive_z) == full);
     assert(coverage.MarkedInstances() == 0 && coverage.MaskGlassInstances() == 0);
     coverage.Clear();
@@ -519,6 +544,7 @@ int main() {
     TestResolve();
     TestForceBeamDirection();
     TestScopedEditing();
+    TestGlassPlacements();
     TestGlassCoverage();
     std::puts("rt mesh marks: ok");
     return 0;

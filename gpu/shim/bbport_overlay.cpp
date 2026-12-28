@@ -3991,18 +3991,6 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
 #ifndef BB_PT_PUBLIC
         DebugLightSamplingControls(s);
 
-        ImGui::SeparatorText("Reflections");
-        ImGui::BeginDisabled(!s.rt_reflect);
-        bool marked_glass = s.rt_debug_marked_glass;
-        if (ImGui::Checkbox("Marked glass only", &marked_glass)) {
-            LogToggle("Marked glass only", marked_glass);
-            s.rt_debug_marked_glass = marked_glass;
-        }
-        Hint("Limits glass to marked meshes and skips pane searches outside their projected "
-             "bounds. Mirrors and tinted windows keep their own rules. Applies for this session.");
-        ImGui::EndDisabled();
-
-        ImGui::Separator();
         ImGui::BeginDisabled(!s.rt_precise_ray_origins &&
                              !(s.rt_reflect && s.rt_precise_reflection_origins));
         bool selective_origins = s.rt_debug_selective_origins;

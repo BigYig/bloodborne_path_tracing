@@ -74,11 +74,9 @@ public:
     /// hit it, so its glow in the picture lights the room.
     static constexpr u32 MaskGlass = 0x20;
 
-    /// Sets the full list of cache entries marked Glass in cache generation `generation`.
-    /// Other placements of a marked mesh count as glass too, except forward panes.
-    /// Tracks explicit tinted-window marks on forward panes for their TLAS masks.
-    bool SetMarkedGlass(u64 generation, const std::vector<u32>& glass, std::span<const u32> marks);
-    /// Per cache entry: 1 = glass (the marked meshes and their other placements).
+    /// Refresh glass and tinted pane masks when the resolved mesh marks change.
+    /// Returns true when draw visibility needs to be refreshed too.
+    bool SetMarkedGlass(u64 generation, const RtMeshMarks* marks);
     [[nodiscard]] const std::vector<u8>& MarkedGlassEntries() const noexcept {
         return marked_glass;
     }
@@ -397,6 +395,7 @@ private:
     u32 report_blas = 0;
     std::vector<u32> marked_hidden; ///< sorted cache indices excluded from the TLAS
     std::vector<u32> hidden_snapshot; ///< reused storage for the next frame
+    u64 glass_revision = ~0ull;
     std::vector<u8> marked_glass; ///< per cache entry: 1 = glass (SetMarkedGlass)
     Rt::GlassCoverage glass_coverage;
     std::vector<u32> marked_glass_indices;

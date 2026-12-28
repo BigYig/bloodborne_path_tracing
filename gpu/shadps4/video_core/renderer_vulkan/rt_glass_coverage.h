@@ -42,6 +42,7 @@ public:
         uncertain = true;
     }
 
+    [[nodiscard]] bool Empty() const { return !uncertain && marked_instances == 0; }
     [[nodiscard]] uint32_t MarkedInstances() const { return marked_instances; }
     [[nodiscard]] uint32_t MaskGlassInstances() const { return glass_mask_instances; }
 

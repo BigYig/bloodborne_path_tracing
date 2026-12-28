@@ -664,6 +664,8 @@ void RtMeshMarks::Record() {
             if (state == entry_states[i]) {
                 continue;
             }
+            // A new placement can use the same bits but have a different draw key.
+            ++entry_revision;
             entry_states[i] = state;
             shines_stale = true;
             u32 more = 0;
@@ -684,6 +686,7 @@ void RtMeshMarks::Record() {
         }
     } else {
         dirty = false;
+        ++entry_revision;
         marked_entries = entries.size();
         generation = cache.Generation();
         entry_marks.assign(Entries, 0u);

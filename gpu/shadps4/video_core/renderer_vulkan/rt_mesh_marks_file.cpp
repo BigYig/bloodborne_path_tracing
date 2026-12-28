@@ -317,9 +317,10 @@ RtMeshMarks::Mark RtMeshMarks::Resolve(const MarkMap& shared, const MarkMap* loc
         }
         if (!placement.empty()) {
             if (const auto it = layer.find(placement); it != layer.end()) {
-                if (scoped) {
-                    bits &= ~Conflicts(it->second.bits);
-                }
+                // A pane's explicit placement takes precedence over its model even in
+                // the shared layer. Preserve the existing scope rules for other kinds.
+                const u32 mask = scoped ? ~0u : (Glass | Mirror | NotGlass);
+                bits &= ~Conflicts(it->second.bits & mask);
                 bits |= it->second.bits;
                 overlay(it->second, ValuesOfKind(it->second.bits));
             }
@@ -332,6 +333,12 @@ RtMeshMarks::Mark RtMeshMarks::Resolve(const MarkMap& shared, const MarkMap* loc
     apply(shared, false);
     if (local != nullptr) {
         apply(*local, true);
+    }
+    // Old files can contain conflicting marks on the same key.
+    if (result.bits & NotGlass) {
+        result.bits &= ~(Glass | Mirror);
+    } else if (result.bits & Mirror) {
+        result.bits &= ~Glass;
     }
     return result;
 }
@@ -357,7 +364,7 @@ bool RtMeshMarks::ChangeMark(MarkMap& shared, MarkMap* local, const std::string&
         const Mark base = Resolve(shared, local, model, {});
         const bool inherited = local && (Resolve(shared, local, model, placement).bits & bit);
         const bool follows = !every && (base.bits & bit) && !inherited;
-        if (local) {
+        if (local || (bit & (Glass | Mirror | NotGlass))) {
             mark.bits &= ~Conflicts(bit);
         }
         mark.bits |= bit;

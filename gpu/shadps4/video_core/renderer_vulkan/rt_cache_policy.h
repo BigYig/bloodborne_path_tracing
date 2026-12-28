@@ -139,7 +139,7 @@ struct Entry {
     /// is reused for a later admission once its GPU ranges have cooled (ReturnSlot).
     bool evicted{};
     /// Admissions this slot held before this one. Consumers keeping per-slot state (a BLAS,
-    /// glass votes, a pending re-check) compare it to detect a reused slot.
+    /// glass marks, a pending re-check) compare it to detect a reused slot.
     uint32_t serial{};
     /// Textures at ray hits: the entry's range in the surface vertex arena (count 0: none),
     /// freed on eviction.
