@@ -15,6 +15,7 @@
 #include "bbport_toggles.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/host_shaders/rt_geometry_comp.h"
+#include "video_core/renderer_vulkan/rt_mesh_marks.h"
 #include "video_core/renderer_vulkan/rt_pose_overlap.h"
 #include "video_core/renderer_vulkan/rt_profile.h"
 #include "video_core/renderer_vulkan/rt_tree_overlap.h"
@@ -562,6 +563,8 @@ void RtGeometryCache::OnFrameStart() {
     refits_ready.clear();
     refit_triangles = 0;
     rechecks_this_frame = 0;
+    window_rechecks_this_frame = 0;
+    window_recheck_slots_full = false;
     gpu_checks_this_frame = 0;
     last_valid = false;
     PlanLiveAlpha();
@@ -1230,6 +1233,7 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
         bool recheck;
         bool refit = false;
         bool depth_check = false; ///< a probe re-check: also the clip depth's offset
+        bool window_recheck = false;
     };
     const float camera_position[3] = {draw.constants[183], draw.constants[187],
                                       draw.constants[191]};
@@ -1261,6 +1265,36 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
     // traced. A batch entering view is all-new for one frame and stabilises long before
     // NoteUnstable's forty; a character churns every frame.
     bool any_present = false;
+    const auto due_first_window_check = [&](u32 index) {
+        if (!draw.marks) {
+            return false;
+        }
+        const auto& e = policy.Entries()[index];
+        if (!e.bounded || !e.probation || e.checks != 0 || !e.next_check || frame < e.next_check ||
+            e.evicted || e.dynamic || e.movable || e.hidden || e.gone || e.superseded) {
+            return false;
+        }
+        const auto marks = draw.marks->CurrentEntryMarks(index);
+        return marks && (*marks & RtMeshMarks::TintedWindow) != 0;
+    };
+    const auto can_issue_window_recheck = [&] {
+        return window_rechecks_this_frame < WindowRechecksPerFrame &&
+               rechecks_this_frame < RechecksPerFrame + WindowRechecksPerFrame &&
+               !window_recheck_slots_full;
+    };
+    const auto queue_recheck = [&](u32 instance, const Rt::DrawKey& key, u32 index,
+                                   bool depth_check) {
+        if (rechecks_this_frame < RechecksPerFrame) {
+            wanted.push_back({instance, key, index, true, false, depth_check});
+            return true;
+        }
+        // Reserve up to four extra first checks so marked tinted windows can light sooner.
+        if (can_issue_window_recheck() && due_first_window_check(index)) {
+            wanted.push_back({instance, key, index, true, false, depth_check, true});
+        }
+        // Keep the ordinary swaying-foliage refit that runs when the budget is full.
+        return false;
+    };
     for (u32 i = 0; i < parts; ++i) {
         Rt::DrawKey key = mesh_key;
         if (per_instance) {
@@ -1322,8 +1356,8 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
             }
             if (twin) {
                 if (entry.probation && entry.bounded && !entry.dynamic && entry.next_check &&
-                    frame >= entry.next_check && rechecks_this_frame < RechecksPerFrame) {
-                    wanted.push_back({i, key, *found, true});
+                    frame >= entry.next_check) {
+                    queue_recheck(i, key, *found, false);
                 }
                 continue;
             }
@@ -1360,13 +1394,13 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
                 ++gpu_checks;
                 gpu_check = true;
             }
-            if (entry.bounded && !entry.dynamic &&
-                (probe_check || gpu_check || (entry.next_check && frame >= entry.next_check)) &&
-                rechecks_this_frame < RechecksPerFrame) {
-                wanted.push_back({i, key, *found, true, false, probe_check});
-            } else if (entry.alpha && entry.ready && entry.bounded && !entry.dynamic &&
-                       refit_triangles + entry.indices / 3 <= RefitTrianglesPerFrame &&
-                       near_camera(entry) && !RefitQueued(*found)) {
+            const bool recheck = entry.bounded && !entry.dynamic &&
+                                 (probe_check || gpu_check ||
+                                  (entry.next_check && frame >= entry.next_check)) &&
+                                 queue_recheck(i, key, *found, probe_check);
+            if (!recheck && entry.alpha && entry.ready && entry.bounded && !entry.dynamic &&
+                refit_triangles + entry.indices / 3 <= RefitTrianglesPerFrame &&
+                near_camera(entry) && !RefitQueued(*found)) {
                 refit_triangles += entry.indices / 3;
                 wanted.push_back({i, key, *found, false, true});
             }
@@ -1486,8 +1520,27 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
             continue;
         }
         if (part.recheck) {
+            const bool first_window_check = due_first_window_check(part.entry);
+            if (part.window_recheck && (!first_window_check || !can_issue_window_recheck())) {
+                continue;
+            }
+            if (first_window_check) {
+                const u32 serial = policy.Entries()[part.entry].serial;
+                // Ordinary and priority checks share the same validation and its pending slot.
+                if (std::ranges::any_of(captures, [&](const Capture& c) {
+                        return c.entry == part.entry && c.recheck != NoRecheck;
+                    }) ||
+                    std::ranges::any_of(rechecks_pending, [&](const RecheckPending& p) {
+                        return p.entry == part.entry && p.serial == serial;
+                    })) {
+                    continue;
+                }
+            }
             const u32 slot = AcquireRecheckSlot();
             if (slot == NoRecheck) {
+                if (part.window_recheck) {
+                    window_recheck_slots_full = true;
+                }
                 continue;
             }
             u32* box = recheck_mapped + size_t(slot) * BoundsWords;
@@ -1506,6 +1559,9 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
             }
             captures.push_back(capture);
             ++rechecks_this_frame;
+            if (part.window_recheck) {
+                ++window_rechecks_this_frame;
+            }
             rechecking = true;
             continue;
         }

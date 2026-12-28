@@ -318,6 +318,16 @@ private:
     /// The entries whose TintedWindow mark shines, with its values (RefreshShines).
     std::vector<std::pair<u32, Shine>> entry_shines;
     void RefreshShines();
+#ifndef BB_PT_PUBLIC
+    struct WindowTimingState {
+        u32 serial;
+        u64 sample;
+        std::array<bool, 9> flags;
+    };
+    mutable std::unordered_map<u32, WindowTimingState> window_timing;
+    mutable u64 window_timing_generation = ~0ull, window_timing_sample = 0;
+    mutable u32 window_timing_lines = 0;
+#endif
     bool dirty = true;
     bool uploaded = false;
     bool show_hidden = false;

@@ -34,6 +34,7 @@ namespace Vulkan {
 
 class Instance;
 class Scheduler;
+class RtMeshMarks;
 
 /// Maximum animated alpha-tested draws (hair, capes, swaying lanterns and foliage) a frame,
 /// one alpha part each (RtGeometryCache::DynamicAlphaDraws; RtDynamicGeometry carries them to
@@ -154,6 +155,7 @@ public:
             std::array<u32, 2 * 128> program_words;
         };
         const Surface* surface{};
+        const RtMeshMarks* marks{}; ///< borrowed only for this call to PrepareDraw
     };
     /// RT parameter index for the draw's push constants (0: nothing to capture). `outcome`
     /// says why (diagnostics).
@@ -577,6 +579,9 @@ private:
         u64 tick;
     };
     std::vector<RecheckPending> rechecks_pending;
+    static constexpr u32 WindowRechecksPerFrame = 4;
+    u32 window_rechecks_this_frame = 0;
+    bool window_recheck_slots_full = false;
 
     // The menu's picked mesh (BbSettings rt_probe_entry): its draws are counted each frame and
     // logged with the game's raster state, and it is re-captured every ProbeEvery frames, the

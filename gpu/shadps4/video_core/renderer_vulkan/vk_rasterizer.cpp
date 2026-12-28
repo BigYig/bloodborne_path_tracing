@@ -3447,6 +3447,7 @@ void Rasterizer::RtCaptureDraw(const GraphicsPipeline* pipeline, u32 index_offse
         .skin_bones = vs.rt_skin_bones,
         .alpha = alpha,
         .surface = surface,
+        .marks = rt_marks.get(),
     }, outcome);
     cpu_prepare.reset();
     NoteRtSkip(pipeline, outcome);

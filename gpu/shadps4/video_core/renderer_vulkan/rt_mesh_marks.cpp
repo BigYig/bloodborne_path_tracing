@@ -251,16 +251,92 @@ void RtMeshMarks::RefreshShines() {
 std::vector<RtMeshMarks::WindowLightAt> RtMeshMarks::WindowLights() const {
     std::vector<WindowLightAt> out;
     const auto entries = cache.Entries();
+#ifndef BB_PT_PUBLIC
+    static const bool timing_on = [] {
+        const char* value = std::getenv("BB_PT_WINDOW_TIMING");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    constexpr u32 MaxTimingLines = 128;
+    const bool time_windows = timing_on && window_timing_lines < MaxTimingLines;
+    const u64 frame = time_windows ? cache.Frame() : 0;
+    if (time_windows) {
+        ++window_timing_sample;
+        if (window_timing_generation != cache.Generation()) {
+            window_timing.clear();
+            window_timing_generation = cache.Generation();
+        }
+    }
+    const auto report = [&](const char* event, u32 index, u32 serial, const Rt::Entry* e,
+                            bool eligible) {
+        if (window_timing_lines >= MaxTimingLines) {
+            return;
+        }
+        ++window_timing_lines;
+        char detail[384]{};
+        if (e) {
+            std::snprintf(detail, sizeof(detail),
+                          " created %llu age %llu seen %llu seen_since %llu vs %08x ps %08x "
+                          "bounds %d ready %d blockers%s%s%s%s%s%s%s checks %u next %llu",
+                          static_cast<unsigned long long>(e->created_frame),
+                          static_cast<unsigned long long>(frame - e->created_frame),
+                          static_cast<unsigned long long>(e->last_seen),
+                          static_cast<unsigned long long>(e->seen_since), u32(e->key.shader),
+                          u32(e->pixel_shader), int(e->bounded), int(e->ready),
+                          !e->bounded ? " unbounded" : "", e->evicted ? " evicted" : "",
+                          e->dynamic ? " dynamic" : "", e->gone ? " gone" : "",
+                          e->probation ? " probation" : "", e->hidden ? " hidden" : "",
+                          e->superseded ? " superseded" : "", e->checks,
+                          static_cast<unsigned long long>(e->next_check));
+        }
+        std::printf("RT window timing: %s frame %llu gen %llu map %u time %d entry %u serial %u "
+                    "eligible %d%s\n",
+                    event, static_cast<unsigned long long>(frame),
+                    static_cast<unsigned long long>(window_timing_generation), cache.Map(),
+                    cache.MapTime(), index, serial, int(eligible), detail);
+    };
+#endif
     for (const auto& [i, shine] : entry_shines) {
         if (i >= entries.size()) {
             continue;
         }
         const auto& e = entries[i];
-        if (e.bounded && !e.evicted && !e.dynamic && !e.gone && !e.probation && !e.hidden &&
-            !e.superseded) {
+        const bool eligible = e.bounded && !e.evicted && !e.dynamic && !e.gone && !e.probation &&
+                              !e.hidden && !e.superseded;
+#ifndef BB_PT_PUBLIC
+        if (time_windows && window_timing_lines < MaxTimingLines) {
+            // Report changes to the actual candidate list before it is ranked for beam slots.
+            const WindowTimingState now{
+                e.serial, window_timing_sample,
+                {eligible, e.bounded, e.ready, e.evicted, e.dynamic, e.gone, e.probation,
+                 e.hidden, e.superseded}};
+            const auto [it, inserted] = window_timing.try_emplace(i, now);
+            if (inserted || it->second.serial != e.serial) {
+                report("first", i, e.serial, &e, eligible);
+            } else if (it->second.flags != now.flags) {
+                report(it->second.flags[0] != eligible ? "eligibility" : "state", i, e.serial,
+                       &e, eligible);
+            }
+            it->second = now;
+        }
+#endif
+        if (eligible) {
             out.push_back({i, e.min, e.max, shine});
         }
     }
+#ifndef BB_PT_PUBLIC
+    if (time_windows) {
+        std::erase_if(window_timing, [&](const auto& previous) {
+            const auto& [i, state] = previous;
+            if (state.sample == window_timing_sample) {
+                return false;
+            }
+            const Rt::Entry* e =
+                i < entries.size() && entries[i].serial == state.serial ? &entries[i] : nullptr;
+            report("left shining list", i, state.serial, e, false);
+            return true;
+        });
+    }
+#endif
     return out;
 }
 
