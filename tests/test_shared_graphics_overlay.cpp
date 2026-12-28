@@ -542,7 +542,6 @@ int main() {
     constexpr const char* pair_near_fog_layers = "Fewer nearby fog layers";
     constexpr const char* parallel_fog_filter = "Parallel fog filter";
     constexpr const char* gpu_fog_counters = "GPU-local fog counters";
-    constexpr const char* gpu_scene_light = "GPU-local scene-light counters";
     constexpr const char* foliage_classification = "Foliage classification";
     constexpr const char* combined_lamp_core = "Combine lamp shadow checks";
     constexpr const char* path_view = "Path tracing view";
@@ -557,7 +556,6 @@ int main() {
     assert(text.find(pair_near_fog_layers) != std::string::npos);
     assert(text.find(parallel_fog_filter) != std::string::npos);
     assert(text.find(gpu_fog_counters) != std::string::npos);
-    assert(text.find(gpu_scene_light) != std::string::npos);
     assert(text.find(foliage_classification) != std::string::npos);
     assert(text.find(combined_lamp_core) != std::string::npos);
     assert(!s.rt_debug_combined_lamp_core);
@@ -626,7 +624,6 @@ int main() {
     assert(!s.rt_debug_pair_near_fog_layers);
     assert(!s.rt_debug_parallel_fog_filter);
     assert(s.rt_debug_gpu_fog_counters);
-    assert(s.rt_debug_gpu_scene_light);
     for (auto* setting : {&s.rt_fog, &s.rt_reflect}) {
         *setting = false;
         activate(slow_fog_light);
@@ -637,10 +634,6 @@ int main() {
         assert(!s.rt_debug_pair_near_fog_layers);
         assert(!s.rt_debug_parallel_fog_filter);
         assert(s.rt_debug_gpu_fog_counters);
-        activate(gpu_scene_light);
-        assert(!s.rt_debug_gpu_scene_light);
-        activate(gpu_scene_light);
-        assert(s.rt_debug_gpu_scene_light);
         *setting = true;
     }
     for (const auto denoiser : {ActiveDenoiser::BuiltIn, ActiveDenoiser::RayReconstruction}) {
@@ -661,10 +654,6 @@ int main() {
         assert(!s.rt_debug_gpu_fog_counters);
         activate(gpu_fog_counters);
         assert(s.rt_debug_gpu_fog_counters);
-        activate(gpu_scene_light);
-        assert(!s.rt_debug_gpu_scene_light);
-        activate(gpu_scene_light);
-        assert(s.rt_debug_gpu_scene_light);
     }
     s.rt_active_denoiser = active_denoiser;
     s.rt_fog = saved_fog;
@@ -869,14 +858,12 @@ int main() {
     activate(local_fog_flow);
     activate(slow_fog_light);
     activate(pair_near_fog_layers);
-    activate(gpu_scene_light);
     activate(gain_map);
     activate("Restart lighting");
     assert(s.rt_debug_stable_reflections == stable_before);
     assert(!s.rt_debug_local_fog_flow);
     assert(!s.rt_debug_slow_offscreen_fog_light);
     assert(!s.rt_debug_pair_near_fog_layers);
-    assert(s.rt_debug_gpu_scene_light);
     assert(!s.rt_debug_local_exposure_map && !s.rt_path_restart && s.rt_path_view == 0);
     const auto toggle_scene_debug = [&] {
         for (const char* label : {rt_geometry, baked_light, baked_reflections, measure_baked}) {

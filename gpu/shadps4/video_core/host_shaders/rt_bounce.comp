@@ -330,7 +330,7 @@ layout(push_constant) uniform Push {
                          // writes. WATER_SURFACE: the diagnostic view (rt_water_debug): 0
                          // shaded, 1 the reflection alone, 2 the bottom alone, 3 the normal,
                          // 4 Fresnel and transmission, 5 shaded without the water's own colour
-    int particle_grid;   // Fill smoke and mist's light grid. 2 collects totals on the GPU.
+    int particle_grid;   // Fill smoke and mist's light grid.
     // REFLECT: rays per cell by gloss tier (ReflectRays), derived from the Reflection rays
     // slider by RtBounce (BbSettings::ReflectRaysByTier).
     int reflect_rays_glossy;
@@ -879,14 +879,15 @@ float DepthAt(ivec2 pixel) {
 }
 #endif
 
-#if (defined(FINAL) && defined(PATH)) || defined(PARTICLE_VOLUME) || defined(FOG_VOLUME) || \
-    defined(FOG_SHAPE)
-#ifdef SCENE_LIGHT_COUNTERS
+#if defined(SCENE_LIGHT_COUNTERS) && ((defined(FINAL) && defined(PATH)) || defined(PARTICLE_VOLUME))
+// The resolve publishes these samples to stats[89-90] for the fog's mean light fallback.
 layout(binding = 49, std430) buffer SceneLightCounters {
     uint scene_light_count;
     uint scene_light_sum;
 };
 #endif
+#if (defined(FINAL) && defined(PATH)) || defined(PARTICLE_VOLUME) || defined(FOG_VOLUME) || \
+    defined(FOG_SHAPE)
 // The light volume of smoke and mist (Shader::ParticleLight; docs/RT_SHADOWS.md, "Smoke and
 // mist lit by path tracing"): 1 m cells around the camera. A world cell lives in the slot of
 // its coordinates modulo the volume's size, so cells stay put while the window follows the
@@ -6373,6 +6374,13 @@ vec3 nrd_moment = vec3(0.0);
 float nrd_hit = 0.0;
 #endif
 
+#ifdef REFLECTION_TESTS
+// The final pass uses the first 16 words. Keep sampled ray totals in the device buffer's tail.
+layout(binding = 36, std430) buffer ReflectCounts {
+    uint reflect_counts[24];
+};
+#endif
+
 // Adds a ray's light to the cell's sums: the firefly limit, the stats and its share of the hit
 // distance. `kind`: 97 sky, 98 picture, 99 cache, 100 direct. `glow` is the lamp glow along the
 // ray, already in `light`; `way` is the distance from the cell's surface to what the ray shows.
@@ -6385,6 +6393,16 @@ void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, flo
         light *= gi.w / luminance;
     }
     if (sampled) {
+#ifdef REFLECTION_TESTS
+        const uint light_sum = uint(min(Luminance(light), 16.0) * 256.0 + 0.5);
+        atomicAdd(reflect_counts[16], 1u);
+        atomicAdd(reflect_counts[16u + kind - 96u], 1u);
+        atomicAdd(reflect_counts[21], light_sum);
+        if (kind == 97u) {
+            atomicAdd(reflect_counts[22], sky_from_picture ? 1u : 0u);
+            atomicAdd(reflect_counts[23], light_sum);
+        }
+#else
         atomicAdd(material[96], 1u);
         atomicAdd(material[kind], 1u);
         atomicAdd(material[101], uint(min(Luminance(light), 16.0) * 256.0 + 0.5));
@@ -6392,6 +6410,7 @@ void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, flo
             atomicAdd(material[102], sky_from_picture ? 1u : 0u);
             atomicAdd(material[103], uint(min(Luminance(light), 16.0) * 256.0 + 0.5));
         }
+#endif
     }
     if (probed) {
         atomicAdd(material[85], 1u);
@@ -13663,9 +13682,6 @@ layout(binding = 38, std430) readonly buffer RawSpec {
 layout(binding = 10, std430) buffer Stats {
     uint stats[247];
 };
-// stats[89-90]: the count and luminance sum (scaled by 64) of a 16th of the light volume's
-// samples. RtBounce feeds the mean back each frame for AirLight's fog fallback and logs it.
-
 // NaN guards (as TRACE's): `v`, or 0 when it is not finite, counted at `site`.
 vec3 Finite(vec3 v, uint site) {
     const bool bad = NonFinite(v);
@@ -13780,15 +13796,13 @@ void main() {
     atomicAdd(volume_samples[index].w, 1u);
     if ((((pixel.x >> 2) + (pixel.y >> 2)) & 15) == 0) {
 #ifdef SCENE_LIGHT_COUNTERS
-        if (particle_grid == 2) {
-            atomicAdd(scene_light_count, 1u);
-            atomicAdd(scene_light_sum,
-                      uint(min(dot(light, vec3(0.299, 0.587, 0.114)), 64.0) * 64.0));
-            return;
-        }
-#endif
+        atomicAdd(scene_light_count, 1u);
+        atomicAdd(scene_light_sum,
+                  uint(min(dot(light, vec3(0.299, 0.587, 0.114)), 64.0) * 64.0));
+#else
         atomicAdd(stats[89], 1u);
         atomicAdd(stats[90], uint(min(dot(light, vec3(0.299, 0.587, 0.114)), 64.0) * 64.0));
+#endif
     }
 }
 #endif // PATH
@@ -14146,7 +14160,7 @@ void main() {
     const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
 #ifdef SCENE_LIGHT_COUNTERS
     // Publish the frame's mean light inputs while preserving any totals the CPU has yet to read.
-    if (particle_grid == 2 && all(equal(g, ivec2(0)))) {
+    if (all(equal(g, ivec2(0)))) {
         const uint count = scene_light_count;
         const uint sum = scene_light_sum;
         scene_light_count = 0u;

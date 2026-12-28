@@ -528,7 +528,6 @@ void Load() {
     v.rt_debug_pair_near_fog_layers = false;
     v.rt_debug_parallel_fog_filter = false;
     v.rt_debug_gpu_fog_counters = true;
-    v.rt_debug_gpu_scene_light = true;
     v.rt_debug_manual_static_foliage = false;
     v.rt_debug_combined_lamp_core = false;
     v.rt_debug_stable_reflections = false;

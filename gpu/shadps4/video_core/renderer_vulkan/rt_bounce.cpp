@@ -294,7 +294,7 @@ struct PassPush {
     s32 mirror_opaque = 0;         ///< MIRROR flags: 1 = the game's view was not drawn (alpha 1),
                                    ///< 2 = BB_RT_MIRROR_DEBUG, magenta where the pass writes.
                                    ///< WATER_SURFACE: the diagnostic view (rt_water_debug)
-    s32 particle_grid = 0;         ///< Fill smoke and mist's light. 2 collects totals on the GPU.
+    s32 particle_grid = 0;         ///< Fill smoke and mist's light grid.
     /// REFLECT: rays per cell by gloss tier (BbSettings::ReflectRaysByTier).
     s32 reflect_rays_glossy = 4, reflect_rays_mid = 2, reflect_rays_rough = 1;
     s32 path_view = 0;             ///< FINAL PATH: the debug view (Options::path_view)
@@ -523,6 +523,10 @@ constexpr u32 SkyWidth = 32, SkyHeight = 16; ///< rt_bounce.comp SkyWidth, SkyHe
 constexpr u32 SkyBins = SkyWidth * SkyHeight;
 /// Words in the Material buffer of rt_bounce.comp (the measures and probes; host memory).
 constexpr u32 MaterialWords = 221;
+constexpr u32 ReflectCountStorageWords = 16;
+constexpr u32 ReflectSampleBase = 96; ///< First word of the sampled ray totals in Material.
+constexpr u32 ReflectSampleWords = 8;
+static_assert(ReflectSampleBase + ReflectSampleWords <= MaterialWords);
 /// PathProbe in rt_bounce.comp: words, most lights recorded, first word of the window lights.
 constexpr u32 PathProbeWords = 420, PathProbeLights = 5, PathProbeWindows = 256;
 constexpr u32 PathProbeFirstContact = PathProbeWindows + 5 * RtBounce::MaxWindowLights + 1;
@@ -985,6 +989,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
         Binding(29, Type::eStorageBuffer), Binding(30, Type::eCombinedImageSampler),
         Binding(33, Type::eStorageBuffer), Binding(34, Type::eCombinedImageSampler),
         Binding(35, Type::eStorageBuffer),
+#ifndef BB_PT_PUBLIC
+        Binding(36, Type::eStorageBuffer),
+#endif
         Binding(31, Type::eStorageBuffer), Binding(39, Type::eStorageBuffer),
         Binding(72, Type::eStorageBuffer),
     };
@@ -1353,12 +1360,19 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     entry_albedo = RtBuffer::Create(instance, (GlassEntries + 1) * 16,
                                     vk::BufferUsageFlagBits::eTransferDst,
                                     RtBuffer::Memory::Device);
-    reflect_counts = RtBuffer::Create(instance, 16 * sizeof(u32),
+#ifndef BB_PT_PUBLIC
+    constexpr u32 reflect_count_words = ReflectCountStorageWords + ReflectSampleWords;
+    constexpr vk::BufferUsageFlags material_usage = vk::BufferUsageFlagBits::eTransferDst;
+#else
+    constexpr u32 reflect_count_words = ReflectCountStorageWords;
+    constexpr vk::BufferUsageFlags material_usage{};
+#endif
+    reflect_counts = RtBuffer::Create(instance, reflect_count_words * sizeof(u32),
                                       vk::BufferUsageFlagBits::eTransferDst |
                                           vk::BufferUsageFlagBits::eTransferSrc,
                                       RtBuffer::Memory::Device);
-    material =
-        RtBuffer::Create(instance, MaterialWords * sizeof(u32), {}, RtBuffer::Memory::Readback);
+    material = RtBuffer::Create(instance, MaterialWords * sizeof(u32), material_usage,
+                                RtBuffer::Memory::Readback);
     if (material) {
         std::memset(material->mapped, 0, MaterialWords * sizeof(u32));
     }
@@ -1452,7 +1466,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
 #ifndef BB_PT_PUBLIC
-        || fog_counters.readback
+        || fog_counters.readback || material
 #endif
 #ifdef BB_NRD
         || nrd_pass || nrd_reflections
@@ -5692,7 +5706,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     path_camera_classes = camera_classes;
 #ifndef BB_PT_PUBLIC
     const auto& settings = BbSettings::Get();
-    const bool gpu_scene_light = settings.rt_debug_gpu_scene_light.load();
     const bool use_marks = options.reflect && settings.rt_debug_marked_glass.load();
     const bool select_origins = (options.precise_ray_origins || precise_reflections) &&
                                 settings.rt_debug_selective_origins.load();
@@ -6196,9 +6209,10 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     if (options.reflect && material && records >= next_reflect_stats) {
         next_reflect_stats = records + 300;
-        std::array<u32, 8> now{};
-        std::memcpy(now.data(), static_cast<const u32*>(material->mapped) + 96, sizeof(now));
-        std::array<u32, 8> d{};
+        std::array<u32, ReflectSampleWords> now{};
+        const auto* words = static_cast<const u32*>(material->mapped);
+        std::memcpy(now.data(), words + ReflectSampleBase, sizeof(now));
+        std::array<u32, ReflectSampleWords> d{};
         for (size_t k = 0; k < d.size(); ++k) {
             d[k] = now[k] - reflect_stats_last[k];
         }
@@ -7442,7 +7456,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 const vk::MemoryBarrier2 reads_done{
                     .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
                                     vk::PipelineStageFlagBits2::eComputeShader,
+#ifndef BB_PT_PUBLIC
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                     vk::AccessFlagBits2::eShaderWrite,
+#else
                     .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+#endif
                     .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 };
@@ -7761,9 +7780,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #ifndef BB_PT_PUBLIC
             const auto scene_light_info =
                 volume_info(SceneLightCountersOffset, SceneLightCountersBytes);
-            const s32 particle_grid_mode = particles ? (gpu_scene_light ? 2 : 1) : 0;
-#else
-            const s32 particle_grid_mode = particles ? 1 : 0;
 #endif
             const std::array writes = {
                 buffer_write(0, frame_info),
@@ -7785,7 +7801,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             // the light.
             dispatch(*path_final_pipeline, *path_final_pipeline_layout, writes,
                      {.no_history = options.path_raw ? 1 : 0,
-                      .particle_grid = particle_grid_mode,
+                      .particle_grid = particles ? 1 : 0,
                       .path_view = options.path_view == PathViewCost
                                        ? 0
                                        : s32(std::min(options.path_view, 4u))},
@@ -7819,12 +7835,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     buffer_write(52, presence_after_info),
                     buffer_write(53, presence_samples_info),
                 };
-                PassPush volume_push{};
-#ifndef BB_PT_PUBLIC
-                volume_push.particle_grid = particle_grid_mode;
-#endif
                 dispatch(*particle_volume_pipeline, *particle_volume_pipeline_layout,
-                         volume_writes, volume_push, VolumeCells[0] * VolumeCells[1], VolumeCells[2]);
+                         volume_writes, {}, VolumeCells[0] * VolumeCells[1], VolumeCells[2]);
                 ++particle_resolves; // FOG_SHAPE's history: one resolve between its runs
                 // The particle draws read the volume in their fragment shaders.
                 const vk::MemoryBarrier2 volume_written{
@@ -7943,6 +7955,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             buffer_write(33, alpha_info),
             image_write(34, vk::DescriptorType::eCombinedImageSampler, alpha_array_info),
             buffer_write(35, entry_albedo_info),
+#ifndef BB_PT_PUBLIC
+                buffer_write(36, reflect_counts_info),
+#endif
                 buffer_write(31, lamp_glow_info),
                 buffer_write(39, pane_cells_info),
                 buffer_write(72, reflect_hit_info),
@@ -8260,19 +8275,34 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 ++mirror_frames;
             }
         }
-        // The final pass's branch counters (rt_bounce.comp CountPixels) into stats 114-127 for
-        // the host (ReportReflectCounts): device atomics, one small copy a frame.
+        // Publish cumulative branch and sampled ray totals from the device buffer for logging.
         {
             const vk::MemoryBarrier2 to_copy{
+#ifndef BB_PT_PUBLIC
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eAllTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
+                                 vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+#else
                 .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                 .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
                 .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+#endif
             };
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_copy});
             cmdbuf.copyBuffer(reflect_counts->buffer, stats->buffer,
                               vk::BufferCopy{0, ReflectCountBase * sizeof(u32),
                                              ReflectCountWords * sizeof(u32)});
+#ifndef BB_PT_PUBLIC
+            cmdbuf.copyBuffer(reflect_counts->buffer, material->buffer,
+                              vk::BufferCopy{ReflectCountStorageWords * sizeof(u32),
+                                             ReflectSampleBase * sizeof(u32),
+                                             ReflectSampleWords * sizeof(u32)});
+#endif
             const vk::MemoryBarrier2 copied{
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eTransferRead |

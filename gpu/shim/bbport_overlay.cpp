@@ -4136,14 +4136,6 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Accumulates fog diagnostics on the GPU and reads them back periodically. "
              "Turn off for comparison. Fog quality is the same in both modes.");
         ImGui::EndDisabled();
-        bool gpu_scene_light = s.rt_debug_gpu_scene_light;
-        if (ImGui::Checkbox("GPU-local scene-light counters", &gpu_scene_light)) {
-            LogToggle("GPU-local scene-light counters", gpu_scene_light);
-            s.rt_debug_gpu_scene_light = gpu_scene_light;
-        }
-        Hint("Sums scene-light samples on the GPU and reads back the light sum and sample count "
-             "each frame for smoke, mist, and fog fallback. Keeps the same sampling rate. "
-             "Applies for this session.");
 #endif
         {
             static const char* views[] = {"All light", "Direct light only",
