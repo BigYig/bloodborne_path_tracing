@@ -73,7 +73,7 @@ layout(binding = 0, std430) readonly buffer Frame {
     vec4 params2;      // x: strength, y: brightest sample (firefly clamp), z: history valid,
                        // w: frames accumulated at most
     uint frame;        // varies the samples over frames
-    uint test;         // BB_RT_PATH_TEST bits (PathTest*; 0 outside cost tests)
+    uint test;         // BB_RT_PATH_TEST and path Debug switches (PathTest*)
     uint flags;        // the Flag* bits of rt_bounce_flags.h
     uint light_count;
     vec4 sky;          // rgb: the sky's light (light target units), w: ray length with the sky
@@ -109,7 +109,7 @@ layout(binding = 0, std430) readonly buffer Frame {
     vec4 window_light[128]; // four per window light (RtBounce::MaxWindowLights): its box's
                        // centre and cache entry; the box's half extents and the light's reach
                        // (m; 0: no light); the beam's unit direction and the tangent of its
-                       // spread; its colour (WindowLightRay). A placed beam (PlacedBeam):
+                       // spread; its colour and force-direction flag. A placed beam (PlacedBeam):
                        // its rectangle's centre and -1; the half-width axis (m) and the reach;
                        // the beam; its colour and the half height (m)
     // A tilted placed beam keeps its panel fixed. Its normal and cosine to the beam are
@@ -1111,12 +1111,27 @@ vec3 CosineDirection(vec2 u, vec3 normal, vec3 tangent, vec3 bitangent) {
 }
 
 #if defined(REFLECT) || (defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE))
+#if defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE)
+uvec4 ContactTriangle(rayQueryEXT query) {
+    return uvec4(uint(rayQueryGetIntersectionInstanceIdEXT(query, true)),
+                 uint(rayQueryGetIntersectionGeometryIndexEXT(query, true)),
+                 uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true)),
+                 uint(rayQueryGetIntersectionFrontFaceEXT(query, true)));
+}
+#endif
+
 // A normal offset can push a ray under a nearby floor. Find the closest opaque static
 // triangle along that offset and accept it only when the side facing the ray faces up.
+#if defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE)
+float ContactFloorDistance(vec3 world, vec3 normal, float reach, float start,
+                           float identity_limit, out uvec4 triangle) {
+    triangle = uvec4(0u);
+#else
 float ContactFloorDistance(vec3 world, vec3 normal, float reach) {
+    const float start = 0.001;
+#endif
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, MaskOpaque, world,
-                          0.001, normal, reach);
+    rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, MaskOpaque, world, start, normal, reach);
     while (rayQueryProceedEXT(query)) {
     }
     if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
@@ -1132,6 +1147,11 @@ float ContactFloorDistance(vec3 world, vec3 normal, float reach) {
         face = -face;
     }
     const float area = length(face);
+#if defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE)
+    if (floor_t <= identity_limit) {
+        triangle = ContactTriangle(query);
+    }
+#endif
     return area > 1e-12 && face.y > 0.7 * area && floor_t < reach ? floor_t : 0.0;
 }
 #endif
@@ -1659,6 +1679,25 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Al
 };
 const uint MaskAlphaTested = 0x2u, MaskDynamicAlpha = 0x10u;
 
+#if defined(TRACE) && defined(PATH) && !defined(PATH_CLOSE)
+// Trace a short interval around the drawn depth. Any closer triangle in that interval
+// takes precedence, including glass and alpha-tested geometry.
+bool CameraSeesOppositeContact(vec3 camera, vec3 world, float distance, float reach, uvec4 floor) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT,
+                          MaskOpaque | MaskDynamic | MaskAlphaTested | MaskDynamicAlpha | MaskGlass,
+                          camera, max(0.0, distance - reach), normalize(world - camera),
+                          distance + reach);
+    while (rayQueryProceedEXT(query)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return false;
+    }
+    const uvec4 visible = ContactTriangle(query);
+    return visible.xyz == floor.xyz && visible.w != floor.w;
+}
+#endif
+
 // To limit alpha-test traversal work and reduce the risk of GPU hangs, a ray that
 // meets more than MaxCandidates non-opaque candidates gives up. The hangs occur in passes whose
 // rays alpha-test every candidate along tens of metres. stats[77] counts such rays; 78 holds the
@@ -1768,6 +1807,12 @@ float hit_area = 0.0;
 bool hit_hidden_side = false;
 #endif
 
+#if defined(SKY_ESCAPE_PROBE)
+// Track the last hidden layer on the probed segment without writing during traversal.
+bool sky_probe_segment = false;
+uint sky_probe_hidden = ~0u;
+#endif
+
 // The first hit of a ray (static scene, characters, glass): its distance and the face's normal
 // on the side the ray came from. False when nothing lies within `t_max`.
 bool FirstHitSegment(vec3 from, vec3 direction, float t_min, float t_max, bool layers,
@@ -1778,6 +1823,9 @@ bool FirstHitSegment(vec3 from, vec3 direction, float t_min, float t_max, bool l
 const uint HiddenLayersCrossed = 2u;
 
 bool FirstHit(vec3 from, vec3 direction, float t_max, out float t, out vec3 hit_normal) {
+#if defined(SKY_ESCAPE_PROBE)
+    sky_probe_hidden = ~0u;
+#endif
     float t_min = 0.0;
     [[dont_unroll]] for (uint k = 0u; k <= HiddenLayersCrossed; ++k) {
         bool layer;
@@ -1851,6 +1899,11 @@ bool FirstHitSegment(vec3 from, vec3 direction, float t_min, float t_max, bool l
     }
     t = rayQueryGetIntersectionTEXT(query, true);
     if (layers && HiddenLayer(query, direction)) {
+#if defined(SKY_ESCAPE_PROBE)
+        if (sky_probe_segment) {
+            sky_probe_hidden = HitEntry(query, true);
+        }
+#endif
         layer = true;
         return false;
     }
@@ -2628,6 +2681,23 @@ vec3 ThroughExact(vec3 origin, vec3 direction, float t_min, float t_max) {
 const float WindowLightFacing = 0.25;
 const float WindowLightDeep = 1.0;
 
+// Surface rays and fog maps both test the pane after hitting its mesh. A mesh can span
+// several rooms, so a marked beam can use its chosen direction even on the outer wall.
+bool PaneLets(uint j, vec3 hit, vec3 face, vec3 toward) {
+    const float along = dot(face, toward);
+    if (abs(along) < WindowLightFacing) {
+        return false;
+    }
+    if (window_light[4u * j + 3u].w > 0.5) {
+        return true;
+    }
+    // Normally panes on opposite walls of one room only shine toward the box's middle.
+    const float depth = dot(abs(face), 2.0 * window_light[4u * j + 1u].xyz);
+    const float from_middle = dot(hit - window_light[4u * j].xyz, face);
+    return !(depth > WindowLightDeep && abs(from_middle) > 0.2 * depth &&
+             from_middle * along < 0.0);
+}
+
 // Project the fixed rectangle into the cone of directions from p toward a tilted beam.
 // Both surface shadows and the fog sample this cone and end at the actual panel plane.
 struct BeamProjection {
@@ -2821,21 +2891,13 @@ float WindowLightThrough(uint j, vec3 origin, vec3 direction, float t_max) {
     if (PlacedBeam(j) || window_light_met != uint(window_light[4u * j].w)) {
         return 0.0;
     }
-    // The pane must face the beam. In a mesh that holds all of a room's windows (a box deep
-    // along the pane's normal) the beam must also leave the pane toward the box's middle,
-    // that is, into the room.
+    // Only the marked glass can supply light. Anything closer still casts a shadow.
     vec3 corners[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(query, true, corners);
     const mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(query, true);
     const vec3 face = normalize(cross(to_world * vec4(corners[1] - corners[0], 0.0),
                                       to_world * vec4(corners[2] - corners[0], 0.0)));
-    const float along = dot(face, direction);
-    if (abs(along) < WindowLightFacing) {
-        return 0.0;
-    }
-    const float depth = dot(abs(face), 2.0 * window_light[4u * j + 1u].xyz);
-    const float from_middle = dot(origin + t * direction - window_light[4u * j].xyz, face);
-    if (depth > WindowLightDeep && abs(from_middle) > 0.2 * depth && from_middle * along < 0.0) {
+    if (!PaneLets(j, origin + t * direction, face, direction)) {
         return 0.0;
     }
     const float fade = max(1.0 - t / window_light[4u * j + 1u].w, 0.0);
@@ -3213,6 +3275,7 @@ bool SceneLight(vec3 world, float front, out vec3 light) {
 }
 
 #if defined(TRACE)
+#if defined(PATH) && !defined(PATH_CLOSE)
 // Whether the pixel itself is a leaf or a tinted window (docs/RT_SHADOWS.md, "Leaves in path
 // tracing"). One short camera ray around its depth finds the closest surface there, alpha-tested
 // meshes judged by their texture: an alpha-tested leaf, opaque foliage (RtFoliage's votes or a
@@ -3375,6 +3438,7 @@ bool LeafCovered(vec3 world, vec3 ng, float offset) {
     // Opaque foliage behind (other leaves of ivy) still lets light through.
     return !OpaqueFoliageEntry(HitEntry(query, true));
 }
+#endif
 
 #if defined(PATH)
 // --- Path tracing (docs/RT_SHADOWS.md, "Path tracing"): TRACE's helpers, one invocation per
@@ -3787,7 +3851,7 @@ bool ShadowBlocked(vec3 origin, vec3 direction, float t_max) {
 // (* 64); 82 paths, 83 the indirect light written (luminance * 4096). From 84 the inputs of the
 // geometric normal, for NaN normals at close range: the depth at the pixel and its four
 // neighbours (84-88: centre, left, right, up, down), the cross the normal is built from (89-91)
-// and dx/dy (92-97); 98 whether the path's first bounce hit (99 its entry, 100 the distance,
+// and dx/dy (92-97); 98 whether the path's first bounce hit (2 if skipped, 99 its entry, 100 the distance,
 // 101 bit 0 a close hit, bit 1 a leaf). The pixel's leaf test (PixelLeafFactor, leaf_probe_*):
 // 102 kind, 103 the committed hit's custom index, 104 its geometry, 105 its entry, 106 its
 // distance (float), 107 candidates confirmed, 108-109 the judging hit's custom index and
@@ -3807,6 +3871,14 @@ const uint PathProbeLights = 5u;
 bool path_probing = false;
 bool path_probe_back = false; // recording the leaf's back side's shadow rays
 uint path_probe_lights = 0u;
+
+#if defined(SKY_ESCAPE_PROBE)
+// Count sky escapes and their own light separately from any earlier bounces' light.
+void CountSkyEscape(uint word, uint light) {
+    path_probe[word] += 1u;
+    path_probe[word + 1u] += light;
+}
+#endif
 
 // Every character surface on a lamp's shadow ray, which the lamp core's rules hide from the
 // closest hit. The 5 nearest the lamp are kept (an arm next to the hip lantern, for one).
@@ -4461,9 +4533,29 @@ void main() {
     const bool check_floor =
         !use_origin && !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
     // Search twice the bias so the origin can always keep half the gap to a detected floor.
-    const float floor_t = check_floor ? ContactFloorDistance(world, side, 2.0 * offset) : 0.0;
+    const float floor_reach = 2.0 * offset;
+    const bool reject_self_floor = (test & PathTestRejectSelfFloor) != 0u;
+    const float identity_limit = reject_self_floor || path_probing ? min(0.005, 0.5 * offset) : 0.0;
+    uvec4 floor_triangle;
+    float floor_t = check_floor
+                        ? ContactFloorDistance(world, side, floor_reach, 0.001, identity_limit,
+                                               floor_triangle)
+                        : 0.0;
+    const bool tiny_floor = floor_t > 0.0 && floor_t <= identity_limit;
+    const bool self_floor = tiny_floor &&
+                            CameraSeesOppositeContact(camera, world, distance, floor_reach,
+                                                      floor_triangle);
+    float floor_start = 0.0;
+    if (reject_self_floor && self_floor) {
+        // Start beyond the visible triangle so it cannot count as a floor. Another
+        // triangle can still limit the origin, even if it is part of the same mesh.
+        floor_start = floor_t;
+        floor_t = ContactFloorDistance(world, side, floor_reach, floor_start + 0.0001, 0.0,
+                                       floor_triangle);
+    }
     const float bounce_offset = use_origin ? precise_origin.bias
-                              : floor_t > 0.0 ? 0.5 * floor_t : offset;
+                              : floor_t > 0.0 ? 0.5 * (floor_start + floor_t)
+                                              : offset;
     vec3 from = use_origin ? precise_origin.position : world + side * bounce_offset;
     // Keep a nearby floor eligible as a hit on this first segment.
     vec3 from_normal = floor_t > 0.0 ? vec3(0.0) : launch_normal;
@@ -4507,6 +4599,11 @@ void main() {
     vec3 path = vec3(0.0);
     uint end_kind = ProbeEndDirect;
     float end_t = 0.0;
+#if defined(SKY_ESCAPE_PROBE)
+    vec3 sky_light = vec3(0.0);
+    uint sky_segment = 0u, sky_hidden = ~0u, first_entry = ~0u;
+    float first_t = 0.0, first_normal_y = 0.0;
+#endif
     for (uint b = 0u; b < bounces; ++b) {
         Hang(14u, b);
         float t;
@@ -4528,7 +4625,13 @@ void main() {
 #if !defined(PATH_CLOSE)
             first_floor_segment = b == 0u && !back && leaf_factor <= 0.0;
 #endif
+#if defined(SKY_ESCAPE_PROBE)
+            sky_probe_segment = path_probing;
+#endif
             const bool hit_any = FirstHit(from, direction, ray_length, t, hit_normal);
+#if defined(SKY_ESCAPE_PROBE)
+            sky_probe_segment = false;
+#endif
 #if !defined(PATH_CLOSE)
             first_floor_segment = false;
 #endif
@@ -4539,7 +4642,17 @@ void main() {
                     path_probe[98] = 0u;
                 }
                 if (use_sky) {
+#if defined(SKY_ESCAPE_PROBE)
+                    const vec3 escaped_light = throughput * GiSky(direction);
+                    path += escaped_light;
+                    if (path_probing) {
+                        sky_light = escaped_light;
+                        sky_segment = b + 1u;
+                        sky_hidden = sky_probe_hidden;
+                    }
+#else
                     path += throughput * GiSky(direction);
+#endif
                 }
                 TimingCount(3u);
                 end_kind = ProbeEndSky;
@@ -4549,6 +4662,13 @@ void main() {
             end_t = t;
             if (b == 0u) {
                 TimingCount(8u);
+#if defined(SKY_ESCAPE_PROBE)
+                if (path_probing) {
+                    first_entry = hit_entry;
+                    first_t = t;
+                    first_normal_y = hit_normal.y;
+                }
+#endif
             }
             hit = from + direction * t;
             albedo = HitAlbedo(hit, front, GiAlbedoLod, 0.0);
@@ -4702,6 +4822,9 @@ void main() {
     const float luminance = Luminance(path);
     if (luminance > params2.y) {
         path *= params2.y / luminance;
+#if defined(SKY_ESCAPE_PROBE)
+        sky_light *= params2.y / luminance;
+#endif
     }
 #if defined(PATH_CLOSE)
     HangEnd();
@@ -4735,6 +4858,55 @@ void main() {
         CacheStats(0u, 0u);
     }
     if (path_probing) {
+#if defined(SKY_ESCAPE_PROBE)
+        // The first-floor identity counters follow the window probe's words.
+        path_probe[417] += uint(tiny_floor);
+        path_probe[418] += uint(self_floor);
+        path_probe[419] += uint(self_floor && use_sky && end_kind == ProbeEndSky);
+        const bool floor_kept = floor_t > 0.0;
+        const bool first_tiny = first_entry != ~0u && first_t <= 0.002;
+        path_probe[52] += uint(precise_origin_eligible && !back && leaf_factor <= 0.0);
+        path_probe[53] += uint(use_origin);
+        path_probe[54] += uint(use_origin && use_sky && end_kind == ProbeEndSky);
+        if (use_origin) {
+            path_probe[55] = floatBitsToUint(bounce_offset);
+            path_probe[56] = floatBitsToUint(precise_origin.depth_delta);
+            path_probe[57] += uint(first_tiny);
+        }
+        if (bounces > 0u) {
+            path_probe[244] += 1u;
+            path_probe[245] += uint(floor_kept);
+            path_probe[246] += uint(first_tiny);
+            path_probe[247] += uint(first_tiny && floor_kept);
+        } else {
+            path_probe[98] = 2u;
+        }
+        if (use_sky && end_kind == ProbeEndSky) {
+            const float sky_luminance = Luminance((sky_light * diffuse_keep) * weight);
+            const uint light = uint(min(sky_luminance, 16.0) * 4096.0 + 0.5);
+            CountSkyEscape(228u + 2u * (sky_segment - 1u), light);
+            if (sky_hidden != ~0u) {
+                CountSkyEscape(236u, light);
+            }
+            if (first_tiny) {
+                CountSkyEscape(238u, light);
+            }
+            if (floor_kept) {
+                CountSkyEscape(240u, light);
+            }
+            if (direction.y < 0.0) {
+                CountSkyEscape(242u, light);
+            }
+            path_probe[248] = sky_segment;
+            path_probe[249] = floatBitsToUint(bounce_offset);
+            path_probe[250] = floatBitsToUint(floor_t);
+            path_probe[251] = first_entry;
+            path_probe[252] = floatBitsToUint(first_t);
+            path_probe[253] = sky_hidden;
+            path_probe[254] = floatBitsToUint(direction.y);
+            path_probe[255] = floatBitsToUint(first_normal_y);
+        }
+#endif
         path_probe[1] = floatBitsToUint(world.x);
         path_probe[2] = floatBitsToUint(world.y);
         path_probe[3] = floatBitsToUint(world.z);
@@ -5422,6 +5594,9 @@ void main() {
     uint seed = Hash(uint(cell.x) * 7919u + uint(cell.y) * 104729u + frame * 15485863u);
     const uint rays = min(ReflectRays(base_gloss), ReflectRaysMax);
     const bool probed = scene_jitter.z >= 0.0 && cell == ivec2(scene_jitter.zw) / 2;
+    if (use_origin && probed) {
+        atomicAdd(material[3], 1u); // cells that used the matched triangle
+    }
     vec3 sum = vec3(0.0);
     float sum_weight = 0.0;
     // For the cell's hit distance (SpecHit*): the rays' weights and their weighted parallax.
@@ -9597,21 +9772,6 @@ bool BeamHit(vec3 from, vec3 dir, float t_min, float t_max, out float t, out uin
     return true;
 }
 
-// WindowLightThrough's tests for a face of window light `j`'s mesh met at `hit`: light coming
-// back along `toward` (the way to the window) crosses it within about 75 degrees of its normal,
-// and in a box deep along that normal (one mesh for a room's windows) leaves it toward the
-// box's middle, into the room.
-bool PaneLets(uint j, vec3 hit, vec3 face, vec3 toward) {
-    const float along = dot(face, toward);
-    if (abs(along) < WindowLightFacing) {
-        return false;
-    }
-    const float depth = dot(abs(face), 2.0 * window_light[4u * j + 1u].xyz);
-    const float from_middle = dot(hit - window_light[4u * j].xyz, face);
-    return !(depth > WindowLightDeep && abs(from_middle) > 0.2 * depth &&
-             from_middle * along < 0.0);
-}
-
 // A beam map's column runs along the beam from the map's plane. Through the window's box it
 // passes what lies outside the window's mesh and stops at the mesh's first face: glass that
 // lets the light in (PaneLets), or a dark column. Past the glass it skips the mesh's own faces
@@ -11158,6 +11318,9 @@ layout(binding = 76, rgba16f) uniform image2D albedo_guide_img;
 layout(binding = 77) uniform texture2D layer_tex;
 layout(binding = 78) uniform texture2D layer_before_tex;
 layout(binding = 80) uniform texture2D shore_tex;
+#ifdef WATER_PRECISE_COLOR
+layout(binding = 85) uniform texture2D water_color_tex;
+#endif
 const float WaterLayerMark = 1.5; // a picture alpha above this marks the layer
 
 // The layer at the pixel `p`: its opacity (0: none) and its own colour, unblended.
@@ -11199,6 +11362,12 @@ float WaterOwnChannel(float alpha) {
 // scene's sun. A pixel carries one channel, (x + y) mod 3; the other two come from the nearest
 // water pixels along the row or the column.
 vec3 WaterOwnColour(ivec2 p, float alpha, ivec2 psize) {
+#ifdef WATER_PRECISE_COLOR
+    if ((water_guides & 8) != 0) {
+        const vec3 sun = sun_light[0].a > 0.0 ? max(sun_light[0].rgb, vec3(0.05)) : vec3(1.0);
+        return texelFetch(water_color_tex, p, 0).rgb / sun;
+    }
+#endif
     vec3 own = vec3(0.0);
     const int channel = (p.x + p.y) % 3;
     own[channel] = WaterOwnChannel(alpha);

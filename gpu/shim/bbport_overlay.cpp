@@ -17,6 +17,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -856,27 +857,30 @@ void RelitSmokeSettings() {
 
 /// Copies the picked mesh's values of a kind (`fields`: a bit per BbSettings::MarkValue) into
 /// the menu's sliders once RtMeshMarks has published them for that mesh and its current marks.
-/// Returns true when the sliders show the mesh's mark, so moving one edits it.
-bool SeedMarkValues(BbSettings::Values& s, bool marked, int entry, u32 fields) {
+/// Show the picked mark's values or recall the next mark's presets for this kind.
+void SeedMarkValues(BbSettings::Values& s, bool marked, int entry, int stamp, u32 fields) {
     static int seeded_entry = -1, seeded_stamp = -1;
     static u32 seeded_fields = 0;
-    if (!marked) {
-        seeded_entry = -1;
-        return false;
+    static bool seeded_marked = false;
+    static auto presets = BbSettings::MarkDefaults;
+    if (seeded_marked && marked && entry == seeded_entry && stamp == seeded_stamp &&
+        fields == seeded_fields) {
+        return;
     }
-    const int stamp = s.rt_probe_entry_values_stamp;
-    if ((entry != seeded_entry || stamp != seeded_stamp || fields != seeded_fields) &&
-        s.rt_probe_entry_values_of == entry) {
+    if (seeded_fields != fields || seeded_marked != marked || marked) {
         for (u32 v = 0; v < u32(BbSettings::MarkValues); ++v) {
+            if (!seeded_marked && (seeded_fields >> v & 1) != 0) {
+                presets[v] = s.rt_mark_values[v];
+            }
             if ((fields >> v & 1) != 0) {
-                s.rt_mark_values[v] = s.rt_probe_entry_values[v].load();
+                s.rt_mark_values[v] = marked ? s.rt_probe_entry_values[v].load() : presets[v];
             }
         }
-        seeded_entry = entry;
-        seeded_stamp = stamp;
-        seeded_fields = fields;
     }
-    return entry == seeded_entry && stamp == seeded_stamp && fields == seeded_fields;
+    seeded_entry = entry;
+    seeded_stamp = stamp;
+    seeded_fields = fields;
+    seeded_marked = marked;
 }
 
 /// Says whose values the sliders of a kind show: the next mark's, the picked mesh's own mark's,
@@ -886,6 +890,7 @@ void MarkValuesLine(const BbSettings::Values& s, bool marked, u32 kind, u32 fiel
         "Window light", "Window diffusion", "Shines by itself", "Shine intensity",
         "Shine reach",  "Shine colour",     nullptr,            nullptr,
         "Beam heading", "Beam tilt",        "Beam spread",      "Beam sides",
+        "Force beam direction",
         "Light intensity", "Light reach",   "Light colour",     nullptr,
         nullptr, // a colour's three values share one name
         "Light through", "Sheen",
@@ -920,15 +925,20 @@ void MarkValuesLine(const BbSettings::Values& s, bool marked, u32 kind, u32 fiel
 
 /// Sends the sliders to the picked mesh's mark: live while one changes, saved once none is
 /// held.
-void SendMarkValues(BbSettings::Values& s, bool changed) {
-    static bool dirty = false;
-    if (changed) {
-        s.rt_mark_values_action |= 1;
-        dirty = true;
+void SendMarkValues(BbSettings::Values& s, bool changed, int stamp) {
+    static int dirty_stamp = -1;
+    if (dirty_stamp != stamp) {
+        dirty_stamp = -1;
     }
-    if (dirty && !ImGui::IsAnyItemActive()) {
+    if (changed) {
+        s.rt_mark_request_stamp = stamp;
+        s.rt_mark_values_action |= 1;
+        dirty_stamp = stamp;
+    }
+    if (dirty_stamp >= 0 && !ImGui::IsAnyItemActive()) {
+        s.rt_mark_request_stamp = dirty_stamp;
         s.rt_mark_values_action |= 2;
-        dirty = false;
+        dirty_stamp = -1;
     }
 }
 
@@ -947,6 +957,7 @@ bool WindowShineControls(BbSettings::Values& s, bool ready) {
     shine.spread = s.rt_mark_values[ShineSpread];
     const float sides = s.rt_mark_values[ShineSides];
     shine.sides = sides > 3.0f ? 4 : sides > 1.5f ? 2 : 1;
+    shine.force_direction = s.rt_mark_values[ShineForceDirection] > 0.5f;
     // Aims the beam level out of the clicked surface, or through the clicked point at the camera.
     const auto aim = [&](bool at_camera) {
         if (at_camera && s.rt_probe_hit_valid == 0) {
@@ -969,9 +980,10 @@ bool WindowShineControls(BbSettings::Values& s, bool ready) {
     bool changed = false;
     if (ImGui::Checkbox("Shines by itself", &shine.on)) {
         LogToggle("Window shines by itself", shine.on);
-        if (shine.on && shine == [] {
+        if (shine.on && shine == [&] {
                 Vulkan::RtMeshMarks::Shine first;
                 first.on = true;
+                first.force_direction = shine.force_direction;
                 return first;
             }()) {
             aim(false); // a window never set up aims its beam out of the glass
@@ -1024,12 +1036,19 @@ bool WindowShineControls(BbSettings::Values& s, bool ready) {
              "also shines from the panes facing the opposite way, or every quarter turn. "
              "Each way costs its own ray.");
     }
+    if (ImGui::Checkbox("Force beam direction", &shine.force_direction)) {
+        LogToggle("Force beam direction", shine.force_direction);
+        changed = true;
+    }
+    Hint("Skips the automatic room-side check for the panes grouped in this mesh. The beam "
+         "keeps its shadows, selected direction and number of sides. Applies to surfaces "
+         "and fog.");
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     const float values[] = {shine.on ? 1.0f : 0.0f, shine.intensity, shine.reach,
                             shine.colour[0],        shine.colour[1], shine.colour[2],
                             shine.heading,          shine.tilt,      shine.spread,
-                            float(shine.sides)};
+                            float(shine.sides),     shine.force_direction ? 1.0f : 0.0f};
     for (int k = 0; k < int(std::size(values)); ++k) {
         s.rt_mark_values[ShineOn + k] = values[k];
     }
@@ -1884,6 +1903,16 @@ void Menu() {
             static int kind = 0; // 0 kept with the mesh, 1 long distance
             static int seeded_pin = -1, edited_pin = -1;
             static bool light_dirty = false;
+            // The clipboard holds appearance and aim. The selected light provides placement.
+            struct Properties {
+                float intensity, reach;
+                std::array<float, 3> colour;
+                int panel;
+                float width, height;
+                std::array<float, 3> facing;
+                float turn, beam_tilt, spread;
+            };
+            static std::optional<Properties> copied;
             // The next light's values of the kind not shown: intensity, reach, colour.
             static float stash[2][5] = {{1.0f, 2.0f, 1.0f, 0.56f, 0.36f},
                                         {4.0f, 150.0f, 1.0f, 0.9f, 0.8f}};
@@ -1893,8 +1922,9 @@ void Menu() {
             float offset[3] = {s.rt_light_x, s.rt_light_y, s.rt_light_z};
             // Area lights (docs/RT_SHADOWS.md, "Area lights"): the shape, its width and
             // height, and the direction its lit face points. Shape 2 is a beam ("Placed
-            // beams"), with its spread.
+            // beams"), with its own direction tilt and spread.
             int panel = s.rt_light_panel;
+            float beam_tilt = s.rt_light_beam_tilt;
             float spread = s.rt_light_spread;
             float panel_size[2] = {s.rt_light_width, s.rt_light_height};
             float facing[3] = {s.rt_light_facing[0], s.rt_light_facing[1],
@@ -1902,6 +1932,7 @@ void Menu() {
             float turn = s.rt_light_turn;
             if (pin >= 0 && pin != seeded_pin) {
                 panel = s.rt_probe_pin_panel;
+                beam_tilt = s.rt_probe_pin_beam_tilt;
                 spread = s.rt_probe_pin_spread;
                 panel_size[0] = s.rt_probe_pin_width;
                 panel_size[1] = s.rt_probe_pin_height;
@@ -1957,11 +1988,10 @@ void Menu() {
                 std::copy(stash[kind] + 2, stash[kind] + 5, colour);
             }
             const bool long_distance = kind == 1;
-            // (A beam kept with a mesh reaches further than a lamp: down a hall.)
-            const float reach_max = panel == 2 ? Lights::BeamReachMax : Lights::ReachMax;
-            reach = long_distance
-                        ? std::clamp(reach, Lights::DistantReachMin, Lights::DistantReachMax)
-                        : std::clamp(reach, Lights::ReachMin, reach_max);
+            const float intensity_max = long_distance ? 64.0f : 32.0f;
+            const float panel_max = long_distance ? Lights::DistantPanelMax : Lights::PanelMax;
+            constexpr float tilt_max = Vulkan::RtAreaSettings::BeamTiltMax;
+            constexpr float spread_max = Vulkan::RtAreaSettings::BeamSpreadMax;
             const ImVec4 blue(0.43f, 0.75f, 1.0f, 1.0f);
             if (pin >= 0) {
                 char kept[48];
@@ -1976,8 +2006,43 @@ void Menu() {
             } else {
                 ImGui::TextDisabled("  The sliders set the next light placed");
             }
+            ImGui::BeginDisabled(pin < 0);
+            if (ImGui::Button("Copy properties##placedlight")) {
+                copied = Properties{intensity, reach, {colour[0], colour[1], colour[2]},
+                                    panel, panel_size[0], panel_size[1],
+                                    {facing[0], facing[1], facing[2]}, turn, beam_tilt, spread};
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!copied.has_value());
+            const bool pasted = ImGui::Button("Paste properties##placedlight");
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
+            Hint("Copy a selected light's intensity, reach, colour, shape, size, facing, turn, "
+                 "beam tilt and spread. Select another placed light and paste to apply and save "
+                 "those settings within its kind's limits. The destination keeps its position, "
+                 "offset, mesh, distance kind and area. The copy stays available in this game "
+                 "session.");
+            if (pasted) {
+                intensity = std::clamp(copied->intensity, 0.1f, intensity_max);
+                reach = copied->reach;
+                for (int k = 0; k < 3; ++k) {
+                    colour[k] = std::clamp(copied->colour[k], 0.0f, 1.0f);
+                    facing[k] = copied->facing[k];
+                }
+                panel = copied->panel;
+                panel_size[0] = std::clamp(copied->width, Lights::PanelMin, panel_max);
+                panel_size[1] = std::clamp(copied->height, Lights::PanelMin, panel_max);
+                turn = copied->turn;
+                beam_tilt = std::clamp(copied->beam_tilt, -tilt_max, tilt_max);
+                spread = std::clamp(copied->spread, 0.0f, spread_max);
+            }
+            // A beam kept with a mesh can reach further than a lamp.
+            const float reach_max = panel == 2 ? Lights::BeamReachMax : Lights::ReachMax;
+            reach = long_distance
+                        ? std::clamp(reach, Lights::DistantReachMin, Lights::DistantReachMax)
+                        : std::clamp(reach, Lights::ReachMin, reach_max);
             bool changed = ImGui::SliderFloat("Light intensity", &intensity, 0.1f,
-                                              long_distance ? 64.0f : 32.0f, "%.2fx",
+                                              intensity_max, "%.2fx",
                                               ImGuiSliderFlags_Logarithmic);
             Hint("How bright the light is. 1: the warm light of the game's own candle lamps. "
                  "Picking a placed light shows its value; moving the slider changes it live and "
@@ -2027,7 +2092,7 @@ void Menu() {
                      "lights only the side it faces, from all of its surface, so its shadows "
                      "are soft and its highlights are rectangles. It costs the same as a point "
                      "light. Beam: a rectangle that shines like a tinted window set to shine, "
-                     "with no window there: its light goes straight out of its face, so what "
+                     "with no window there. Its light leaves in the chosen direction, so what "
                      "stands in it casts sharp shadows and the fog shows its beams. Put one "
                      "behind an opening (a clock's holes, a doorway, a grating) facing in. A "
                      "new area light or beam kept with a mesh faces out of the surface you "
@@ -2041,10 +2106,16 @@ void Menu() {
                 }
             }
             if (panel == 2) {
-                changed |= ImGui::SliderFloat("Beam spread", &spread, 0.0f,
-                                              Vulkan::RtAreaSettings::BeamSpreadMax, "%.2f deg",
+                changed |= ImGui::SliderFloat("Beam tilt##placedlight", &beam_tilt, -tilt_max,
+                                              tilt_max, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+                Hint("Tilts the beam relative to the rectangle's facing along world vertical. "
+                     "Positive angles aim down, negative angles aim up, and zero follows the "
+                     "rectangle's normal. The direction stops at straight down or up. Tilt "
+                     "keeps the rectangle's position and orientation.");
+                changed |= ImGui::SliderFloat("Beam spread##placedlight", &spread, 0.0f,
+                                              spread_max, "%.2f deg",
                                               ImGuiSliderFlags_Logarithmic);
-                Hint("How far the beam's light fans out from straight ahead (its half angle). "
+                Hint("How far the beam fans out from its aimed direction (its half angle). "
                      "Small: sharp shadows and tight shafts, like the moon's. Larger: softer "
                      "edges, and the shafts widen with the distance. The light fades to nothing "
                      "at Light reach from the rectangle. In the fog the beam is as bright as "
@@ -2072,11 +2143,10 @@ void Menu() {
                     Hint("The rectangle's size, centred where the light shines. The width runs "
                          "level across its face (along the world's X when it faces straight up "
                          "or down) unless it is turned (Beam turn, below); the height is at "
-                         "right angles to it. Light leaves every point of it straight out of "
-                         "its face, so its size is the beam's cross-section: make it cover the "
-                         "opening as seen along the beam. The fog knows the beam in 128 steps "
-                         "each way across it, so a rectangle no bigger than needed gives the "
-                         "finest shafts. Ctrl+click to type a value.");
+                         "right angles to it. Light leaves every point in the aimed direction. "
+                         "Size the rectangle to cover the opening as seen along the beam. "
+                         "The fog samples 128 steps across each dimension, so a rectangle no "
+                         "bigger than needed gives the finest shafts. Ctrl+click to type a value.");
                 } else {
                     Hint("The lit rectangle's size, centred where the light shines. The width "
                          "runs level across its face (along the world's X when it faces "
@@ -2094,11 +2164,13 @@ void Menu() {
                                                   -1.0f, 1.0f, "%.2f");
                     changed |= ImGui::SliderFloat(named("facing Z").c_str(), &facing[2],
                                                   -1.0f, 1.0f, "%.2f");
-                    Hint("The direction the lit face points, as a vector on the world's axes (Y "
-                         "is up; 0 -1 0 shines straight down). Only what is on that side gets "
-                         "its light; the vector's length does not matter. With Show lamps on, "
-                         "the light's outline and a stroke out of its lit face are drawn in the "
-                         "scene.");
+                    Hint(panel == 2
+                             ? "The rectangle's normal on the world's axes (Y is up). The vector "
+                               "sets the beam direction at zero tilt. Show lamps draws the "
+                               "rectangle and a stroke in the aimed direction."
+                             : "The lit face points along this vector on the world's axes (Y is "
+                               "up). The light shines to that side. Show lamps draws the outline "
+                               "and a stroke out of the lit face.");
                     if (ImGui::Button("Face me##lightfacing") && face_camera()) {
                         changed = true;
                     }
@@ -2120,10 +2192,10 @@ void Menu() {
                          "down / up: a ceiling panel, a light in the floor.");
                     changed |= ImGui::SliderFloat(named("turn").c_str(), &turn, -180.0f,
                                                   180.0f, "%.0f deg");
-                    Hint("Turns the rectangle about the way it faces, to line it up with a "
-                         "window, a doorway or a slanted roof. 0: its width runs level (along "
-                         "the world's X when it faces straight up or down). The facing does "
-                         "not change. Ctrl+click to type a value.");
+                    Hint("Rotates the rectangle around its normal to line it up with a window, "
+                         "a doorway or a slanted roof. At zero, the width runs level (along "
+                         "the world's X when the rectangle faces straight up or down). "
+                         "Ctrl+click to type a value.");
                     if (ImGui::Button("-15##lightturn")) {
                         turn -= 15.0f;
                         changed = true;
@@ -2185,6 +2257,7 @@ void Menu() {
             s.rt_light_y = offset[1];
             s.rt_light_z = offset[2];
             s.rt_light_panel = panel;
+            s.rt_light_beam_tilt = beam_tilt;
             s.rt_light_spread = spread;
             s.rt_light_width = panel_size[0];
             s.rt_light_height = panel_size[1];
@@ -2192,7 +2265,13 @@ void Menu() {
                 s.rt_light_facing[k] = facing[k];
             }
             s.rt_light_turn = turn;
-            if (changed && pin >= 0) {
+            if (pasted) {
+                // Apply and save together because a paste needs no slider release.
+                s.rt_pin_target = pin;
+                s.rt_pin_action |= 3;
+                light_dirty = false;
+                edited_pin = -1;
+            } else if (changed && pin >= 0) {
                 s.rt_pin_target = pin;
                 s.rt_pin_action |= 1;
                 edited_pin = pin;
@@ -2441,6 +2520,7 @@ void Menu() {
                      "the scene while the menu is open.");
             }
             const int entry = s.rt_probe_entry;
+            const int mark_stamp = s.rt_probe_entry_values_stamp;
             int kind =
                 std::clamp(int(s.rt_mark_kind), 0, int(Vulkan::RtMeshMarks::Kinds.size()) - 1);
             // The foliage details show only with a foliage kind; they distract otherwise.
@@ -2459,7 +2539,7 @@ void Menu() {
                             : s.rt_probe_entry_kind != 0 ? ", cut-out (leaf cards)"
                                                          : ", solid");
                 std::string marked;
-                const int bits = s.rt_probe_entry_marks;
+                const int bits = s.rt_probe_entry_active_marks;
                 for (const auto& k : Vulkan::RtMeshMarks::Kinds) {
                     if (bits & int(k.bit)) {
                         marked += marked.empty() ? "" : " + ";
@@ -2467,9 +2547,9 @@ void Menu() {
                     }
                 }
                 if (marked.empty()) {
-                    ImGui::TextDisabled("  not marked");
+                    ImGui::TextDisabled("  no active marks");
                 } else {
-                    ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "  marked: %s",
+                    ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "  active marks: %s",
                                        marked.c_str());
                 }
                 if (foliage_kind && !s.rt_probe_entry_kind && bits == 0) {
@@ -2491,10 +2571,14 @@ void Menu() {
                 left > 0.0f) {
                 ImGui::Dummy(ImVec2(0.0f, left - ImGui::GetStyle().ItemSpacing.y));
             }
+            const bool request_pending = s.rt_mark_action != 0 || (s.rt_mark_values_action & 1);
+            bool target_changed = false;
+            ImGui::BeginDisabled(request_pending);
             if (ImGui::BeginCombo("Mark", Vulkan::RtMeshMarks::Kinds[kind].label)) {
                 for (int k = 0; k < int(Vulkan::RtMeshMarks::Kinds.size()); ++k) {
                     if (ImGui::Selectable(Vulkan::RtMeshMarks::Kinds[k].label, k == kind)) {
                         s.rt_mark_kind = k;
+                        target_changed |= k != kind;
                         // A single model may be repeated throughout an area.
                         if (Vulkan::RtMeshMarks::Kinds[k].bit == Vulkan::RtMeshMarks::Hidden) {
                             s.rt_mark_scope = 0;
@@ -2503,16 +2587,79 @@ void Menu() {
                 }
                 ImGui::EndCombo();
             }
-            if (Vulkan::RtMeshMarks::Kinds[kind].bit == Vulkan::RtMeshMarks::TintedWindow) {
+            const int area = s.rt_mark_area;
+            const int time = s.rt_mark_time;
+            const bool context_known = area > 0 && time >= 0;
+            const bool local = s.rt_mark_local;
+            if (ImGui::RadioButton("Shared across all areas", !local) && local) {
+                s.rt_mark_local = false;
+                target_changed = true;
+            }
+            ImGui::BeginDisabled(!context_known);
+            if (ImGui::RadioButton("Current area and time of day", local) && !local) {
+                s.rt_mark_local = true;
+                target_changed = true;
+            }
+            ImGui::EndDisabled();
+            if (context_known) {
+                ImGui::TextDisabled("  Area %d, time of day %d", area, time);
+            } else if (area > 0) {
+                ImGui::TextDisabled("  Area %d, waiting for time of day", area);
+            } else {
+                ImGui::TextDisabled("  Waiting for the current area and time of day");
+            }
+            const int old_scope = s.rt_mark_scope;
+            int scope = old_scope;
+            ImGui::RadioButton("Every copy of its model", &scope, 1);
+            ImGui::SameLine();
+            ImGui::RadioButton("This mesh only", &scope, 0);
+            s.rt_mark_scope = scope;
+            ImGui::EndDisabled();
+
+            const u32 kind_bit = Vulkan::RtMeshMarks::Kinds[kind].bit;
+            const u32 fields = Vulkan::RtMeshMarks::ValuesOfKind(kind_bit);
+            const bool published = !target_changed && s.rt_probe_entry_local == local &&
+                                   (!local || context_known) &&
+                                   s.rt_probe_entry_values_of == entry &&
+                                   s.rt_probe_entry_values_stamp == mark_stamp;
+            const bool marked = entry >= 0 && (u32(s.rt_probe_entry_marks) & kind_bit) != 0;
+            const bool active = entry >= 0 && (u32(s.rt_probe_entry_active_marks) & kind_bit) != 0;
+            const u32 local_models = s.rt_probe_entry_local_models;
+            const u32 local_placements = s.rt_probe_entry_local_placements;
+            const bool has_local = ((local_models | local_placements) & kind_bit) != 0;
+            if (published && entry >= 0) {
+                if (has_local) {
+                    const char* target = (local_models & local_placements & kind_bit)
+                                             ? "model and this mesh"
+                                         : (local_placements & kind_bit) ? "this mesh only"
+                                                                        : "every copy of its model";
+                    ImGui::TextDisabled("  Area and time override for %s", target);
+                    if (!local && marked) {
+                        ImGui::TextDisabled("  Editing shared values behind the override");
+                    }
+                } else if (local && marked) {
+                    ImGui::TextDisabled("  Shared mark applied. Editing creates an override");
+                } else if (marked && !active) {
+                    ImGui::TextDisabled("  A different area and time mark takes precedence");
+                } else if (marked) {
+                    ImGui::TextDisabled("  Shared mark applied");
+                }
+            }
+            const bool can_edit = published && scope == old_scope && s.rt_mark_action == 0;
+            if (can_edit) {
+                SeedMarkValues(s, marked, entry, mark_stamp, fields);
+            }
+            // A held slider must be released and picked up again after a target change.
+            ImGui::PushID(mark_stamp);
+            ImGui::PushID(scope);
+            ImGui::BeginDisabled(!can_edit);
+            bool values_changed = false;
+            if (kind_bit == Vulkan::RtMeshMarks::TintedWindow) {
                 // On a marked window the sliders edit its mark live (saved once none is held);
                 // otherwise they hold the next mark's values.
-                const bool window_marked =
-                    entry >= 0 &&
-                    (s.rt_probe_entry_marks & int(Vulkan::RtMeshMarks::TintedWindow)) != 0;
-                const u32 fields =
-                    Vulkan::RtMeshMarks::ValuesOfKind(Vulkan::RtMeshMarks::TintedWindow);
-                const bool ready = SeedMarkValues(s, window_marked, entry, fields);
-                MarkValuesLine(s, window_marked, Vulkan::RtMeshMarks::TintedWindow, fields);
+                if (published) {
+                    MarkValuesLine(s, marked, kind_bit, fields);
+                }
                 float light = s.rt_mark_values[BbSettings::MarkWindowLight];
                 float diffusion = s.rt_mark_values[BbSettings::MarkWindowDiffusion];
                 bool changed = ImGui::SliderFloat("Window light", &light, 0.1f, 8.0f, "%.2fx",
@@ -2527,19 +2674,15 @@ void Menu() {
                      "coloured glass. In between mixes the two.");
                 s.rt_mark_values[BbSettings::MarkWindowLight] = light;
                 s.rt_mark_values[BbSettings::MarkWindowDiffusion] = diffusion;
-                changed |= WindowShineControls(s, ready);
-                SendMarkValues(s, changed && ready);
+                changed |= WindowShineControls(s, can_edit && marked);
+                values_changed = changed;
             }
-            if (Vulkan::RtMeshMarks::Kinds[kind].bit == Vulkan::RtMeshMarks::PointLight) {
+            if (kind_bit == Vulkan::RtMeshMarks::PointLight) {
                 // The Point light mark's sliders work the same way. A light at a clicked point
                 // is under Placed lights, above.
-                const bool light_marked =
-                    entry >= 0 &&
-                    (s.rt_probe_entry_marks & int(Vulkan::RtMeshMarks::PointLight)) != 0;
-                const u32 fields =
-                    Vulkan::RtMeshMarks::ValuesOfKind(Vulkan::RtMeshMarks::PointLight);
-                const bool ready = SeedMarkValues(s, light_marked, entry, fields);
-                MarkValuesLine(s, light_marked, Vulkan::RtMeshMarks::PointLight, fields);
+                if (published) {
+                    MarkValuesLine(s, marked, kind_bit, fields);
+                }
                 float intensity = s.rt_mark_values[BbSettings::MarkPointIntensity];
                 float reach = s.rt_mark_values[BbSettings::MarkPointReach];
                 float colour[3] = {s.rt_mark_values[BbSettings::MarkPointR],
@@ -2563,16 +2706,14 @@ void Menu() {
                 for (int k = 0; k < 3; ++k) {
                     s.rt_mark_values[BbSettings::MarkPointR + k] = colour[k];
                 }
-                SendMarkValues(s, changed && ready);
+                values_changed = changed;
                 ImGui::TextDisabled("  One light on top of the whole mesh. For a light at a "
                                     "clicked point: Placed lights, above.");
             }
-            if (Vulkan::RtMeshMarks::Kinds[kind].bit == Vulkan::RtMeshMarks::Cloth) {
-                const bool cloth_marked =
-                    entry >= 0 && (s.rt_probe_entry_marks & int(Vulkan::RtMeshMarks::Cloth)) != 0;
-                const u32 fields = Vulkan::RtMeshMarks::ValuesOfKind(Vulkan::RtMeshMarks::Cloth);
-                const bool ready = SeedMarkValues(s, cloth_marked, entry, fields);
-                MarkValuesLine(s, cloth_marked, Vulkan::RtMeshMarks::Cloth, fields);
+            if (kind_bit == Vulkan::RtMeshMarks::Cloth) {
+                if (published) {
+                    MarkValuesLine(s, marked, kind_bit, fields);
+                }
                 float through = s.rt_mark_values[BbSettings::MarkClothThrough];
                 const bool changed =
                     ImGui::SliderFloat("Light through##markcloth", &through, 0.0f, 1.0f, "%.2f");
@@ -2591,32 +2732,41 @@ void Menu() {
                      "About 0.3: cotton or linen. Towards 1: velvet. It shows most on lit cloth "
                      "seen at a shallow angle. Needs 'Light through leaves' on.");
                 s.rt_mark_values[BbSettings::MarkClothSheen] = cloth_sheen;
-                SendMarkValues(s, (changed || sheen_changed) && ready);
+                values_changed = changed || sheen_changed;
                 ImGui::TextDisabled("  For hanging cloth, solid or cut-out. Cloth marked Foliage "
                                     "lets far too much through.");
             }
-            if (Vulkan::RtMeshMarks::Kinds[kind].bit == Vulkan::RtMeshMarks::Hidden) {
+            ImGui::EndDisabled();
+            ImGui::PopID();
+            ImGui::PopID();
+            if (can_edit && s.rt_probe_entry_values_stamp == mark_stamp) {
+                SendMarkValues(s, marked && values_changed, mark_stamp);
+            }
+            if (kind_bit == Vulkan::RtMeshMarks::Hidden) {
                 ImGui::TextWrapped("Hides the entire mesh and its shadows while path tracing "
                                    "is on. To undo, enable Show hidden meshes, pick it again "
                                    "and remove the mark with the same scope.");
             }
-            int scope = s.rt_mark_scope;
-            ImGui::RadioButton("Every copy of its model", &scope, 1);
-            ImGui::SameLine();
-            ImGui::RadioButton("This mesh only", &scope, 0);
-            s.rt_mark_scope = scope;
-            ImGui::BeginDisabled(entry < 0);
-            if (ImGui::Button("Add mark")) {
+            ImGui::BeginDisabled(entry < 0 || !can_edit || request_pending || values_changed ||
+                                 s.rt_probe_entry_values_stamp != mark_stamp);
+            const bool has_override = ((scope ? local_models : local_placements) & kind_bit) != 0;
+            ImGui::BeginDisabled(local && has_override);
+            if (ImGui::Button(local ? "Add area override" : "Add mark")) {
+                s.rt_mark_request_stamp = mark_stamp;
                 s.rt_mark_action = 1;
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::Button("Remove mark")) {
+            ImGui::BeginDisabled(local && !has_override);
+            if (ImGui::Button(local ? "Remove area override" : "Remove mark")) {
+                s.rt_mark_request_stamp = mark_stamp;
                 s.rt_mark_action = 2;
             }
             ImGui::EndDisabled();
+            ImGui::EndDisabled();
             Hint("Marks meshes for special handling the game's data does not give. Right-click a "
                  "mesh in the scene (outside this menu) to pick it, choose the kind under Mark "
-                 "and the scope, then Add mark.\n"
+                 "and the scope, then Add mark or Add area override.\n"
                  "Foliage: leaves modelled as solid meshes (such as big ivy), which are not "
                  "found automatically; light then passes through them like other leaves. Not "
                  "foliage: takes a wrongly treated mesh out. Glass: a see-through pane. Mirror: "
@@ -2629,8 +2779,12 @@ void Menu() {
                  "1 m of one of the game's own lights is left to it. Not metal: stone or "
                  "plaster that reflects as much as iron and so is taken for metal; Sharp "
                  "highlights and Metal reflections then leave it alone.\n"
-                 "\"Every copy of its model\" marks the model everywhere it is placed, also in "
-                 "places not visited yet. On a window or point light marked by its model, a "
+                 "\"Shared across all areas\" applies wherever there is no area and time "
+                 "override. In the current area and time, moving a slider overrides just that "
+                 "setting. Add area override copies all settings. Remove area override restores the "
+                 "inherited mark for the selected copy scope.\n"
+                 "\"Every copy of its model\" marks all copies of the model within "
+                 "the selected area scope. On a window or point light marked by its model, a "
                  "slider moved with \"This mesh only\" gives this copy its own value; its other "
                  "values follow the model. With \"Every copy of its model\" a slider changes the "
                  "model's value, unless the copy has its own (the line above the sliders names "
@@ -3402,6 +3556,15 @@ void Menu() {
         ImGui::EndDisabled();
 
         ImGui::SeparatorText("Water");
+#ifndef BB_PT_PUBLIC
+        bool full_water_color = s.rt_water_full_color;
+        if (ImGui::Checkbox("Full-precision water color", &full_water_color)) {
+            LogToggle("Full-precision water color", full_water_color);
+            s.rt_water_full_color = full_water_color;
+        }
+        Hint("Keeps all three color channels at each pixel of path-traced sewer water. "
+             "Leaves ripple strength and shoreline blending unchanged. Not saved.");
+#endif
         {
             // Diagnostics (not saved): what the WATER_SURFACE pass writes for a water pixel.
             static const char* const views[] = {"Shaded",
@@ -3539,6 +3702,13 @@ void Menu() {
         }
         Hint("Blends resolved rough reflections across frames to reduce shimmer. Not saved.");
         ImGui::EndDisabled();
+        bool reject_self_floor = s.rt_debug_reject_self_floor;
+        if (ImGui::Checkbox("Ignore false floor hits", &reject_self_floor)) {
+            LogToggle("Ignore false floor hits", reject_self_floor);
+            s.rt_debug_reject_self_floor = reject_self_floor;
+        }
+        Hint("When a diffuse bounce would count the visible triangle as a floor, it searches "
+             "behind it for a real floor. Applies for this session.");
 #endif
         {
             static const char* views[] = {"All light", "Direct light only",

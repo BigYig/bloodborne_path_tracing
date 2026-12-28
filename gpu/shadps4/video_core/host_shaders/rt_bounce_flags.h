@@ -81,12 +81,13 @@ RT_FLAG(FlagWetLitHits, 30)
 // docs/RT_SHADOWS.md, "Where the grain comes from").
 RT_FLAG(FlagPathNoise, 31)
 
-// Frame.test carries the cost comparisons and the saved ray origin option.
+// Frame.test carries the cost comparisons and the ray origin options.
 RT_FLAG(PathTestNoBounce, 0)   // no bounced light
 RT_FLAG(PathTestNoDirect, 1)   // no direct light (lamps, moon), on both sides of a leaf
 RT_FLAG(PathTestNoLeafBack, 2) // no direct light on a leaf's back side
 RT_FLAG(PathTestHalfLayout, 3) // the half-rate 16 x 8 layout with every pixel traced
 RT_FLAG(PathTestNoMoonRay, 4)   // the moon's light without its shadow ray
+RT_FLAG(PathTestRejectSelfFloor, 5) // Debug: skip the visible triangle in the floor test
 RT_FLAG(PathPreciseOrigins, 6) // start the first diffuse ray on its visible triangle
 RT_FLAG(PathTestReflectOrigins, 7) // start rough reflection rays on the visible triangle
 

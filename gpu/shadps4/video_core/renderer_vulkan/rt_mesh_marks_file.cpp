@@ -95,6 +95,7 @@ float RtMeshMarks::Kept(u32 value, float x) {
     case ShineB:
         return std::clamp(x, 0.0f, 1.0f);
     case ShineOn:
+    case ShineForceDirection:
         return x > 0.5f ? 1.0f : 0.0f;
     case ShineIntensity:
         return std::clamp(x, 0.0f, 256.0f);
@@ -164,6 +165,22 @@ const RtMeshMarks::Kind* RtMeshMarks::ReadMark(const char* line, bool older, Mar
             if (!take(BbSettings::ShineOn, 10)) {
                 return nullptr;
             }
+            // Older shine rows end with the key. An omitted direction override inherits.
+            std::string_view rest{at};
+            if (TakeWord(rest) == "force-direction") {
+                const auto direction = TakeWord(rest);
+                if (direction != "0" && direction != "1") {
+                    return nullptr;
+                }
+                read.values[BbSettings::ShineForceDirection] = direction == "1" ? 1.0f : 0.0f;
+                read.stated |= ShineDirectionOverride;
+                constexpr std::string_view whitespace = " \t\r\n";
+                rest.remove_prefix(std::min(rest.find_first_not_of(whitespace), rest.size()));
+                if (!IsMarkKey(rest)) {
+                    return nullptr;
+                }
+                at = rest.data();
+            }
         }
     } else if (kind->bit == PointLight) {
         take(BbSettings::MarkPointIntensity, 5);
@@ -182,9 +199,10 @@ const RtMeshMarks::Kind* RtMeshMarks::ReadMark(const char* line, bool older, Mar
             mark.values[v] = read.values[v];
         }
     }
-    // In an older file a placed mesh states every value; a missing one is at its default.
+    // In an older file a placed mesh states all original values, including their defaults.
     const bool whole = older && key.starts_with("at ");
-    mark.stated = (mark.stated & ~fields) | (whole ? fields : read.stated);
+    mark.stated = (mark.stated & ~fields) | read.stated |
+                  (whole ? fields & ~ShineDirectionOverride : 0u);
     return &*kind;
 }
 
@@ -400,7 +418,7 @@ u32 RtMeshMarks::EditValues(MarkMap& shared, MarkMap* local, const std::string& 
     }
 
     // In local mode a slider stores only the changed fields. Unedited settings,
-    // including a window's beam direction, continue to follow the shared mark.
+    // including its direction override, continue to follow the shared mark.
     if (mine) {
         const Mark base = Resolve(shared, local, model, {});
         Mark& placed = layer[placement];
@@ -429,10 +447,12 @@ u32 RtMeshMarks::EditValues(MarkMap& shared, MarkMap* local, const std::string& 
         source.bits |= bit;
         State(source, fields, sent, nullptr);
     }
+    // Keep existing shared beam settings fixed when defaults change. The direction
+    // override is optional and stays inherited until explicitly edited.
     if (!local) {
         Mark& base = layer[key.empty() ? placement : key];
-        if (base.stated & ShineValues) {
-            base.stated |= ShineValues;
+        if (base.stated & ShineBaseValues) {
+            base.stated |= ShineBaseValues;
         }
     }
     return changed;
@@ -447,7 +467,7 @@ void RtMeshMarks::WriteMarks(std::FILE* file, const MarkMap& marks, const Scoped
                  "# tinted-window carries its sliders first: tinted-window <light> <diffusion> "
                  "[shine ...] <key>\n"
                  "# shine: the window's own light: shine <on 0|1> <intensity> <reach in m> <r g "
-                 "b> <beam heading> <tilt down> <spread, degrees> <sides 1|2|4>\n"
+                 "b> <beam heading> <tilt down> <spread, degrees> <sides 1|2|4> [force-direction 0|1]\n"
                  "# point-light likewise: point-light <intensity> <reach in m> <r g b> <key>\n"
                  "# cloth: cloth <light through, 0-1> <sheen, 0-1> <key>\n"
                  "# A value written - is not stated: on an 'at' mark it is its model's, else the "
@@ -460,8 +480,8 @@ void RtMeshMarks::WriteMarks(std::FILE* file, const MarkMap& marks, const Scoped
     }
     std::fputs("format 2\n", file);
     // Each value's digits after the point.
-    static constexpr std::array<int, Values> Digits{2, 2, 0, 2, 1, 3, 3, 3, 1,
-                                                    1, 1, 0, 2, 2, 2, 2, 2, 2, 2};
+    static constexpr std::array<int, Values> Digits{2, 2, 0, 2, 1, 3, 3, 3, 1, 1,
+                                                    1, 0, 0, 2, 2, 2, 2, 2, 2, 2};
     const auto write = [&](const Mark& mark, u32 first, u32 count) {
         for (u32 v = first; v < first + count; ++v) {
             if ((mark.stated >> v & 1) != 0) {
@@ -493,6 +513,10 @@ void RtMeshMarks::WriteMarks(std::FILE* file, const MarkMap& marks, const Scoped
                     if ((mark.stated & ShineValues) != 0) {
                         std::fputs("shine ", file);
                         write(mark, BbSettings::ShineOn, 10);
+                        if ((mark.stated & ShineDirectionOverride) != 0) {
+                            std::fputs("force-direction ", file);
+                            write(mark, BbSettings::ShineForceDirection, 1);
+                        }
                     }
                 } else if (kind.bit == PointLight) {
                     write(mark, BbSettings::MarkPointIntensity, 5);

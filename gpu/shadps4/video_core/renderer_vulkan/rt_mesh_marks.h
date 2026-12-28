@@ -159,7 +159,7 @@ public:
         /// window light's slot. `spread`: degrees, its half angle.
         bool beam = false;
         float spread = 0.0f;
-        float beam_tilt = 0.0f; ///< degrees down from the panel facing
+        float beam_tilt = 0.0f; ///< degrees down from the panel's facing
     };
     /// A tinted window's own light (docs/RT_SHADOWS.md, "Window lights"): the window shines by
     /// itself, a beam from its glass.
@@ -169,11 +169,12 @@ public:
         float reach = 30.0f;    ///< m from the glass
         std::array<float, 3> colour{1.0f, 1.0f, 1.0f};
         float heading = 0.0f;  ///< degrees about the vertical: the way the beam goes
-        float tilt = 20.0f;    ///< degrees down from the panel facing
+        float tilt = 20.0f;    ///< degrees below level
         float spread = 3.0f;   ///< degrees: the beam's half angle
         /// 1, 2 or 4: the beam also leaves the panes facing the other ways, the heading turned
         /// in equal steps (for one mesh holding the windows of a room's walls).
         int sides = 1;
+        bool force_direction = false; ///< use the aimed direction regardless of the mesh centre
         bool operator==(const Shine&) const = default;
         /// Direction: the way the beam goes (world, unit). Aim: sets the heading and tilt from
         /// a direction.
@@ -208,7 +209,9 @@ public:
     using ValueArray = std::array<float, Values>;
     /// The values of each kind, a bit per value; a colour's three are stated together.
     static constexpr u32 WindowSliders = 3u << BbSettings::MarkWindowLight;
-    static constexpr u32 ShineValues = 0x3FFu << BbSettings::ShineOn;
+    static constexpr u32 ShineBaseValues = 0x3FFu << BbSettings::ShineOn;
+    static constexpr u32 ShineDirectionOverride = 1u << BbSettings::ShineForceDirection;
+    static constexpr u32 ShineValues = ShineBaseValues | ShineDirectionOverride;
     static constexpr u32 PointValues = 0x1Fu << BbSettings::MarkPointIntensity;
     static constexpr u32 ShineColour = 7u << BbSettings::ShineR;
     static constexpr u32 PointColour = 7u << BbSettings::MarkPointR;
@@ -270,7 +273,7 @@ private:
     std::string PlacementKey(u32 entry) const;
     std::string ModelKey(u32 entry) const;
     Mark Applied(u32 entry) const;
-    /// The scope is applied at runtime. This selection edits shared marks.
+    /// Publish the edit layer separately from what is drawn so a shared mark is still editable.
     u32 EditSelection();
     /// The marked meshes and models, for the menu (BbSettings rt_mark_count).
     void PublishCounts() const;
@@ -291,8 +294,9 @@ private:
     ScopedMarks scoped;
     Scope scope{0, -1};
     MarkMap* active = nullptr;
-    bool pending_save = false;
-    u64 lighting_revision = 0;
+    bool edit_local = false, pending_save = false;
+    int edit_entry = -1;
+    u64 edit_serial = ~0ull, lighting_revision = 0;
     /// Only index shared and current marks. Most entries skip building either key string.
     mutable std::unordered_set<u64> marked_models, marked_placements;
     mutable bool indexed = false;

@@ -1701,7 +1701,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // A change of light set can keep the geometry cache. Refresh hidden meshes and
         // glass before building the scene and drawing the first frame in the new area.
         const bool scope_changed = rt_marks && rt_marks->UpdateScope();
-        const bool tracing = rt_cache->Active() && BbSettings::Get().rt_path;
+        const bool tracing = rt_cache->Active() && settings.rt_path;
         if (scope_changed && tracing) {
             rt_marks->Record();
             if (rt_hidden_generation == rt_cache->Generation()) {
@@ -1873,6 +1873,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         pipeline->HasGameHandle() &&
         !(rt_bounce && rt_cache->Active() && RtBounce::WaterSurfaceShown() &&
           cb_descs[0].first && !rt_second_view);
+#ifndef BB_PT_PUBLIC
+    bool water_batch_draw = false;
+#endif
     // With the RT scene off (path tracing off, F10) the menu's baked light debug switches (hide,
     // measure) still apply at the ambient pass, to compare the game's own light with path
     // tracing.
@@ -1909,6 +1912,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const auto target = cb_descs[0].first;
         const bool water_shown = target && !rt_second_view && RtBounce::WaterSurfaceShown();
         const bool water_draw = water_shown && RtBounce::IsWaterShader(ps_hash);
+#ifndef BB_PT_PUBLIC
+        water_batch_draw = water_draw;
+#endif
         const bool layer_draw = water_shown && ps_hash == RtBounce::WaterLayerShader;
         // Shade each batch before a different draw can touch its picture.
         if (rt_water_target && (!water_draw || target != rt_water_target)) {
@@ -2485,6 +2491,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .stable_reflections = settings.rt_debug_stable_reflections,
 #endif
                      .reflect_origins = settings.rt_precise_reflection_origins.load(),
+#ifndef BB_PT_PUBLIC
+                     .reject_self_floor = settings.rt_debug_reject_self_floor,
+#endif
                      .precise_ray_origins = settings.rt_precise_ray_origins.load(),
                      .reflect_metal =
                          settings.rt_metal_reflections ? RtTuning::MetalReflections : 0.0f,
@@ -2739,7 +2748,27 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             return;
         }
     }
-    const auto state = BeginRendering(pipeline);
+    auto state = BeginRendering(pipeline);
+    bool full_water_color = false;
+#ifndef BB_PT_PUBLIC
+    vk::Pipeline water_color_handle{};
+    if (water_batch_draw) {
+        // A second target follows the same depth and coverage tests as the water. Keep the
+        // primary target intact so a mixed batch can still use its packed color throughout.
+        const vk::Pipeline precise = pipeline->WaterColorHandle();
+        const bool eligible = precise && !water_game_shader && state.num_color_attachments == 1 &&
+                              state.color_attachments[0].image_view && state.num_layers == 1 &&
+                              !ui_pass.active;
+        if (const auto view = rt_bounce->WaterColorAttachment(cb_descs[0].first, eligible,
+                                                             state.width, state.height)) {
+            state.color_attachments[1] = {
+                .image_view = view, .image_layout = vk::ImageLayout::eGeneral, .is_clear = 0};
+            state.num_color_attachments = 2;
+            full_water_color = true;
+            water_color_handle = precise;
+        }
+    }
+#endif
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
@@ -2938,8 +2967,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     pipeline->BindResources(set_writes, push_data);
     if (motion_draw)
         object_motion->BindParameters(pipeline->GetLayout());
-    UpdateDynamicState(pipeline, is_indexed);
+    UpdateDynamicState(pipeline, is_indexed, full_water_color);
     StencilTrace(regs, pipeline);
+#ifndef BB_PT_PUBLIC
+    if (full_water_color && scheduler.WillBeginRendering(state)) {
+        rt_bounce->PrepareWaterColorDraw();
+    }
+#endif
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
 
@@ -2947,7 +2981,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
-    const vk::Pipeline handle = water_game_shader ? pipeline->GameHandle() : pipeline->Handle();
     if (FrameCapture::Active() && pipeline->HasGameHandle()) {
         FrameCapture::Note(water_game_shader ? "\n  water draw: the game's own shader"
                                              : "\n  water draw: rt_water_surface.frag");
@@ -2968,6 +3001,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     rt_hide_draw = false;
     rt_skip_light_draw = false;
     if (!hidden) {
+        vk::Pipeline handle = water_game_shader ? pipeline->GameHandle() : pipeline->Handle();
+#ifndef BB_PT_PUBLIC
+        if (water_color_handle) {
+            handle = water_color_handle;
+        }
+#endif
         const auto* marked_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const u32 checkpoint = Checkpoints::Note("draw vs/ps/indices", vs_info.pgm_hash,
                                                  marked_ps ? marked_ps->pgm_hash : 0, num_indices);
@@ -2977,6 +3016,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             if (skip && !capture) {
                 return;
             }
+#ifndef BB_PT_PUBLIC
+            if (full_water_color && !skip && !raster_off && count && num_indices &&
+                FrameCapture::Active()) {
+                FrameCapture::Note("\n  water draw: e3021062 full-precision color target active");
+            }
+#endif
             // A recapture needs the vertex shader even for hidden placements. Suppress their
             // colour and depth writes and restore the dynamic state before the next run.
             scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -7037,12 +7082,13 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
+                                    bool full_water_color) const {
     UpdateViewportScissorState();
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
     UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline);
+    UpdateColorBlendingState(pipeline, full_water_color);
 
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.CommitWith(instance.IsDepthBoundsSupported(),
@@ -7322,11 +7368,20 @@ void Rasterizer::UpdateRasterizationState() const {
     dynamic_state.SetLineWidth(regs.line_control.Width());
 }
 
-void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
+void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline,
+                                          bool full_water_color) const {
     const auto& regs = Regs();
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetBlendConstants(regs.blend_constants);
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    const auto& masks = pipeline->GetGraphicsKey().write_masks;
+    if (full_water_color) {
+        // The extra attachment has no guest write mask. Track it so the next draw restores its own.
+        auto water_masks = masks;
+        water_masks[1] = masks[0];
+        dynamic_state.SetColorWriteMasks(water_masks);
+    } else {
+        dynamic_state.SetColorWriteMasks(masks);
+    }
     dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
 }
 
@@ -7553,18 +7608,27 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
     parts[1] = vs.pgm_hash;
     parts[2] = ps ? ps->pgm_hash : 0;
     parts[3] = db_desc.first ? u64(texture_cache.GetImage(db_desc.first).info.pixel_format) : 0;
+    // The additional water target has no guest descriptor. Its slot may still name an older pass.
+    const auto target_format = [&](u32 cb) {
+#ifndef BB_PT_PUBLIC
+        if (cb == 1 && pipeline->GetGraphicsKey().num_color_attachments == 1 &&
+            ps && ps->pgm_hash == RtBounce::WaterShader) {
+            return vk::Format::eR32G32B32A32Sfloat;
+        }
+#endif
+        return cb_descs[cb].first ? texture_cache.GetImage(cb_descs[cb].first).info.pixel_format
+                                  : vk::Format::eUndefined;
+    };
     for (u32 cb = 0; cb < state.num_color_attachments && cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
-        parts[4 + cb] = cb_descs[cb].first
-                            ? u64(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1
-                            : 0;
+        const auto format = target_format(cb);
+        parts[4 + cb] = format != vk::Format::eUndefined ? u64(format) + 1 : 0;
     }
     const u64 key = XXH3_64bits(parts.data(), sizeof(parts));
     profiler->Mark(key, [&] {
         std::string targets;
         for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
-            targets += cb_descs[cb].first
-                           ? vk::to_string(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format)
-                           : std::string{"-"};
+            const auto format = target_format(cb);
+            targets += format != vk::Format::eUndefined ? vk::to_string(format) : "-";
             targets += ' ';
         }
         return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,

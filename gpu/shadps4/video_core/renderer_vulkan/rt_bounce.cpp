@@ -238,7 +238,7 @@ struct PassPush {
     s32 sky_samples = 0;           ///< CAPTURE: 1 = take the sky map's samples
     /// TRACE, REFLECT, REFLECT_FINAL: Sharp highlights (Options::sharp_metal), metals only.
     float sharp_metal = 0.0f;
-    /// REFLECT_FINAL: the game gloss at which upward-facing ground gets the per-pixel wet-ground
+    /// REFLECT(_FINAL): the game gloss at which upward-facing ground gets the per-pixel wet-ground
     /// mirror ray in full (RtTuning::WetGloss). The ray blends in over the 0.1 below that.
     float wet_gloss = 0.85f;
     /// WATER_SURFACE: the surface's reflectivity relative to water's own
@@ -438,6 +438,12 @@ constexpr u32 SkyBins = SkyWidth * SkyHeight;
 constexpr u32 MaterialWords = 221;
 /// PathProbe in rt_bounce.comp: words, most lights recorded, first word of the window lights.
 constexpr u32 PathProbeWords = 420, PathProbeLights = 5, PathProbeWindows = 256;
+constexpr u32 PathProbeFirstContact = PathProbeWindows + 5 * RtBounce::MaxWindowLights + 1;
+static_assert(PathProbeFirstContact + 3 == PathProbeWords);
+#ifndef BB_PT_PUBLIC
+constexpr u32 PathProbePreciseFirst = 52, PathProbePreciseEnd = 58;
+static_assert(12 + 8 * PathProbeLights <= PathProbePreciseFirst && PathProbePreciseEnd <= 59);
+#endif
 
 constexpr vk::DescriptorSetLayoutBinding Binding(u32 binding, vk::DescriptorType type) {
     return {.binding = binding,
@@ -731,6 +737,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     water_surface_bindings.push_back(Binding(78, Type::eSampledImage));
     // Binding 80 is the scene immediately before the forward water batch.
     water_surface_bindings.push_back(Binding(80, Type::eSampledImage));
+#ifndef BB_PT_PUBLIC
+    water_surface_bindings.push_back(Binding(85, Type::eSampledImage));
+#endif
     build(water_surface_bindings, sizeof(PassPush), RT_BOUNCE_WATER_SURFACE_COMP,
           water_surface_layout, water_surface_pipeline_layout, water_surface_pipeline);
     // Volumetric fog: the water pass's inputs plus
@@ -871,7 +880,8 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     }
     // BB_RT_PATH_TEST (PathTest* in rt_bounce_flags.h): cost tests that skip parts on every pixel.
     if (const char* env = std::getenv("BB_RT_PATH_TEST"); env) {
-        path_test = u32(std::strtoul(env, nullptr, 0)) & ~(PathPreciseOrigins | PathTestReflectOrigins);
+        path_test = u32(std::strtoul(env, nullptr, 0)) &
+                    ~(PathTestRejectSelfFloor | PathPreciseOrigins | PathTestReflectOrigins);
         std::printf("RT path: test %u (BB_RT_PATH_TEST):%s%s%s%s%s\n", path_test,
                     path_test & PathTestNoBounce ? " no bounce" : "",
                     path_test & PathTestNoDirect ? " no direct light" : "",
@@ -1096,7 +1106,11 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 }
 
 RtBounce::~RtBounce() {
-    if (eye || local_exposure_readback || hint_readback || no_albedo_image) {
+    if (eye || local_exposure_readback || hint_readback || no_albedo_image
+#ifndef BB_PT_PUBLIC
+        || water_color
+#endif
+    ) {
         // Submit pending commands before waiting for GPU writes to mapped storage to finish.
         scheduler.Finish();
         std::scoped_lock lock{Scheduler::submit_mutex};
@@ -1116,6 +1130,9 @@ void RtBounce::OnFrameStart() {
     recorded = false;
     water_shoreline_copy = nullptr;
     water_shoreline_target = {};
+#ifndef BB_PT_PUBLIC
+    water_color_batch = {};
+#endif
     scene_captured_this_frame = false;
     local_exposure_probe_uv = {-1.0f, -1.0f};
     if (local_exposure_probe_pending && scheduler.IsFree(local_exposure_probe_tick)) {
@@ -3161,9 +3178,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                       vk::AccelerationStructureKHR tlas, const Options& options) {
     const bool precise_reflections = options.reflect && options.reflect_origins;
     if (precise_reflections != reflect_origins) {
-        // Clear both histories when the starting point of reflection rays changes.
+        // Discard both reflection histories before reading either one with the new origins.
         reflect_history_valid = false;
         reflect_final_history_valid = false;
+#ifndef BB_PT_PUBLIC
+        reflect_origins_transition_tick = scheduler.CurrentTick();
+#endif
         reflect_origins = precise_reflections;
     }
     // Only a successful dispatch can supply history to the next frame. The first frame
@@ -4868,10 +4888,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         if (markers) {
             std::vector<BbLampMarkers::Marker> list;
             u32 drawn_now = 0, marked_now = 0;
-            // A rectangle's outline and a stroke out of its lit face (`sh`: PanelShape's, round
-            // `c`), on screen when all of it is in front of the camera.
+            // Draw the rectangle and a stroke in the direction it lights when both are visible.
             const auto outline = [&](BbLampMarkers::Marker& marker, const float* c,
-                                     const std::array<float, 12>& sh) {
+                                     const std::array<float, 12>& sh, const float* direction) {
                 const float hw = std::sqrt(sh[4] * sh[4] + sh[5] * sh[5] + sh[6] * sh[6]);
                 const float hh = std::sqrt(sh[8] * sh[8] + sh[9] * sh[9] + sh[10] * sh[10]);
                 const float stroke = std::clamp(std::max(hw, hh), 0.25f, 50.0f);
@@ -4883,7 +4902,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     for (int a = 0; a < 3; ++a) {
                         p[size_t(a)] = c[a] + su[k] * sh[size_t(4 + a)] +
                                        sv[k] * sh[size_t(8 + a)] +
-                                       (k == 4 ? stroke * sh[size_t(a)] : 0.0f);
+                                       (k == 4 ? stroke * direction[a] : 0.0f);
                     }
                     const Look corner = look(p);
                     front &= corner.front;
@@ -4919,7 +4938,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 marker.distant = marker.user_placed && known.distant;
                 // An area light: its outline.
                 if (marker.user_placed && known.shape[3] > 0.0f) {
-                    outline(marker, known.position_k.data(), known.shape);
+                    outline(marker, known.position_k.data(), known.shape, known.shape.data());
                 }
                 marker.placed = !known.mesh && PlacedLight(known) != nullptr;
                 marker.game = !known.mesh;
@@ -4966,7 +4985,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 marker.distant = l.distant;
                 marker.beam = true;
                 float half_diagonal = 0.0f;
-                outline(marker, centre.data(), PanelShape(l, reach, half_diagonal));
+                const auto shape = PanelShape(l, reach, half_diagonal);
+                const auto direction = PlacedBeamDirection(shape, l.beam_tilt);
+                outline(marker, centre.data(), shape, direction.data());
                 marker.radius = reach;
                 marker.distance = at.distance;
                 marker.brightness = CandleBrightness * std::max({l.colour[0], l.colour[1],
@@ -5143,10 +5164,19 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     const bool camera_light_fits = bool(camera_classes[2]) == bool(path_camera_classes[2]);
     path_camera_classes = camera_classes;
+    if (options.reject_self_floor != path_reject_self_floor) {
+        // Restart built-in accumulation so it does not blend light across the comparison.
+        path_history_valid = false;
+        path_reject_self_floor = options.reject_self_floor;
+        path_reject_self_floor_change = frame_index;
+    }
     if (options.precise_ray_origins != path_precise_origins) {
         // Restart built-in accumulation when the first diffuse bounce starts at a different point.
         path_history_valid = false;
         path_precise_origins = options.precise_ray_origins;
+#ifndef BB_PT_PUBLIC
+        path_precise_origins_change = frame_index;
+#endif
     }
     const bool path_fits = path_history_valid && camera_fits && camera_light_fits;
 
@@ -5165,7 +5195,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     frame.params2 = {RtTuning::BounceStrength, FireflyClamp,
                      camera_fits ? 1.0f : 0.0f, HistoryFrames};
     frame.frame = frame_index++;
-    frame.test = path_test;
+    frame.test = path_test | (path_reject_self_floor ? PathTestRejectSelfFloor : 0u);
     if (path_precise_origins) {
         frame.test |= PathPreciseOrigins;
     }
@@ -7194,10 +7224,27 @@ void RtBounce::TraceWaterProbe() const {
 
 // The reflection probe since the last report (rt_bounce.comp REFLECT, REFLECT_FINAL).
 void RtBounce::ReportReflectProbe(u32 x, u32 y) {
+#ifndef BB_PT_PUBLIC
+    const bool origins_transition = reflect_origins_transition_tick != 0;
+    if (origins_transition && scheduler.IsFree(reflect_origins_transition_tick)) {
+        // Take a fresh baseline after all samples from before the switch have been written.
+        reflect_origins_transition_tick = 0;
+    }
+#endif
     std::array<u32, 128> now{};
     std::memcpy(now.data(), material->mapped, sizeof(now));
     const u32 rays = now[85] - reflect_probe_last[0];
     const u32 finals = now[127] - reflect_probe_last[1];
+#ifndef BB_PT_PUBLIC
+    const u32 exact_origins = now[3] - reflect_origins_probe_last;
+    reflect_origins_probe_last = now[3];
+    if (finals != 0 || exact_origins != 0) {
+        std::printf("RT reflect: probe (%u, %u): precise origins %s, %u frames with exact "
+                    "matches, %u final frames\n",
+                    x, y, origins_transition ? "transition" : reflect_origins ? "on" : "off",
+                    exact_origins, finals);
+    }
+#endif
     // 0-3: rays ending at the sky / picture / cache / direct light. 4: their light. 5: the
     // hits' distance. 6-9: the bright rays (over 1.0), their light, how many of them hit the
     // picture, and how many are mostly lamp glow.
@@ -7689,13 +7736,22 @@ void RtBounce::ReportPathProbe(u32 x, u32 y, const std::array<float, 3>& camera)
     if (w[0] == 0 || w[0] == path_probe_frame) {
         return;
     }
+    // The probe's one-based stamp must reach the last frame before the switch.
+    const char* floor_interval = path_probe_frame < path_reject_self_floor_change
+                                     ? "transition"
+                                     : path_reject_self_floor ? "on" : "off";
+#ifndef BB_PT_PUBLIC
+    const char* precise_interval = path_probe_frame < path_precise_origins_change
+                                       ? "transition"
+                                       : path_precise_origins ? "on" : "off";
+#endif
     path_probe_frame = w[0];
     const auto f = [&](u32 i) { return std::bit_cast<float>(w[i]); };
     std::printf("RT path: probe (%u, %u) at %.2f m: point (%.2f %.2f %.2f), geometric normal "
-                "(%.2f %.2f %.2f), shading normal (%.2f %.2f %.2f), rays leave %.3f m off; "
+                "(%.2f %.2f %.2f), shading normal (%.2f %.2f %.2f), base ray offset %.2f mm; "
                 "direct %.4f of %.4f unshadowed%s%s\n",
-                x, y, f(11), f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8), f(9), f(10), f(60),
-                f(61),
+                x, y, f(11), f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8), f(9),
+                1000.0 * f(10), f(60), f(61),
                 w[62] == 1   ? ", a leaf"
                 : w[62] == 2 ? ", a leaf lying on something (no light from behind)"
                              : "",
@@ -7713,13 +7769,15 @@ void RtBounce::ReportPathProbe(u32 x, u32 y, const std::array<float, 3>& camera)
                 f(89), f(90), f(91));
     if (w[98] == 0) {
         std::printf("  first bounce: met nothing\n");
+    } else if (w[98] == 2) {
+        std::printf("  first bounce: skipped\n");
     } else {
         const std::string what =
             w[99] == 0xffffffu   ? std::string("a character (animated)")
             : w[99] == 0xfffffeu ? std::string("a culled animated mesh, held at its last pose")
             : describe_entry     ? describe_entry(w[99])
                                  : fmt::format("entry {}", w[99]);
-        std::printf("  first bounce: met %s at %.3f m%s%s\n", what.c_str(), f(100),
+        std::printf("  first bounce: met %s at %.2f mm%s%s\n", what.c_str(), 1000.0 * f(100),
                     (w[101] & 1u) ? ", a close hit" : "", (w[101] & 2u) ? ", a leaf" : "");
     }
     // The pixel's leaf test (rt_bounce.comp PixelLeafFactor): what it hit at the pixel's depth
@@ -7870,6 +7928,71 @@ void RtBounce::ReportPathProbe(u32 x, u32 y, const std::array<float, 3>& camera)
                             describe_entry(met).c_str());
             }
         }
+    }
+    // Report sky and first-hit counts for this interval so rare bright samples remain visible.
+    std::array<u32, 20> sky{};
+    for (u32 i = 0; i < sky.size(); ++i) {
+        sky[i] = w[228 + i] - path_probe_sky[i];
+        path_probe_sky[i] = w[228 + i];
+    }
+    std::array<u32, 3> first_contact{};
+    for (u32 i = 0; i < first_contact.size(); ++i) {
+        first_contact[i] = w[PathProbeFirstContact + i] - path_probe_first_contact[i];
+        path_probe_first_contact[i] = w[PathProbeFirstContact + i];
+    }
+    if (sky[16] != 0) {
+        std::printf("  traced paths: %u, %u with nearby floor, %u with first hit within 2 mm, "
+                    "%u with both; ignore false floors %s, %u tiny floor candidates, "
+                    "%u opposite-face camera triangle matches, %u matches ending at sky\n",
+                    sky[16], sky[17], sky[18], sky[19], floor_interval, first_contact[0],
+                    first_contact[1], first_contact[2]);
+    }
+#ifndef BB_PT_PUBLIC
+    // The counters span reports, while the offset and correction belong to the last exact path.
+    constexpr std::array<u32, 4> PreciseWords{52, 53, 54, 57};
+    std::array<u32, PreciseWords.size()> precise{};
+    for (u32 i = 0; i < PreciseWords.size(); ++i) {
+        const u32 word = PreciseWords[i];
+        precise[i] = w[word] - std::exchange(path_probe_precise[i], w[word]);
+    }
+    std::printf("  precise ray origins %s: %u eligible, %u exact, %u exact reaching sky, "
+                "%u exact with first hit within 2 mm",
+                precise_interval, precise[0], precise[1], precise[2], precise[3]);
+    if (precise[1] != 0) {
+        std::printf(", latest exact bias %.3f mm, depth correction %+.3f mm",
+                    f(55) * 1000.0, f(56) * 1000.0);
+    }
+    std::printf("\n");
+#endif
+    if (sky[0] != 0 || sky[2] != 0 || sky[4] != 0 || sky[6] != 0) {
+        std::printf("  sky misses by segment (count, total light): first %u, %.5f; second %u, "
+                    "%.5f; third %u, %.5f; fourth %u, %.5f\n",
+                    sky[0], sky[1] / 4096.0, sky[2], sky[3] / 4096.0,
+                    sky[4], sky[5] / 4096.0, sky[6], sky[7] / 4096.0);
+        std::printf("  sky misses (count, total light): skipped hidden layer %u, %.5f; "
+                    "first hit within 2 mm %u, %.5f; nearby floor %u, %.5f; downward %u, %.5f\n",
+                    sky[8], sky[9] / 4096.0, sky[10], sky[11] / 4096.0,
+                    sky[12], sky[13] / 4096.0, sky[14], sky[15] / 4096.0);
+        const auto entry_name = [&](u32 entry) {
+            if (entry == 0xffffffu) {
+                return std::string("a character (animated)");
+            }
+            if (entry == 0xfffffeu) {
+                return std::string("a culled animated mesh, held at its last pose");
+            }
+            if (entry >= GlassEntries) {
+                return std::string("a live alpha part");
+            }
+            return describe_entry ? describe_entry(entry) : fmt::format("entry {}", entry);
+        };
+        const std::string hit = w[251] == ~0u ? "no first hit" :
+            fmt::format("first hit {} at {:.2f} mm, normal Y {:.3f}", entry_name(w[251]),
+                        f(252) * 1000.0, f(255));
+        const std::string skipped = w[253] == ~0u ? "no hidden layer skipped" :
+            fmt::format("last hidden layer skipped: {}", entry_name(w[253]));
+        std::printf("  latest sky miss: segment %u, adjusted first offset %.2f mm, floor "
+                    "distance %.2f mm (zero if absent), final direction Y %.3f; %s; %s\n",
+                    w[248], f(249) * 1000.0, f(250) * 1000.0, f(254), hit.c_str(), skipped.c_str());
     }
     // Where this pixel's indirect paths ended since the last report.
     std::array<u32, 20> d{};
@@ -8204,6 +8327,9 @@ void RtBounce::CaptureScene(VideoCore::ImageId scene_id, VideoCore::ImageId dept
     }
     ++eye_captures;
     recorded = false; // once a frame
+#ifndef BB_PT_PUBLIC
+    water_color_batch = {};
+#endif
     ReportSkyMap();
     ReportLampGlow();
     const auto depth_at = scene_images.Describe(depth_id);
@@ -8793,10 +8919,114 @@ static bool WaterViewBlendsShoreline(int view) {
     return view == 0 || view == 5 || view == 6;
 }
 
+#ifndef BB_PT_PUBLIC
+bool RtBounce::ReserveWaterColor(u32 width, u32 height) {
+    if (water_color_view && width == water_color_width && height == water_color_height) {
+        return true;
+    }
+    constexpr auto format = vk::Format::eR32G32B32A32Sfloat;
+    constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment |
+                              vk::FormatFeatureFlagBits::eSampledImage;
+    const auto supported = instance.GetPhysicalDevice().getFormatProperties(format);
+    if ((supported.optimalTilingFeatures & required) != required) {
+        return false;
+    }
+    if (water_color) {
+        scheduler.Finish();
+        water_color_view.reset();
+        water_color.Destroy();
+    }
+    water_color_layout = vk::ImageLayout::eUndefined;
+    const auto device = instance.GetDevice();
+    water_color = VideoCore::UniqueImage(device, instance.GetAllocator());
+    if (!water_color.TryCreate(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        })) {
+        return false;
+    }
+    auto [result, view] = device.createImageViewUnique({
+        .image = vk::Image(water_color),
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    });
+    if (result != vk::Result::eSuccess) {
+        water_color.Destroy();
+        return false;
+    }
+    water_color_view = std::move(view);
+    water_color_width = width;
+    water_color_height = height;
+    return true;
+}
+
+vk::ImageView RtBounce::WaterColorAttachment(VideoCore::ImageId picture_id, bool eligible,
+                                             u32 width, u32 height) {
+    if (!water_color_batch.target) {
+        return {};
+    }
+    // A draw without a matching tint output makes the entire batch use packed colour.
+    if (!eligible || problem || !recorded || !late.valid || picture_id != water_color_batch.target ||
+        water_color_batch.frame != frame_index || !width || !height ||
+        width != recorded_width || height != recorded_height) {
+        water_color_batch = {};
+        return {};
+    }
+    if (!water_color_batch.wrote && !ReserveWaterColor(width, height)) {
+        water_color_batch = {};
+        return {};
+    }
+    water_color_batch.wrote = true;
+    return water_color_view.get();
+}
+
+void RtBounce::PrepareWaterColorDraw() {
+    // Keep adjacent draws in one render pass. A new pass must see prior writes, including
+    // when a pixel capture separated two draws on the same surface.
+    scheduler.EndRendering();
+    const bool reused = water_color_layout == vk::ImageLayout::eGeneral;
+    const vk::ImageMemoryBarrier2 to_draw{
+        .srcStageMask = reused ? vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                    vk::PipelineStageFlagBits2::eComputeShader
+                               : vk::PipelineStageFlags2{},
+        .srcAccessMask = reused ? vk::AccessFlagBits2::eColorAttachmentWrite |
+                                     vk::AccessFlagBits2::eShaderSampledRead
+                                : vk::AccessFlags2{},
+        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                         vk::AccessFlagBits2::eColorAttachmentWrite,
+        .oldLayout = water_color_layout,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vk::Image(water_color),
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    scheduler.CommandBuffer().pipelineBarrier2(
+        {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_draw});
+    water_color_layout = vk::ImageLayout::eGeneral;
+}
+#endif
+
 void RtBounce::CopyWaterShoreline(VideoCore::ImageId picture_id, bool after_layer_copied) {
     water_shoreline_copy = nullptr;
     water_shoreline_target = {};
     const auto& settings = BbSettings::Get();
+#ifndef BB_PT_PUBLIC
+    water_color_batch = {};
+    if (settings.rt_water_full_color && picture_id && !problem && recorded && late.valid &&
+        water_surface_pipeline && water_albedo) {
+        water_color_batch = {.target = picture_id, .frame = frame_index};
+    }
+#endif
     if (!WaterViewBlendsShoreline(std::clamp(settings.rt_water_debug.load(), 0, 6)) ||
         problem || !recorded || !late.valid || !water_surface_pipeline || !water_albedo ||
         !picture_id) {
@@ -8901,6 +9131,9 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                                  const Dlss::Resource& albedo_guide) {
     const auto* shoreline_copy = std::exchange(water_shoreline_copy, nullptr);
     const auto shoreline_target = std::exchange(water_shoreline_target, VideoCore::ImageId{});
+#ifndef BB_PT_PUBLIC
+    const auto tint_batch = std::exchange(water_color_batch, WaterColorBatch{});
+#endif
     if (problem || !recorded || !late.valid || !picture_id || !water_surface_pipeline) {
         NoteWaterUnshaded(problem             ? "RT problem"
                           : !recorded         ? "no Record this frame (or the capture ran first)"
@@ -8954,7 +9187,17 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                            shoreline_copy->width == picture_at.width &&
                            shoreline_copy->height == picture_at.height;
     LatePass pass;
+#ifndef BB_PT_PUBLIC
+    const bool use_water_color = tint_batch.wrote && tint_batch.target == picture_id &&
+                                 tint_batch.frame == frame_index && water_color_view &&
+                                 water_color_width == picture_at.width &&
+                                 water_color_height == picture_at.height;
+    const s32 water_color_flag = use_water_color ? 8 : 0;
+    BeginLatePass(pass, 7, 1);
+#else
+    constexpr s32 water_color_flag = 0;
     BeginLatePass(pass, 6, 1);
+#endif
     BindLateBuffer(pass, 42, {CombineFogTable(), 0, VK_WHOLE_SIZE});
     // Bindings 78 and 77: the picture before and after the layer's draws. Without them the
     // albedo copy stands in and is never read.
@@ -8984,6 +9227,17 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                            .descriptorCount = 1,
                            .descriptorType = vk::DescriptorType::eSampledImage,
                            .pImageInfo = &pass.image_infos.back()});
+#ifndef BB_PT_PUBLIC
+    // The shoreline's sampled view provides a valid placeholder when the tint is unused.
+    pass.image_infos.push_back(use_water_color ? vk::DescriptorImageInfo{
+                                                    .imageView = *water_color_view,
+                                                    .imageLayout = vk::ImageLayout::eGeneral}
+                                               : pass.image_infos.back());
+    pass.writes.push_back({.dstBinding = 85,
+                           .descriptorCount = 1,
+                           .descriptorType = vk::DescriptorType::eSampledImage,
+                           .pImageInfo = &pass.image_infos.back()});
+#endif
     BindLateImage(pass, 41, picture_id, vk::Format::eR16G16B16A16Sfloat,
                   vk::ImageAspectFlagBits::eColor, true);
     // Binding 76: the diffuse albedo guide. Without one the picture stands in, untouched.
@@ -9015,6 +9269,23 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_write});
     }
+#ifndef BB_PT_PUBLIC
+    if (use_water_color) {
+        const vk::ImageMemoryBarrier2 to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vk::Image(water_color),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+    }
+#endif
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *water_surface_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *water_surface_pipeline_layout,
                                 0, pass.writes);
@@ -9022,11 +9293,18 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                         .mirror_opaque = water_view,
                         .water_reflectivity = RtTuning::WaterReflectivity,
                         .water_guides = (water_guides ? 1 : 0) | (layer ? 2 : 0) |
-                                        (shoreline ? 4 : 0),
+                                        (shoreline ? 4 : 0) | water_color_flag,
                         .water_layer_light = RtTuning::WaterLayerLight};
     cmdbuf.pushConstants(*water_surface_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(push), &push);
     cmdbuf.dispatch((recorded_width + 7) / 8, (recorded_height + 7) / 8, 1);
+#ifndef BB_PT_PUBLIC
+    if (use_water_color && !water_color_logged) {
+        std::printf("RT water: full-precision tint consumed (%ux%u)\n", recorded_width,
+                    recorded_height);
+        water_color_logged = true;
+    }
+#endif
     // The picture is drawn over and read by the game's later passes.
     const vk::MemoryBarrier2 written{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -10584,6 +10862,8 @@ void RtBounce::WriteWindowLights(FrameData& frame, const Options& options) {
             beam.rows[3] = float(light.entry);
             beam.rows[7] = shine.reach;
             beam.rows[11] = spread;
+            // Mesh beams have no rectangle height, so this slot can carry their side override.
+            beam.rows[15] = shine.force_direction ? 1.0f : 0.0f;
             beam.away = away(light.min, light.max, direction, shine.reach, spread);
             beams.push_back(beam);
             shine.heading += 360.0f / float(shine.sides);

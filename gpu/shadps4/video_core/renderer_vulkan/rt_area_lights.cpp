@@ -331,6 +331,7 @@ void RtAreaLights::Requests(int picked) {
         light.panel = s.rt_light_panel != 0;
         light.beam = s.rt_light_panel == 2;
         light.spread = s.rt_light_spread;
+        light.beam_tilt = s.rt_light_beam_tilt;
         light.width = s.rt_light_width;
         light.height = s.rt_light_height;
         light.facing = PlacedFacing((action & 16) != 0);
@@ -398,6 +399,7 @@ void RtAreaLights::Requests(int picked) {
             light->panel = s.rt_light_panel != 0;
             light->beam = s.rt_light_panel == 2;
             light->spread = s.rt_light_spread;
+            light->beam_tilt = s.rt_light_beam_tilt;
             light->width = s.rt_light_width;
             light->height = s.rt_light_height;
             light->facing = {s.rt_light_facing[0], s.rt_light_facing[1], s.rt_light_facing[2]};
@@ -465,6 +467,7 @@ void RtAreaLights::Publish(int picked) {
         s.rt_probe_pin_distant = selected->distant ? 1 : 0;
         s.rt_probe_pin_panel = selected->beam ? 2 : selected->panel ? 1 : 0;
         s.rt_probe_pin_spread = selected->spread;
+        s.rt_probe_pin_beam_tilt = selected->beam_tilt;
         s.rt_probe_pin_width = selected->width;
         s.rt_probe_pin_height = selected->height;
         s.rt_probe_pin_turn = selected->turn;

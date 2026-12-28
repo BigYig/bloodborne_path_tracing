@@ -49,11 +49,12 @@ RtMeshMarks::MarkMap OlderFile() {
 void TestOlderFile() {
     auto marks = OlderFile();
     assert(marks.size() == 6);
-    // A placed mesh states every value, a missing one at its default; a model states what is
-    // written.
+    // A legacy placement states the old fields, with missing ones at their defaults.
+    const u32 legacy_window_fields = RtMeshMarks::ValuesOfKind(RtMeshMarks::TintedWindow) &
+                                     ~Bit(ShineForceDirection);
     const auto& wall = marks.at(Wall);
     assert(wall.bits == (RtMeshMarks::TintedWindow | RtMeshMarks::Foliage));
-    assert(wall.stated == RtMeshMarks::ValuesOfKind(RtMeshMarks::TintedWindow));
+    assert(wall.stated == legacy_window_fields);
     assert(wall.values[MarkWindowLight] == 2.85f && wall.values[ShineOn] == 0.0f);
     assert(marks.at(Candle).values[MarkPointG] == MarkDefaults[MarkPointG]);
     assert(marks.at(Candle).stated == RtMeshMarks::ValuesOfKind(RtMeshMarks::PointLight));
@@ -68,7 +69,9 @@ void TestOlderFile() {
     assert(marks.at(Candle).stated ==
            (Bit(MarkPointReach) | Bit(MarkPointR) | Bit(MarkPointG) | Bit(MarkPointB)));
     // The models keep all of theirs.
-    assert(marks.at(WindowModel).stated == RtMeshMarks::ValuesOfKind(RtMeshMarks::TintedWindow));
+    assert(marks.at(WindowModel).stated == legacy_window_fields);
+    assert(RtMeshMarks::Resolve(marks, nullptr, WindowModel, Window).values[ShineForceDirection] ==
+           0.0f);
 }
 
 void TestWrittenAndReadBack() {
@@ -303,6 +306,67 @@ void TestResolve() {
     assert(mark.values[ShineOn] == MarkDefaults[ShineOn]);
 }
 
+void TestForceBeamDirection() {
+    using M = RtMeshMarks;
+    M::MarkMap shared;
+    M::ScopedMarks scoped;
+    const M::Scope day{2500, 0};
+    const std::string beam = "tinted-window 1.00 0.50 shine 1 4 30 1 1 1 90 20 3 2 ";
+    const std::string direction_only = "tinted-window - - shine - - - - - - - - - - ";
+    const auto read = [&](const std::string& line) {
+        return M::ReadScopedMark(line.c_str(), false, shared, scoped);
+    };
+    assert(read(beam + "force-direction 1 " + WindowModel));
+    assert(read(std::string("tinted-window - - shine - - - - - - 45 - - - ") + Window));
+    assert(read("area 2500 time 0 " + direction_only + "force-direction 0 " + Window));
+    assert(read(std::string("point-light 3 4 1 0.5 0.25 ") + Window));
+
+    // A scoped placement can turn off the shared model setting and keep its other values.
+    const auto inherited = M::Resolve(shared, nullptr, WindowModel, Window);
+    const auto local = M::Resolve(shared, &scoped.at(day), WindowModel, Window);
+    assert(shared.at(Window).stated == (Bit(ShineHeading) | M::PointValues));
+    assert(scoped.at(day).at(Window).stated == Bit(ShineForceDirection));
+    assert(inherited.values[ShineForceDirection] == 1.0f);
+    assert(local.values[ShineForceDirection] == 0.0f);
+    auto values = inherited.values;
+    values[ShineForceDirection] = 0.0f;
+    assert(local.values == values);
+    assert(values[ShineSides] == 2.0f && values[ShineHeading] == 45.0f);
+    assert(values[MarkPointIntensity] == 3.0f);
+
+    const char* path = "rt_mesh_marks_direction_test.tmp";
+    auto* file = std::fopen(path, "w+");
+    assert(file != nullptr);
+    M::WriteMarks(file, shared, scoped);
+    std::rewind(file);
+    M::MarkMap shared_back;
+    M::ScopedMarks scoped_back;
+    char line[256];
+    while (std::fgets(line, sizeof(line), file)) {
+        if (line[0] != '#' && std::strncmp(line, "format ", 7) != 0) {
+            assert(M::ReadScopedMark(line, false, shared_back, scoped_back));
+        }
+    }
+    std::fclose(file);
+    std::remove(path);
+    assert(shared_back.at(WindowModel).stated == shared.at(WindowModel).stated);
+    assert(shared_back.at(Window).stated == shared.at(Window).stated);
+    auto& day_back = scoped_back.at(day);
+    assert(day_back.at(Window).stated == Bit(ShineForceDirection));
+    assert(M::Resolve(shared_back, nullptr, WindowModel, Window).values == inherited.values);
+    assert(M::Resolve(shared_back, &day_back, WindowModel, Window).values == values);
+
+    // Removing the placement exposes the shared model. A new edit states only this field.
+    assert(M::ChangeMark(shared_back, &day_back, WindowModel, Window, M::TintedWindow, false,
+                         false, values));
+    assert(day_back.empty());
+    assert(M::Resolve(shared_back, &day_back, WindowModel, Window).values == inherited.values);
+    assert(M::EditValues(shared_back, &day_back, WindowModel, Window, M::TintedWindow, false,
+                         values) == Bit(ShineForceDirection));
+    assert(day_back.at(Window).stated == Bit(ShineForceDirection));
+    assert(M::Resolve(shared_back, &day_back, WindowModel, Window).values == values);
+}
+
 void TestScopedEditing() {
     using M = RtMeshMarks;
     M::MarkMap shared;
@@ -390,6 +454,7 @@ int main() {
     TestState();
     TestScopedFile();
     TestResolve();
+    TestForceBeamDirection();
     TestScopedEditing();
     std::puts("rt mesh marks: ok");
     return 0;

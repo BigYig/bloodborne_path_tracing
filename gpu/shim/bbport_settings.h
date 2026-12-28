@@ -167,7 +167,8 @@ enum SpriteAction : int {
 inline constexpr int SpriteBurstsListed = 12;
 /// A mesh mark's values (RtMeshMarks), as Values::rt_mark_values holds them. Tinted window: its
 /// light and diffusion sliders, then its own light (RtMeshMarks::Shine): on, intensity, reach
-/// (m), colour, the beam's heading, downward tilt and spread (degrees), sides (1, 2 or 4).
+/// (m), colour, the beam's heading, downward tilt and spread (degrees), sides (1, 2 or 4),
+/// and whether to force its direction.
 /// Point light: intensity, reach (m), colour. Cloth: the light it lets through and its sheen.
 enum MarkValue : int {
     MarkWindowLight,
@@ -182,6 +183,7 @@ enum MarkValue : int {
     ShineTilt,
     ShineSpread,
     ShineSides,
+    ShineForceDirection,
     MarkPointIntensity,
     MarkPointReach,
     MarkPointR,
@@ -194,7 +196,7 @@ enum MarkValue : int {
 /// Defaults for values a mark does not state (a point light's colour is RtMeshMarks::CandleTint).
 inline constexpr std::array<float, MarkValues> MarkDefaults{
     1.0f, 1.0f, 0.0f, 4.0f, 30.0f, 1.0f, 1.0f, 1.0f, 0.0f,
-    20.0f, 3.0f, 1.0f, 1.0f, 2.0f, 1.0f, 0.56f, 0.36f, 0.3f, 0.3f};
+    20.0f, 3.0f, 1.0f, 0.0f, 1.0f, 2.0f, 1.0f, 0.56f, 0.36f, 0.3f, 0.3f};
 /// Requests from the Game lamps menu on the selected lamp (bits of Values::rt_lamp_action).
 enum LampAction : int {
     LampActionLive = 1,   ///< apply the sliders to its edit (creating one if it has none)
@@ -407,19 +409,25 @@ struct Values {
         rt_probe_entry_shape{0};
     std::atomic<float> rt_probe_entry_size{0.0f}, rt_probe_entry_triangle{0.0f};
     std::atomic<int> rt_mark_kind{0}, rt_mark_scope{1}, rt_mark_action{0}, rt_mark_count{0};
+    // The menu chooses which layer to edit. The renderer publishes the layer and context
+    // for the displayed values, so requests for an earlier selection can be discarded.
+    std::atomic<bool> rt_mark_local{false}, rt_probe_entry_local{false};
+    std::atomic<int> rt_mark_area{0}, rt_mark_time{-1}, rt_mark_request_stamp{-1};
+    std::atomic<int> rt_probe_entry_active_marks{0}, rt_probe_entry_local_models{0},
+        rt_probe_entry_local_placements{0};
     /// Temporarily reveal meshes marked Hide mesh so they can be picked and edited. Unsaved.
     std::atomic<bool> rt_show_hidden_meshes{false};
     /// Mark values, indexed by MarkValue. rt_mark_values: the menu's sliders (on an unmarked
     /// mesh, the next mark's); rt_mark_values_action puts them on the picked mesh's mark (bit 1
     /// live, bit 2 save the file; RtMeshMarks::Record). rt_probe_entry_values: the values the
     /// picked mesh's marks give it, for mesh rt_probe_entry_values_of at
-    /// rt_probe_entry_values_stamp, which changes when a mark is added or removed so the menu
-    /// reloads them. rt_probe_entry_own: a bit per value the mesh's own mark states (the rest
+    /// rt_probe_entry_values_stamp, which changes with the edit target so the menu reloads
+    /// them. rt_probe_entry_own: a bit per value the mesh's own mark states (the rest
     /// come from its model's); rt_probe_entry_model_marks: the kinds a mark on its model gives it.
     std::atomic<float> rt_mark_values[MarkValues]{1.0f, 1.0f, 0.0f, 4.0f,  30.0f, 1.0f,
                                                   1.0f, 1.0f, 0.0f, 20.0f, 3.0f,  1.0f,
-                                                  1.0f, 2.0f, 1.0f, 0.56f, 0.36f, 0.3f,
-                                                  0.3f};
+                                                  0.0f, 1.0f, 2.0f, 1.0f, 0.56f, 0.36f,
+                                                  0.3f, 0.3f};
     std::atomic<float> rt_probe_entry_values[MarkValues]{};
     std::atomic<int> rt_mark_values_action{0}, rt_probe_entry_values_of{-1},
         rt_probe_entry_values_stamp{0}, rt_probe_entry_own{0}, rt_probe_entry_model_marks{0};
@@ -479,6 +487,8 @@ struct Values {
     std::atomic<float> rt_light_turn{0.0f}, rt_probe_pin_turn{0.0f};
     /// A beam's spread (degrees, its half angle): the sliders' and the selected light's.
     std::atomic<float> rt_light_spread{1.0f}, rt_probe_pin_spread{1.0f};
+    /// A beam's aim in degrees down from the panel's facing.
+    std::atomic<float> rt_light_beam_tilt{0.0f}, rt_probe_pin_beam_tilt{0.0f};
     /// The placed light whose marker ("Show lamps") the last right-click landed on, or the
     /// one clicked in the menu's list (its menu id; -1: none). RtAreaLights selects it wherever
     /// it shines, since an offset light may float clear of every mesh. The overlay sets it on
@@ -879,6 +889,8 @@ struct Values {
 #ifndef BB_PT_PUBLIC
     // Compare stable rough reflection samples in the current session.
     std::atomic<bool> rt_debug_stable_reflections{true};
+    // Compare the diffuse bounce's floor search during the current session.
+    std::atomic<bool> rt_debug_reject_self_floor{false};
 #endif
     /// Marked glass (window and door panes, lamp cases) lets the sun's and lamps' shadow rays
     /// and AO through. Off: it blocks them like any surface.
@@ -940,6 +952,10 @@ struct Values {
     /// BB_RT_WATER_DEBUG, not saved): 0 shaded, 1 the reflection alone, 2 the bottom alone
     /// (magenta: no bottom hit), 3 the normal, 4 Fresnel (red) and transmission (green).
     std::atomic<int> rt_water_debug{0};
+#ifndef BB_PT_PUBLIC
+    // Keep each water pixel's color intact for a live comparison with the packed color.
+    std::atomic<bool> rt_water_full_color{false};
+#endif
     /// The menu's "Restart lighting": clears the light caches once (read and reset by the
     /// renderer; not saved). The same happens by itself after a loading screen.
     std::atomic<bool> rt_path_restart{false};

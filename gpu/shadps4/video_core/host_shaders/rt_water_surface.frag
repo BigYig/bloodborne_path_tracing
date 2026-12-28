@@ -176,6 +176,9 @@ layout(location = 7) pervertexEXT in vec4 fs_in_attr4_p[3];
 layout(location = 8) pervertexEXT in vec4 fs_in_attr5_p[3];
 layout(location = 9) pervertexEXT in vec4 fs_in_attr6_p[3];
 layout(location = 0) out vec4 frag_color0;
+#ifdef WATER_PRECISE_COLOR
+layout(location = 1) out vec4 water_color;
+#endif
 
 void main()
 {
@@ -1291,12 +1294,15 @@ void main()
     // Restore the slow-fading water's optical weight where the depth gap is large enough.
     // Project the gap onto world Y to keep shallow water at the bank from gaining weight.
     float water_weight = _2661;
-    if (_2444 == 0.2 && _2445 == 0.0 && _2488 == 1.0 &&
-        _2658 > 0.0 && !isinf(_2658)) {
+    if (_2444 == 0.2 && _2445 == 0.0 && _2488 == 1.0 && _2658 > 0.0 && !isinf(_2658)) {
         const float vertical_gap = _2658 * abs(_1647);
         if (vertical_gap > 0.0 && !isinf(vertical_gap)) {
             water_weight = max(water_weight, smoothstep(0.10, 0.20, vertical_gap));
         }
     }
     frag_color0 = vec4(ripple.x, ripple.z, -_561, step_of + round(water_weight * 63.0) / 64.0);
+#ifdef WATER_PRECISE_COLOR
+    // Keep the packed fallback alongside the full color for the live comparison.
+    water_color = vec4(max(own, vec3(0.0)), 1.0);
+#endif
 }

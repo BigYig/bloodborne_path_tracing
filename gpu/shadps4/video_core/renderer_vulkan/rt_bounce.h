@@ -414,6 +414,7 @@ public:
         bool reflect_only = false; ///< debug: the picture shows the reflections alone
         bool stable_reflections = true; ///< filter resolved rough reflections across frames
         bool reflect_origins = false; ///< reconstruct ordinary reflection starts
+        bool reject_self_floor = false; ///< debug: skip the camera's triangle in the floor search
         bool precise_ray_origins = false; ///< reconstruct the first diffuse bounce's start
         /// Scales the metals' reflections (rt_material.glsl Metalness), 0-1.
         float reflect_metal = 1.0f;
@@ -656,6 +657,11 @@ public:
     /// (RtRrGuides::PatchWater); the water's colour then joins the floor's albedo there and
     /// SpecularHitDistance becomes the water's. With a null image both stay the floor's.
     void ShadeWaterSurface(VideoCore::ImageId picture, const Dlss::Resource& albedo_guide);
+#ifndef BB_PT_PUBLIC
+    vk::ImageView WaterColorAttachment(VideoCore::ImageId picture, bool eligible,
+                                       u32 width, u32 height);
+    void PrepareWaterColorDraw();
+#endif
     /// Keeps the picture as it is before, or after, the game's layer draws under the water
     /// (WaterLayerShader), for ShadeWaterSurface later in the frame.
     bool CopyWaterLayer(VideoCore::ImageId picture, bool after);
@@ -726,7 +732,7 @@ public:
         std::array<float, 4> sky_shape;  ///< Options::sky_horizon, sky_overhead, sun_brightness, 0
         /// Four vec4 per window light: its box's centre and its cache entry; the box's half
         /// extents and the light's reach (0: no light); the beam's direction and the tangent
-        /// of its spread; its colour, 0. A placed beam: its rectangle's centre, -1; its
+        /// of its spread; its colour and force-direction flag. A placed beam uses its centre, -1,
         /// half-width axis (m), the reach; the beam, the spread; its colour, its half height.
         std::array<float, 16 * MaxWindowLights> window_lights;
         /// Rectangle normal and its dot product with the beam direction, zero for other beams.
@@ -1799,6 +1805,19 @@ private:
     WaterLayerCopy water_shoreline;
     const WaterLayerCopy* water_shoreline_copy = nullptr;
     VideoCore::ImageId water_shoreline_target{};
+#ifndef BB_PT_PUBLIC
+    struct WaterColorBatch {
+        VideoCore::ImageId target{};
+        u32 frame = 0;
+        bool wrote = false;
+    } water_color_batch;
+    VideoCore::UniqueImage water_color;
+    vk::UniqueImageView water_color_view;
+    u32 water_color_width = 0, water_color_height = 0;
+    vk::ImageLayout water_color_layout = vk::ImageLayout::eUndefined;
+    bool water_color_logged = false;
+    bool ReserveWaterColor(u32 width, u32 height);
+#endif
     bool water_surface_logged = false; ///< whether the picture fit, as last logged
     u64 water_surface_frames = 0;      ///< frames the water surface was shaded
     u32 water_unshaded_logs = 0;       ///< NoteWaterUnshaded's lines so far (capped)
@@ -1921,10 +1940,22 @@ private:
     std::unique_ptr<RtBuffer> path_probe; ///< rt_bounce.comp PathProbe (binding 40)
     u32 path_probe_frame = 0;             ///< its frame word last reported
     std::array<u32, 20> path_probe_ends{}; ///< its indirect counters (words 64-83) last reported
+    std::array<u32, 20> path_probe_sky{}; ///< its sky counters (words 228-247) last reported
+    std::array<u32, 3> path_probe_first_contact{}; ///< its floor counters (words 417-419)
+#ifndef BB_PT_PUBLIC
+    std::array<u32, 4> path_probe_precise{}; ///< its precise origin counters (52-54, 57)
+    u32 path_precise_origins_change = 0; ///< zero-based first frame with the current setting
+#endif
     /// PathProbe's window light counters as last reported: per light, the rays that reached
     /// the box and those that came through, then the frame count.
     std::array<u32, 2 * MaxWindowLights + 1> path_probe_windows{};
     std::array<u32, 12> reflect_probe_last{}; ///< the reflection probe's counters (log)
+    bool reflect_origins = false;
+#ifndef BB_PT_PUBLIC
+    // Reports crossing the switch cannot compare origins until older GPU work finishes.
+    u64 reflect_origins_transition_tick = 0;
+    u32 reflect_origins_probe_last = 0; ///< material word 3, exact matches at the probe
+#endif
     std::array<u32, 20> reflect_filter_last{}; ///< its filter's counters (material[164-183])
     u32 glass_probe_last = 0; ///< the glass probe's counter (log)
     // The sky map (docs/RT_SHADOWS.md, "The reflected sky"): its pass, buffers (cleared on first
@@ -1983,7 +2014,8 @@ private:
     void ReportPathTiming();
     /// BB_RT_PATH_TEST: parts of TRACE PATH left out on every pixel (cost tests).
     u32 path_test = 0;
-    bool reflect_origins = false;
+    bool path_reject_self_floor = false;
+    u32 path_reject_self_floor_change = 0; ///< zero-based first frame with the current setting
     bool path_precise_origins = false;
     /// BB_RT_PATH_VARIANT=1/2: the trace pass with the bounce / the direct light compiled out.
     vk::UniquePipeline path_variant_pipeline;

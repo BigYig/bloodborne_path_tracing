@@ -262,6 +262,27 @@ int main() {
                "restore water and Very fine fog independently");
     }
 
+#ifndef BB_PT_PUBLIC
+    Expect(!Values{}.rt_water_full_color, "full-precision water color defaults off");
+    std::ofstream(path) << "rt_quality=custom\nrt_water=0\nrt_reflect=1\nrt_fog=1\n";
+    Load();
+    v.rt_water_full_color = true;
+    Expect(!v.rt_water && v.rt_reflect && v.rt_fog,
+           "water color comparison leaves water, reflections and fog alone");
+    Save();
+    {
+        std::ifstream in(path);
+        const std::string ini{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        Expect(ini.find("rt_water_full_color") == std::string::npos,
+               "water color comparison is not saved");
+    }
+    Load();
+    Expect(v.rt_water_full_color, "reloading settings keeps the live water color comparison");
+    v.rt_water_full_color = false;
+    Expect(!v.rt_water && v.rt_reflect && v.rt_fog,
+           "water, reflections and fog preferences survive the comparison");
+#endif
+
     auto check_fog = [&](const char* ini, int level, const char* check) {
         std::ofstream(path) << ini;
         Load();

@@ -48,6 +48,7 @@ RtMeshMarks::Shine ShineOf(const RtMeshMarks::ValueArray& values) {
     shine.tilt = values[ShineTilt];
     shine.spread = values[ShineSpread];
     shine.sides = int(values[ShineSides]);
+    shine.force_direction = values[ShineForceDirection] > 0.5f;
     return shine;
 }
 
@@ -446,52 +447,92 @@ bool RtMeshMarks::UpdateScope() {
 u32 RtMeshMarks::EditSelection() {
     auto& s = BbSettings::Get();
     const int picked = s.rt_probe_entry;
-    const std::string model = picked >= 0 ? ModelKey(u32(picked)) : std::string{};
-    const std::string placement = picked >= 0 ? PlacementKey(u32(picked)) : std::string{};
+    const auto entries = cache.Entries();
+    const bool valid = picked >= 0 && size_t(picked) < entries.size() && !entries[picked].evicted;
+    const u64 serial = valid ? entries[picked].serial : ~0ull;
+    const bool local = s.rt_mark_local;
+    const bool switched = edit_local != local || edit_entry != picked || edit_serial != serial ||
+                          generation != cache.Generation();
+    if (switched) {
+        edit_local = local;
+        edit_entry = picked;
+        edit_serial = serial;
+        ++values_stamp;
+    }
+    const std::string model = valid ? ModelKey(u32(picked)) : std::string{};
+    const std::string placement = valid ? PlacementKey(u32(picked)) : std::string{};
     const int action = s.rt_mark_action.exchange(0);
     const int edit = s.rt_mark_values_action.exchange(0);
+    const bool editable = valid && (!local || (scope.first && scope.second >= 0));
     u32 changed = 0;
-    if ((action || (edit & 1)) && !model.empty() && !placement.empty()) {
-        const u32 bit = Kinds[size_t(std::clamp(int(s.rt_mark_kind), 0, int(Kinds.size()) - 1))].bit;
+    // Discard stale requests after travelling or changing the picked mesh. A completed
+    // part of a drag still belongs to its original scope and is saved below.
+    if ((action || (edit & 1)) && editable && s.rt_mark_request_stamp == values_stamp) {
+        const auto& kind = Kinds[size_t(std::clamp(int(s.rt_mark_kind), 0, int(Kinds.size()) - 1))];
         const bool every = s.rt_mark_scope != 0;
         ValueArray sent;
         for (u32 v = 0; v < Values; ++v) {
             sent[v] = s.rt_mark_values[v];
         }
-        const size_t before = marks.size();
+        if (local && !active) {
+            active = &scoped[scope];
+        }
+        MarkMap* target = local ? active : nullptr;
+        const size_t before = target ? target->size() : marks.size();
         if (action) {
-            if (ChangeMark(marks, nullptr, model, placement, bit, every, action == 1, sent)) {
+            if (ChangeMark(marks, target, model, placement, kind.bit, every, action == 1, sent)) {
                 dirty = true;
                 indexed = false;
                 ++values_stamp;
                 pending_save = true;
+                std::printf("RT marks: mesh %d (%s) %s %s, area %u time %d\n", picked,
+                            (every ? model : placement).c_str(), action == 1 ? "marked" : "unmarked",
+                            kind.name, local ? scope.first : 0u, local ? scope.second : -1);
             }
         } else {
-            changed = EditValues(marks, nullptr, model, placement, bit, every, sent);
+            changed = EditValues(marks, target, model, placement, kind.bit, every, sent);
             dirty |= (changed & (WindowSliders | ClothValues)) != 0;
             pending_save |= changed != 0;
         }
-        if (before != marks.size()) {
+        if (before != (target ? target->size() : marks.size())) {
             indexed = false;
             PublishCounts();
         }
     }
-    if (pending_save && (action || (edit & 2))) {
+    if (pending_save && (switched || action || (edit & 2))) {
         Save();
         pending_save = false;
         ++lighting_revision;
     }
 
-    const Mark shared = Resolve(marks, nullptr, model, placement);
-    s.rt_probe_entry_marks = int(shared.bits);
-    const u32 model_bits = Resolve(marks, nullptr, model, {}).bits;
-    s.rt_probe_entry_model_marks = int(model_bits & (TintedWindow | PointLight | Cloth));
-    const auto own = marks.find(placement);
-    s.rt_probe_entry_own = own != marks.end() ? int(own->second.stated) : 0;
-    for (u32 v = 0; v < Values; ++v) {
-        s.rt_probe_entry_values[v] = shared.values[v];
+    // The picked mesh always reports the effective kinds. Shared sliders must show
+    // the underlying values even when the local override is visible.
+    const Mark applied = Resolve(marks, active, model, placement);
+    const Mark shown = !local && active ? Resolve(marks, nullptr, model, placement) : applied;
+    const Mark shared_model = Resolve(marks, nullptr, model, {});
+    const Mark local_model = active ? Resolve(*active, nullptr, model, {}) : Mark{};
+    const auto placed = [&](const MarkMap& layer) {
+        const auto it = layer.find(placement);
+        return it != layer.end() ? it->second : Mark{};
+    };
+    const Mark specific = active ? placed(*active) : Mark{};
+    u32 own = placed(marks).stated;
+    if (local) {
+        own = (own & ~local_model.stated) | specific.stated;
     }
-    s.rt_probe_entry_values_of = picked;
+    s.rt_mark_area = int(scope.first);
+    s.rt_mark_time = scope.second;
+    s.rt_probe_entry_active_marks = int(applied.bits);
+    s.rt_probe_entry_local_models = int(local_model.bits);
+    s.rt_probe_entry_local_placements = int(specific.bits);
+    s.rt_probe_entry_local = local;
+    s.rt_probe_entry_marks = int(shown.bits);
+    s.rt_probe_entry_model_marks = int(shared_model.bits | (local ? local_model.bits : 0u));
+    s.rt_probe_entry_own = int(own);
+    for (u32 v = 0; v < Values; ++v) {
+        s.rt_probe_entry_values[v] = shown.values[v];
+    }
+    s.rt_probe_entry_values_of = valid ? picked : -1;
     s.rt_probe_entry_values_stamp = values_stamp;
     return changed;
 }

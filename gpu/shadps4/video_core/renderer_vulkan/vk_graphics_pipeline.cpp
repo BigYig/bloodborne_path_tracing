@@ -14,6 +14,10 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/host_shaders/rt_water_color_frag.h"
+#include "video_core/renderer_vulkan/rt_bounce.h"
+#endif
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_motion_parameters.h"
@@ -605,6 +609,72 @@ void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const Serializati
     }
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+
+#ifndef BB_PT_PUBLIC
+    if (game_fragment && fragment && fragment->pgm_hash == RtBounce::WaterShader) {
+        constexpr auto water_color_format = vk::Format::eR32G32B32A32Sfloat;
+        constexpr auto full_mask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                   vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+        constexpr auto water_color_features = vk::FormatFeatureFlagBits2::eColorAttachment |
+                                              vk::FormatFeatureFlagBits2::eSampledImage;
+        if (coarse || key.num_color_attachments != 1 || key.mrt_mask != 1 ||
+            color_formats[0] != vk::Format::eR16G16B16A16Sfloat ||
+            key.num_samples != 1 || key.color_samples[0] != 1 || key.depth_samples != 1 ||
+            attachments[0].blendEnable || key.write_masks[0] != full_mask ||
+            color_blending.logicOpEnable ||
+            !instance.IsFormatSupported(water_color_format, water_color_features)) {
+            return;
+        }
+
+        const auto color_code = std::span{RT_WATER_COLOR_FRAG};
+        auto [module_result, color_module] = device.createShaderModuleUnique({
+            .codeSize = color_code.size_bytes(),
+            .pCode = color_code.data(),
+        });
+        if (module_result != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "Full water color shader unavailable for {}: {}",
+                        debug_str, vk::to_string(module_result));
+            return;
+        }
+
+        // The full-color attachment has the same write state as the unblended packed target.
+        const std::array color_pair{color_formats[0], water_color_format};
+        const std::array sample_pair{vk::SampleCountFlagBits::e1, vk::SampleCountFlagBits::e1};
+        const std::array blend_pair{attachments[0], attachments[0]};
+        auto color_samples_ci = mixed_samples;
+        color_samples_ci.colorAttachmentCount = sample_pair.size();
+        color_samples_ci.pColorAttachmentSamples = sample_pair.data();
+        auto color_rendering_ci = pipeline_rendering_ci;
+        color_rendering_ci.pNext = pipeline_rendering_ci.pNext ? &color_samples_ci : nullptr;
+        color_rendering_ci.colorAttachmentCount = color_pair.size();
+        color_rendering_ci.pColorAttachmentFormats = color_pair.data();
+        auto color_blending_ci = color_blending;
+        color_blending_ci.attachmentCount = blend_pair.size();
+        color_blending_ci.pAttachments = blend_pair.data();
+
+        auto color_stages = shader_stages;
+        auto color_fragment = std::ranges::find(color_stages, vk::ShaderStageFlagBits::eFragment,
+                                                &vk::PipelineShaderStageCreateInfo::stage);
+        if (color_fragment == color_stages.end()) {
+            return;
+        }
+        color_fragment->module = *color_module;
+        auto color_info = pipeline_info;
+        color_info.pNext = &color_rendering_ci;
+        color_info.pStages = color_stages.data();
+        color_info.pColorBlendState = &color_blending_ci;
+
+        auto [color_result, color_pipeline] =
+            device.createGraphicsPipelineUnique(pipeline_cache, color_info);
+        if (color_result != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "Full water color pipeline unavailable for {}: {}",
+                        debug_str, vk::to_string(color_result));
+            return;
+        }
+        SetObjectName(device, *color_pipeline, "Graphics Pipeline (full water color) {}", debug_str);
+        water_color_pipeline = std::move(color_pipeline);
+    }
+#endif
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;
