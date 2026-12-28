@@ -91,14 +91,14 @@ RT_FLAG(PathTestRejectSelfFloor, 5) // Debug: skip the visible triangle in the f
 RT_FLAG(PathPreciseOrigins, 6) // start the first diffuse ray on its visible triangle
 RT_FLAG(PathTestReflectOrigins, 7) // start rough reflection rays on the visible triangle
 RT_FLAG(PathTestR2, 8) // spread first-bounce directions across frames
-#if defined(MANUAL_STATIC_FOLIAGE) || (defined(__cplusplus) && !defined(BB_PT_PUBLIC))
+#if defined(MANUAL_STATIC_FOLIAGE) || defined(__cplusplus)
 RT_FLAG(PathManualStaticFoliage, 9) // classify static foliage by mesh marks
 #endif
 #if defined(COMBINED_LAMP_CORE) || (defined(__cplusplus) && !defined(BB_PT_PUBLIC))
 RT_FLAG(PathCombinedLampCore, 10) // trace static and character lamp blockers together
 #endif
 
-#if defined(REFLECTION_TESTS) || (defined(__cplusplus) && !defined(BB_PT_PUBLIC))
+#if defined(REFLECTION_TESTS) || defined(__cplusplus)
 RT_FLAG(PathMarkedGlassOnly, 12)  // classify only marked glass and use projected coverage
 RT_FLAG(PathSelectiveOrigins, 13) // keep the ordinary bias on smooth interiors
 RT_FLAG(PathNoGlassPanes, 14)     // the current TLAS has no instance with the glass mask

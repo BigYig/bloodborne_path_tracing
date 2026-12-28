@@ -17,7 +17,6 @@ struct PostGrade {
     constexpr bool Active() const { return grade[0] > 0.0f; }
 };
 
-#ifndef BB_PT_PUBLIC
 inline constexpr const char* PostStyleNames[] = {
     "Original", "Realism", "Gothic", "Cinematic", "Moonlit"};
 inline constexpr const char* PostToneNames[] = {
@@ -58,6 +57,5 @@ constexpr PostGrade MakePostGrade(int style, int strength, int tone) {
     }
     return result;
 }
-#endif
 
 } // namespace BbSettings

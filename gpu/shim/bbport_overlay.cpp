@@ -343,8 +343,8 @@ void SetOpen(bool value) {
     }
 #ifndef BB_PT_PUBLIC
     BbMeshHighlight::Get().menu_open = value;
-    if (!value) BbSettings::Get().post.compare = false;
 #endif
+    if (!value) BbSettings::Get().post.compare = false;
     ImGui::GetIO().MouseDrawCursor = value;
     if (!value && dirty) {
         dirty = false;
@@ -1062,7 +1062,7 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
     using BbSettings::ActiveDenoiser;
     static constexpr const char* labels[] = {
         "Built-in", "DLSS Ray Reconstruction",
-#ifdef BB_NRD
+#if defined(BB_NRD) && !defined(BB_PT_PUBLIC)
         "NVIDIA NRD-SH (diffuse)",
 #endif
     };
@@ -1077,7 +1077,7 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
     }
     const int choice = s.rt_path_denoiser.load();
     const char* hint = "Uses built-in denoising automatically when DLSS Ray Reconstruction is unavailable.";
-#ifdef BB_NRD
+#if defined(BB_NRD) && !defined(BB_PT_PUBLIC)
     if (choice == 2) {
         hint = "Filters indirect diffuse lighting and uses the selected upscaler. "
                "Uses built-in denoising when NRD-SH is unavailable.";
@@ -1098,6 +1098,7 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
         ImGui::TextUnformatted("Active denoiser: DLSS Ray Reconstruction");
         break;
     case ActiveDenoiser::Nrd:
+#ifndef BB_PT_PUBLIC
 #ifdef BB_NRD
         if (s.rt_nrd_reflections_active) {
             ImGui::TextUnformatted("Active denoiser: NVIDIA NRD-SH (diffuse + reflections)");
@@ -1105,6 +1106,9 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
         }
 #endif
         ImGui::TextUnformatted("Active denoiser: NVIDIA NRD-SH (diffuse)");
+#else
+        ImGui::TextDisabled("Denoiser inactive");
+#endif
         break;
     case ActiveDenoiser::Unfiltered:
         ImGui::TextUnformatted("Last path-traced frame was unfiltered.");
@@ -1116,7 +1120,7 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
             ImGui::TextWrapped("%s", problem);
         }
     }
-#ifdef BB_NRD
+#if defined(BB_NRD) && !defined(BB_PT_PUBLIC)
     if (choice == 2) {
         bool reflections = s.rt_debug_nrd_reflections;
         if (ImGui::Checkbox("NRD opaque reflections (debug)", &reflections)) {
@@ -1153,7 +1157,6 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
 #endif
 }
 
-#ifndef BB_PT_PUBLIC
 void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
     using BbSettings::ActiveDenoiser;
     using BbSettings::LightSampling;
@@ -1161,10 +1164,14 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
     const int denoiser = s.rt_path_denoiser.load();
     const bool builtin = denoiser == 0;
     const bool ray_reconstruction = denoiser == 1;
-    const auto initial = s.rt_light_sampling.load();
     const auto regular = BbSettings::RegularLightSampling();
+#ifndef BB_PT_PUBLIC
+    const auto initial = s.rt_light_sampling.load();
     const bool experimental = initial != LightSampling::Standard &&
                               initial != LightSampling::Probabilistic;
+#else
+    constexpr bool experimental = false;
+#endif
     const char* sampling_problem = !ray_reconstruction
         ? "Select DLSS Ray Reconstruction to use Probabilistic light sampling."
         : !s.rt_reflect ? "Enable reflections to use Probabilistic light sampling." : nullptr;
@@ -1186,16 +1193,27 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
     if (sampling_problem) {
         ImGui::TextWrapped("%s", sampling_problem);
     }
+#ifndef BB_PT_PUBLIC
     if (experimental) {
         ImGui::TextDisabled("Debug sampling selected: %s", LightSamplingName(initial));
     }
     const auto requested = s.rt_light_sampling.load();
+#else
+    const auto requested = BbSettings::RegularLightSampling();
+#endif
     // The chosen mode survives fallback. Only show a mode as active after a filtered frame.
     const auto active = pt_active ? s.rt_active_denoiser.load() : ActiveDenoiser::Inactive;
     if (builtin) {
         ImGui::TextDisabled("Built-in denoising always uses Standard sampling.");
-    } else if (active == ActiveDenoiser::RayReconstruction || active == ActiveDenoiser::Nrd) {
-        const auto sampling = s.rt_active_light_sampling.load();
+    } else if (active == ActiveDenoiser::RayReconstruction
+#ifndef BB_PT_PUBLIC
+               || active == ActiveDenoiser::Nrd
+#endif
+    ) {
+        auto sampling = s.rt_active_light_sampling.load();
+#ifdef BB_PT_PUBLIC
+        if (sampling != LightSampling::Probabilistic) sampling = LightSampling::Standard;
+#endif
         ImGui::Text("Active light sampling: %s", LightSamplingName(sampling));
         if (sampling != requested &&
             (requested != LightSampling::Probabilistic || !sampling_problem)) {
@@ -1208,6 +1226,7 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
     }
 }
 
+#ifndef BB_PT_PUBLIC
 void DebugLightSamplingControls(BbSettings::Values& s) {
     using BbSettings::LightSampling;
     using BbSettings::LightSamplingName;
@@ -1346,21 +1365,6 @@ void PtQualityControls(BbSettings::Values& s) {
     }
     Hint("Sampling one lamp per pixel costs less. Sampling every lamp reduces noise where lights overlap.");
 
-#ifdef BB_PT_PUBLIC
-    // These controls work with path tracing even when reflections and volumetric fog are off.
-    ImGui::SeparatorText("Foliage");
-    Checkbox("RT foliage", s.rt_foliage);
-    Hint("Lets leaves, grass and other cut-out surfaces block rays according to their shape. "
-         "Turning it off makes rays pass through them.");
-    ImGui::BeginDisabled(!s.rt_foliage);
-    Checkbox("Light through leaves##pt", s.rt_leaf_light);
-    Hint("Lets some light shine through leaves and take on their colour.");
-    Checkbox("Solid leaves for bounced light##pt", s.rt_foliage_solid);
-    Hint("Treats leaves as solid for bounced light. This can improve performance and deepen "
-         "shade under trees.");
-    ImGui::EndDisabled();
-
-#else
     // These controls work with path tracing even when reflections and volumetric fog are off.
     ImGui::SeparatorText("Foliage");
     Checkbox("RT foliage", s.rt_foliage);
@@ -1389,12 +1393,6 @@ void PtQualityControls(BbSettings::Values& s) {
          "This can improve performance and make shade under plants darker.");
     ImGui::EndDisabled();
 
-#endif
-
-#ifdef BB_PT_PUBLIC
-    ExposureControls(s);
-#endif
-
     ImGui::BeginDisabled(!s.rt_reflect);
     ImGui::SeparatorText("Reflections");
     SliderInt("Reflection rays", s.rt_reflect_rays, 1, BbSettings::ReflectRaysMax);
@@ -1413,45 +1411,13 @@ void PtQualityControls(BbSettings::Values& s) {
     SliderInt("Reflection bounces", s.rt_reflect_bounces, 1, 4);
     Hint("Sets how many surfaces a reflection can follow through glass or between mirrors.");
 
-#ifndef BB_PT_PUBLIC
     Checkbox("Stabilize rough reflections", s.rt_stable_reflections);
     Hint("Smooths rough reflections across frames. With Probabilistic light sampling, "
          "it can cause bright flickering while moving.");
-#endif
     Checkbox("PT Water##pt", s.rt_water);
     Hint("Traces water reflections and refraction. Switching presets keeps your choice. "
          "Some water changes take full effect at the next game start.");
 
-#ifdef BB_PT_PUBLIC
-    ImGui::SeparatorText("Atmosphere");
-    Checkbox("Volumetric fog##pt", s.rt_fog);
-    Hint("Adds fog lit by lamps and the sky, including shadows and shafts of light.");
-    ImGui::BeginDisabled(!s.rt_fog);
-    Checkbox("Keep game's own fog##pt", s.rt_keep_game_fog);
-    Hint("Uses the game's fog at full strength and removes path-traced far haze while keeping "
-         "local mist. Turn it off to use the area's fog settings.");
-    static constexpr const char* fog_levels[BbSettings::FogQualityCount] = {
-        "Coarse (fast)", "Normal", "Fine", "Very fine (slow)", "Ultra (slowest)"};
-    const int fog_quality =
-        std::clamp(s.rt_fog_quality.load(), 0, BbSettings::FogQualityCount - 1);
-    if (ImGui::BeginCombo("Fog quality##pt", fog_levels[fog_quality])) {
-        for (int i = 0; i < BbSettings::FogQualityCount; ++i) {
-            const bool selected = i == fog_quality;
-            if (ImGui::Selectable(fog_levels[i], selected) && !selected) {
-                Store(s.rt_fog_quality, i, true);
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    Hint("Higher quality sharpens wisps and light shafts and uses more GPU time and memory. "
-         "At high resolutions, Ultra uses larger fog cells to stay within its memory limit.");
-    Checkbox("Reactive ground mist##pt", s.rt_reactive_mist);
-    Hint("Replaces marked mist sprites with ground fog. Turn this off to draw the original sprites.");
-    Checkbox("Fog physics##pt", s.rt_fog_physics);
-    Hint("Lets moving bodies and gunfire push fog aside and leave trails.");
-    ImGui::EndDisabled();
-#endif
     ImGui::EndDisabled();
 }
 
@@ -1637,9 +1603,6 @@ void UpscalingControls(BbSettings::Values& s) {
     } else {
         Hint("Native AA uses the upscaler for anti-aliasing. Other presets reduce scene resolution relative to the output. The HUD is drawn at output resolution. Preset changes apply on the next frame in a live session.");
     }
-#ifdef BB_PT_PUBLIC
-    SharpeningControls(s);
-#endif
     Checkbox("Subpixel jitter", s.jitter);
     Hint("The camera shifts by a fraction of a pixel each frame so the upscaler can recover detail across multiple frames. Without jitter, it only smooths using frame history.");
 
@@ -1726,10 +1689,8 @@ void PathTracingControls(BbSettings::Values& s) {
     // Allow these preferences to be set before the first path tracing restart.
     ImGui::BeginDisabled(!PathTracingRequested(s));
     ImGui::Indent();
-#ifndef BB_PT_PUBLIC
     // Keep the sampler in place when the selected denoiser expands its own controls.
     PtLightSamplingControl(s, PathTracingActive(s));
-#endif
     PtDenoiserControl(s, PathTracingActive(s));
     if (BbSettings::RrPriority()) {
         ImGui::TextWrapped("Ray Reconstruction turns on live resolution and turns off Sharp UI "
@@ -2055,6 +2016,8 @@ void FogAppearanceControls(BbSettings::Values& s) {
     ImGui::EndDisabled();
 }
 
+#endif
+
 void VolumetricFogControls(BbSettings::Values& s) {
     // PT presets own the original fog preferences. Optimization choices apply to every preset.
     ImGui::SeparatorText("Volumetric fog");
@@ -2121,6 +2084,7 @@ void VolumetricFogControls(BbSettings::Values& s) {
     ImGui::EndDisabled();
 }
 
+#ifndef BB_PT_PUBLIC
 bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
     const bool visible = ImGui::BeginChild("World Editor", content_size);
     if (visible) {
@@ -4476,17 +4440,11 @@ void RestartControls(BbSettings::Values& s) {
                          s.fps_mode != s.startup_fps_mode || s.frame_cap != s.startup_frame_cap ||
                          BbSettings::ResolutionNeedsRestart();
     if (restart) {
-#ifdef BB_PT_PUBLIC
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                           "Changes will apply after restarting the game");
-#endif
         if (ImGui::Button("Apply and restart")) {
             BbSettings::Save();
             runtime_restart();
         }
-#ifndef BB_PT_PUBLIC
         ImGui::SameLine();
-#endif
     }
 }
 
@@ -4532,7 +4490,6 @@ void OtherControls(BbSettings::Values& s) {
     }
 }
 
-#ifndef BB_PT_PUBLIC
 void PostProcessingControls(BbSettings::Values& s, bool& compare) {
     ImGui::SeparatorText("Color grading");
     const bool active = PathTracingActive(s);
@@ -4572,6 +4529,7 @@ void PostProcessingControls(BbSettings::Values& s, bool& compare) {
                            BbSettings::PostToneNames[tone]);
     }
     ImGui::BeginDisabled(!active);
+#ifndef BB_PT_PUBLIC
     if (style == 1 && tone == 0) {
         bool stronger = s.post.strong_realism;
         if (ImGui::Checkbox("Stronger Realism contrast (debug)", &stronger)) {
@@ -4581,11 +4539,12 @@ void PostProcessingControls(BbSettings::Values& s, bool& compare) {
         Hint("Separates light and dark midtones while protecting deep shadows and bright lamps. "
              "Leaves exposure, color balance and sharpening unchanged. Only for this session.");
     }
+#endif
     ImGui::Button("Hold for Original");
     compare = ImGui::IsItemActive() && !ImGui::GetIO().AppFocusLost;
     ImGui::SameLine();
     bool split = s.post.split;
-    if (ImGui::Checkbox("Split grade (debug)", &split)) {
+    if (ImGui::Checkbox("Split grade", &split)) {
         LogToggle("Split grade", split);
         s.post.split = split;
     }
@@ -4622,7 +4581,6 @@ void PostProcessingControls(BbSettings::Values& s, bool& compare) {
     Hint("Applies RCAS to the finished path-traced scene before the HUD. Set to 0 to disable.");
     ImGui::EndDisabled();
 }
-#endif
 
 void Menu() {
     auto& s = BbSettings::Get();
@@ -4630,11 +4588,7 @@ void Menu() {
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 40.0f * base_scale,
                                    viewport->WorkPos.y + 40.0f * base_scale),
                             ImGuiCond_Appearing);
-#ifdef BB_PT_PUBLIC
-    ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 0.0f), ImGuiCond_Appearing);
-#else
     ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 760.0f * base_scale), ImGuiCond_Appearing);
-#endif
     // A menu taller than the screen would leave its last row (Close) off screen: the window
     // stays within the screen (below its 40 px offset) and scrolls instead.
     ImGui::SetNextWindowSizeConstraints(
@@ -4644,24 +4598,18 @@ void Menu() {
     static const std::string title = "Bloodborne - Settings (" + MenuOpeners() + ")###settings";
     if (!ImGui::Begin(title.c_str(), &keep_open, ImGuiWindowFlags_NoCollapse)) {
 #ifndef BB_PT_PUBLIC
-        s.post.compare = false;
         CancelSunMark(s);
 #endif
+        s.post.compare = false;
         ImGui::End();
         if (!keep_open) SetOpen(false);
         return;
     }
     ImGui::Text("%s", FpsText().c_str());
 
-#ifdef BB_PT_PUBLIC
-    UpscalingControls(s);
-    PathTracingControls(s);
-    DisplayControls(s);
-    RestartControls(s);
-    OtherControls(s);
-    ImGui::Spacing();
-#else
+#ifndef BB_PT_PUBLIC
     bool world_editor_visible = false;
+#endif
     bool compare = false;
     if (ImGui::BeginTabBar("Settings tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
         // Scrolling a long section must leave the tab bar and shared actions in reach.
@@ -4696,6 +4644,7 @@ void Menu() {
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
+#ifndef BB_PT_PUBLIC
         if (ImGui::BeginTabItem("World Editor")) {
             world_editor_visible = WorldEditorTab(s, content_size);
             ImGui::EndTabItem();
@@ -4704,13 +4653,15 @@ void Menu() {
             DebugTab(s, content_size);
             ImGui::EndTabItem();
         }
+#endif
         ImGui::EndTabBar();
     }
+#ifndef BB_PT_PUBLIC
     // Leaving the editor restores the saved sun mark before scene input is handled.
     if (!world_editor_visible) CancelSunMark(s);
+#endif
     s.post.compare = keep_open && compare;
     RestartControls(s);
-#endif
     if (ImGui::Button("Close")) {
         keep_open = false;
     }
@@ -5781,13 +5732,11 @@ bool HandleEvent(const SDL_Event& event) {
     ImGuiIO& io = ImGui::GetIO();
     const bool is_open = menu_open;
     switch (event.type) {
-#ifndef BB_PT_PUBLIC
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         io.AddFocusEvent(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
         if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) BbSettings::Get().post.compare = false;
         return false;
-#endif
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;

@@ -27,7 +27,7 @@ if(WIN32 AND BB_PT_BUILD STREQUAL "dev" AND EXISTS "${BB_NRD_SDK}/Include/NRD.h"
     foreach(input IN ITEMS "${NRD_DXC}" "${BB_NRD_SDK}/Shaders/NRD.hlsli"
             "${BB_NRD_SDK}/Shaders/NRDConfig.hlsli" "${BB_NRD_SDK}/NRD.dll")
         if(NOT EXISTS "${input}")
-            message(FATAL_ERROR "Incomplete optional NRD SDK, missing ${input}")
+            message(FATAL_ERROR "Incomplete NRD SDK, missing ${input}")
         endif()
     endforeach()
     message(STATUS "NRD-SH enabled")
@@ -166,29 +166,29 @@ function(add_host_shader FILENAME SHADER_NAME)
         (("TRACE=1" IN_LIST DEFINES AND "PATH=1" IN_LIST DEFINES) OR "CACHE_UPDATE=1" IN_LIST DEFINES))
         list(APPEND DEFINES INDIRECT_LIGHTING=1)
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
+    if (FILENAME STREQUAL "rt_bounce.comp" AND
         "FOG_AIR=1" IN_LIST DEFINES)
         list(APPEND DEFINES FOG_AIR_ADAPTIVE=1)
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
+    if (FILENAME STREQUAL "rt_bounce.comp" AND
         ("FOG_AIR=1" IN_LIST DEFINES OR "FOG_FLOW=1" IN_LIST DEFINES OR
          "FOG_SHAPE=1" IN_LIST DEFINES))
         list(APPEND DEFINES FOG_DEVICE_COUNTERS=1)
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND SHADER_NAME STREQUAL "rt_bounce_cache_comp")
+    if (SHADER_NAME STREQUAL "rt_bounce_cache_comp")
         list(APPEND DEFINES CACHE_DEVICE_LIVE=1)
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND
-        (SHADER_NAME STREQUAL "rt_bounce_path_final_comp" OR
-         SHADER_NAME STREQUAL "rt_bounce_particle_volume_comp"))
+    if (SHADER_NAME STREQUAL "rt_bounce_path_final_comp" OR
+        SHADER_NAME STREQUAL "rt_bounce_particle_volume_comp")
         list(APPEND DEFINES SCENE_LIGHT_COUNTERS=1)
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND
-        (FILENAME STREQUAL "rt_bounce.comp" OR SHADER_NAME STREQUAL "rt_foliage_comp"))
+    if (FILENAME STREQUAL "rt_bounce.comp" OR SHADER_NAME STREQUAL "rt_foliage_comp")
         list(APPEND DEFINES MANUAL_STATIC_FOLIAGE=1)
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp")
-        list(APPEND DEFINES COMBINED_LAMP_CORE=1)
+    if (FILENAME STREQUAL "rt_bounce.comp")
+        if (BB_PT_BUILD STREQUAL "dev")
+            list(APPEND DEFINES COMBINED_LAMP_CORE=1)
+        endif()
         # Keep the ordinary frame layout for the dedicated fog, water and mirror passes.
         if ("REFLECT=1" IN_LIST DEFINES OR
             ("REFLECT_FINAL=1" IN_LIST DEFINES AND NOT SHADER_NAME MATCHES "_(fog|air|water|mirror)_") OR
@@ -197,7 +197,7 @@ function(add_host_shader FILENAME SHADER_NAME)
             list(APPEND DEFINES REFLECTION_TESTS=1)
         endif()
     endif()
-    if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
+    if (FILENAME STREQUAL "rt_bounce.comp" AND
         "FOG_INTEGRATE=1" IN_LIST DEFINES)
         list(APPEND DEFINES FOG_PARALLEL_FILTER=1)
     endif()
@@ -252,12 +252,8 @@ add_host_shader(rt_foliage.comp rt_foliage_highlight_comp HIGHLIGHT=1)
 add_host_shader(rt_alpha_copy.comp rt_alpha_copy_comp)
 add_host_shader(rt_albedo_copy.comp rt_albedo_copy_comp)
 add_host_shader(rt_fog_scale.comp rt_fog_scale_comp)
-if (BB_PT_BUILD STREQUAL "dev")
-    add_host_shader(rt_exposure.comp rt_exposure_comp POST_GRADE=1)
-    add_host_shader(taa_sharpen.comp taa_sharpen_post_comp POST_SHARPEN=1 LDR_OUTPUT=1)
-else()
-    add_host_shader(rt_exposure.comp rt_exposure_comp)
-endif()
+add_host_shader(rt_exposure.comp rt_exposure_comp POST_GRADE=1)
+add_host_shader(taa_sharpen.comp taa_sharpen_post_comp POST_SHARPEN=1 LDR_OUTPUT=1)
 add_host_shader(rt_bounce.comp rt_bounce_temporal_comp TEMPORAL=1)
 add_host_shader(rt_bounce.comp rt_bounce_blur_comp BLUR=1)
 add_host_shader(rt_bounce.comp rt_bounce_capture_comp CAPTURE=1)
@@ -276,12 +272,8 @@ if (BB_PT_BUILD STREQUAL "dev")
 else()
     add_host_shader(rt_bounce.comp rt_bounce_water_surface_comp REFLECT_FINAL=1 WATER_SURFACE=1)
 endif()
-if (BB_PT_BUILD STREQUAL "dev")
-    add_host_shader(rt_bounce.comp rt_bounce_fog_volume_comp
+add_host_shader(rt_bounce.comp rt_bounce_fog_volume_comp
         REFLECT_FINAL=1 FOG_VOLUME=1 FOG_NEAR_PAIRS=1)
-else()
-    add_host_shader(rt_bounce.comp rt_bounce_fog_volume_comp REFLECT_FINAL=1 FOG_VOLUME=1)
-endif()
 add_host_shader(rt_bounce.comp rt_bounce_fog_shade_comp REFLECT_FINAL=1 FOG_VOLUME=1 FOG_SHADE=1)
 add_host_shader(rt_bounce.comp rt_bounce_fog_air_comp REFLECT_FINAL=1 FOG_VOLUME=1 FOG_AIR=1)
 add_host_shader(rt_bounce.comp rt_bounce_fog_beams_comp REFLECT_FINAL=1 FOG_VOLUME=1 FOG_BEAMS=1)
@@ -297,8 +289,10 @@ add_host_shader(rt_bounce.comp rt_bounce_albedo_debug_comp ALBEDO_DEBUG=1)
 add_host_shader(rt_bounce.comp rt_bounce_pre_effects_comp PRE_EFFECTS=1)
 add_host_shader(rt_bounce.comp rt_bounce_particle_volume_comp PARTICLE_VOLUME=1)
 add_host_shader(rt_bounce.comp rt_bounce_path_comp TRACE=1 PATH=1 NO_PROBES=1)
-# Only the selected pixel needs to report where its bounce path reached the sky.
-add_host_shader(rt_bounce.comp rt_bounce_path_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1)
+if (BB_PT_BUILD STREQUAL "dev")
+    # Only the editor needs to trace a selected pixel.
+    add_host_shader(rt_bounce.comp rt_bounce_path_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1)
+endif()
 add_host_shader(rt_bounce.comp rt_bounce_path_timing_comp TRACE=1 PATH=1 PATH_TIMING=1)
 add_host_shader(rt_bounce.comp rt_bounce_path_span_comp TRACE=1 PATH=1 PATH_SPAN=1)
 add_host_shader(rt_bounce.comp rt_bounce_path_cost_comp TRACE=1 PATH=1 PATH_COST=1)
@@ -321,6 +315,10 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
+# The RR path and both reflection passes share the rough-cell proposal.
+add_host_shader(rt_bounce.comp rt_bounce_path_lobe_comp TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_comp REFLECT=1 RR_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_comp REFLECT_FINAL=1 RR_LOBE=1)
 if (BB_PT_BUILD STREQUAL "dev")
     # Keep the extra moon shadow query out of the normal trace pipeline.
     add_host_shader(rt_bounce.comp rt_bounce_path_solid_moon_comp TRACE=1 PATH=1 NO_PROBES=1 SOLID_MOON_FIRST=1)
@@ -334,11 +332,7 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_path_rr_adaptive_comp TRACE=1 PATH=1 NO_PROBES=1 RR_ADAPTIVE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_rr_adaptive_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_ADAPTIVE=1)
     add_host_shader(rt_bounce.comp rt_bounce_sampling_history_comp PATH=1 SAMPLING_HISTORY=1)
-    # The RR path and both reflection passes share the rough-cell proposal.
-    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_comp TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_comp REFLECT=1 RR_LOBE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_comp REFLECT_FINAL=1 RR_LOBE=1)
     # Both denoisers use the same first-hit reservoirs. Only NRD consumes the selected guide.
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1 RESTIR_GI=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1 RESTIR_GI=1)

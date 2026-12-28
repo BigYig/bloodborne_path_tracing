@@ -43,9 +43,7 @@ VK_DEFINE_HANDLE(VmaAllocation)
 
 namespace BbSettings {
 struct PostGrade;
-#ifndef BB_PT_PUBLIC
 enum class LightSampling;
-#endif
 }
 
 namespace VideoCore {
@@ -387,10 +385,8 @@ public:
         u64 cache_generation = 0;
         /// A mesh edit or a different set of active overrides changes cached lighting only.
         u64 mark_revision = 0;
-#ifndef BB_PT_PUBLIC
         // Null during a mark transition. Search the whole screen until the next TLAS build.
         const Rt::GlassCoverage* glass_coverage = nullptr;
-#endif
         /// The GI probe (`RT GI: probe` in the log): the menu's cursor over the frame, as a
         /// fraction of its size (negative: none).
         float probe_u = -1.0f, probe_v = -1.0f;
@@ -496,12 +492,10 @@ public:
             u32 quality = 4; ///< controls tile size and depth slice count
             bool reactive_mist = true; ///< marked mist can feed and be replaced by fog
             bool physics = true; ///< moving objects and impacts can disturb the fog
-#ifndef BB_PT_PUBLIC
             u32 physics_area = 32; ///< width in metres at a fixed 25 cm cell spacing
             bool slow_offscreen_light = false;
             bool pair_near_layers = false;
             bool parallel_filter = false;
-#endif
             [[nodiscard]] bool PhysicsActive() const {
                 return on && physics && RtTuning::FogFlow > 0.0f;
             }
@@ -668,9 +662,9 @@ public:
     bool Record(VideoCore::ImageId diffuse, VideoCore::ImageId albedo, VideoCore::ImageId depth,
                 const CameraMotion::View& view, vk::AccelerationStructureKHR tlas,
                 const Options& options);
-#ifndef BB_PT_PUBLIC
     [[nodiscard]] BbSettings::LightSampling SamplingUsed() const { return sampling_used; }
     bool ConsumeRrLobeTransition();
+#ifndef BB_PT_PUBLIC
 #ifdef BB_SHARC
     [[nodiscard]] bool SharcUsed() const { return sharc.active; }
     [[nodiscard]] const char* SharcProblem() const { return sharc.problem; }
@@ -874,14 +868,10 @@ private:
     // keeps a large sprite from teaching the mist map once per covered pixel.
     static constexpr u64 HintCellsOffset = FroxelMarksOffset + FroxelMarksBytes;
     static constexpr u64 HintCellsBytes = VolumeCount / 32 * sizeof(u32);
-#ifndef BB_PT_PUBLIC
     // Keep the mean light count and sum after the existing volume and hint fields.
     static constexpr u64 SceneLightCountersOffset = HintCellsOffset + HintCellsBytes;
     static constexpr u64 SceneLightCountersBytes = 2 * sizeof(u32);
     static constexpr u64 ParticleGridBytes = SceneLightCountersOffset + SceneLightCountersBytes;
-#else
-    static constexpr u64 ParticleGridBytes = HintCellsOffset + HintCellsBytes;
-#endif
     std::unique_ptr<RtBuffer> hint_readback;
     bool hint_cells_written = false;
     bool hint_read_pending = false;
@@ -1789,11 +1779,9 @@ private:
     std::array<u32, 3> fog_grid{}; ///< the froxel grid the buffers hold (tiles x, y, slices)
     u32 fog_half = 0;              ///< the half the last frame wrote
     bool fog_history_valid = false; ///< last frame's half holds this grid
-#ifndef BB_PT_PUBLIC
     bool fog_pairing_logged = false;
     u32 fog_logged_pairs = 0, fog_logged_layers = 0;
     float fog_logged_pair_distance = 0.0f;
-#endif
     bool fog_applied_frame = false; ///< ApplyFog ran this frame (at the scene copy, after the
                                     ///< sprites, so they read fog_ran_last_frame)
     bool fog_ran_last_frame = false; ///< hide_sprites hides the sprites only when set
@@ -1996,7 +1984,6 @@ private:
     /// rt_bounce.comp StatsFlowStirred, placed after the noise counts.
     static constexpr u32 StatsFlowStirred = StatsNoise + NoiseWords;
     static_assert(StatsFlowStirred < StatsWords);
-#ifndef BB_PT_PUBLIC
     // The GPU counts in the tail of the fog parameter buffer while the CPU reads the last batch.
     struct FogCounters {
         std::unique_ptr<RtBuffer> readback;
@@ -2011,7 +1998,6 @@ private:
     u32 BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, bool air, bool flow,
                          bool mist);
     void EndFogCounters(vk::CommandBuffer cmd);
-#endif
     /// Close hit counters (rt_bounce.comp StatsCloseListed, StatsCloseInPlace, StatsCloseApart):
     /// paths listed for PATH_CLOSE, paths that found the list full, and paths whose two
     /// results differ under `path_close_check`. They keep counting; summed over 600 frames.
@@ -2131,8 +2117,17 @@ private:
     u32 path_close_capacity = 0; ///< paths the list holds
     /// BB_RT_CLOSE_QUEUE=2: listed paths also continue in place, and PATH_CLOSE compares the two.
     bool path_close_check = false;
-#ifndef BB_PT_PUBLIC
+    // A failed optional pipeline leaves Standard usable.
+    struct SamplingPass {
+        vk::UniquePipeline pipeline;
+        bool failed{};
+        vk::Pipeline Get(vk::Device device, vk::PipelineLayout layout, std::span<const u32> code);
+    };
+    SamplingPass rr_lobe_trace, rr_lobe_reflect, rr_lobe_composite;
+    bool rr_lobe_active = false;
+    BbSettings::LightSampling sampling_used{};
     bool manual_static_foliage = false; ///< Last classification used for lighting history.
+#ifndef BB_PT_PUBLIC
 
     // Keep the last applied gains so reuse never mixes two lighting comparisons.
     struct IndirectLighting {
@@ -2143,16 +2138,8 @@ private:
         bool operator==(const IndirectLighting&) const = default;
     } indirect_lighting;
 
-    // Build the optional trace variants lazily. A failed optional pipeline leaves Standard usable.
-    struct SamplingPass {
-        vk::UniquePipeline pipeline;
-        bool failed{};
-        vk::Pipeline Get(vk::Device device, vk::PipelineLayout layout, std::span<const u32> code);
-    };
     std::array<SamplingPass, 2> r2_trace, rr_adaptive_trace;
-    std::array<SamplingPass, 2> rr_lobe_trace;
-    SamplingPass rr_lobe_reflect, rr_lobe_composite;
-    bool rr_lobe_active = false;
+    SamplingPass rr_lobe_probe_trace;
     std::array<SamplingPass, 2> restir_trace;
     SamplingPass rr_history_pass;
     SamplingPass solid_moon_trace;
@@ -2203,7 +2190,6 @@ private:
     };
     RestirHistory restir_history;
     bool restir_history_valid = false;
-    BbSettings::LightSampling sampling_used{};
     // Only consecutive raw frames may read the temporary directional history in path_filter.
     bool rr_history_valid = false;
     u32 rr_history_frame = 0;

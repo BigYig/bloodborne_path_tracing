@@ -90,9 +90,7 @@ public:
 
     /// Start of a frame (display pass): converts last frame's captures, follows area changes.
     void OnFrameStart();
-#ifndef BB_PT_PUBLIC
     void StaggerIndexChecks(bool enabled) { index_ranges.SetStaggered(enabled); }
-#endif
 
     struct DrawInfo {
         Rt::DrawKey key;

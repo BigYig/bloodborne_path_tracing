@@ -473,9 +473,7 @@ private:
     std::unique_ptr<RtRrGuides> rt_rr_guides;  // DLSS Ray Reconstruction's guides (path tracing)
     bool rt_rr_logged = false;                 // the last `RT RR:` state printed
     bool rt_path_recorded = false;             // path tracing ran this frame
-#ifndef BB_PT_PUBLIC
     bool rt_grade_recorded = false;            // exposure dispatch included a style
-#endif
     bool rt_rr_guides_recorded = false;        // this frame's guides are recorded (RtRrGuides)
     const char* rt_rr_frame_problem = nullptr;  // status for this frame's denoiser selection
     void UpdateMarkedGlass();

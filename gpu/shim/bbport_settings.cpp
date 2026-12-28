@@ -55,7 +55,9 @@ static_assert(std::size(PtProfiles) == static_cast<size_t>(PtQuality::Custom));
 static_assert(std::size(PtQualityNames) == std::size(PtProfiles) + 1);
 
 const char* RequestedDenoiserName(int choice) {
+#ifdef BB_NRD
     if (choice == 2) return "NRD-SH";
+#endif
     return choice == 1 ? "RR" : "Built-in";
 }
 
@@ -63,10 +65,8 @@ const char* RequestedDenoiserName(int choice) {
 // The game menu and the overlay can save on different threads.
 std::mutex pt_mutex;
 std::optional<PtQualityValues> custom_pt;
-#ifndef BB_PT_PUBLIC
 std::optional<LightSampling> saved_light_sampling;
 LightSampling default_light_sampling = LightSampling::Standard;
-#endif
 
 PtQualityValues ReadPtQuality(const Values& v) {
     return {v.rt_bounce_count, v.rt_reflect_rays, v.rt_reflect_bounces,
@@ -110,7 +110,6 @@ float Clamp(float v, float lo, float hi) {
     return std::clamp(v, lo, hi);
 }
 
-#ifndef BB_PT_PUBLIC
 // Read global fog preferences before checking for legacy quality settings.
 bool ReadFogPreferences(Values& v, std::string_view key, const std::string& value) {
     if (key == "rt_fog_physics_area") {
@@ -133,7 +132,6 @@ bool ReadFogPreferences(Values& v, std::string_view key, const std::string& valu
     }
     return true;
 }
-#endif
 
 /// The FPS overlay's readouts: key=0|1 each, in the order the menu lists them.
 struct Readout {
@@ -152,7 +150,6 @@ constexpr Readout Readouts[] = {
     {"counter_colors", &Values::counter_colors},
 };
 
-#ifndef BB_PT_PUBLIC
 // Keep the keys independent of menu labels and the quality preset migration for legacy rt_ keys.
 constexpr const char* PostStyles[] = {"original", "realism", "gothic", "cinematic", "moonlit"};
 constexpr const char* PostTones[] = {"preset", "unchanged", "neutral", "filmic", "high_contrast"};
@@ -185,15 +182,12 @@ void ReadPost(PostSettings& post, std::string_view key, std::string_view value) 
         }
     }
 }
-#endif
 
 void Set(Values& v, const std::string& key, const std::string& value) {
-#ifndef BB_PT_PUBLIC
     if (key.starts_with("post_")) {
         ReadPost(v.post, key, value);
         return;
     }
-#endif
     const float f = float(std::atof(value.c_str()));
     const int i = std::atoi(value.c_str());
     for (const Readout& readout : Readouts) {
@@ -250,10 +244,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.rt_shadows = i != 0;
     } else if (key == "rt_foliage") {
         v.rt_foliage = i != 0;
-#ifndef BB_PT_PUBLIC
     } else if (key == "rt_manual_static_foliage") {
         v.rt_manual_static_foliage = i != 0;
-#endif
     } else if (key == "rt_leaf_light") {
         v.rt_leaf_light = i != 0;
     } else if (key == "rt_foliage_solid") {
@@ -506,11 +498,14 @@ Values& Get() {
     return values;
 }
 
-#ifndef BB_PT_PUBLIC
 void SelectLightSampling(LightSampling mode) {
     std::scoped_lock lock{pt_mutex};
     if (mode == LightSampling::Standard || mode == LightSampling::Probabilistic) {
         saved_light_sampling = mode;
+#ifdef BB_PT_PUBLIC
+    } else {
+        return;
+#endif
     }
     Get().rt_light_sampling = mode;
 }
@@ -524,7 +519,6 @@ void RestoreRegularLightSampling() {
     std::scoped_lock lock{pt_mutex};
     Get().rt_light_sampling = saved_light_sampling.value_or(default_light_sampling);
 }
-#endif
 
 void SelectPtQuality(PtQuality quality) {
     std::scoped_lock lock{pt_mutex};
@@ -567,21 +561,17 @@ void Load() {
     // Start from the old defaults so partial legacy files retain their original behavior.
     static const Values defaults;
     ApplyPtQuality(v, ReadPtQuality(defaults));
-#ifndef BB_PT_PUBLIC
     v.rt_fog_physics_area = defaults.rt_fog_physics_area.load();
     v.rt_fog_slow_offscreen = defaults.rt_fog_slow_offscreen.load();
     v.rt_fog_pair_near_layers = defaults.rt_fog_pair_near_layers.load();
     v.rt_fog_parallel_filter = defaults.rt_fog_parallel_filter.load();
     v.rt_manual_static_foliage = defaults.rt_manual_static_foliage.load();
-#endif
     v.rt_precise_ray_origins = defaults.rt_precise_ray_origins.load();
     v.rt_precise_reflection_origins = defaults.rt_precise_reflection_origins.load();
     v.rt_path_denoiser = defaults.rt_path_denoiser.load();
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
-#ifndef BB_PT_PUBLIC
     v.rt_active_light_sampling = LightSampling::Standard;
     v.rt_stable_reflections = defaults.rt_stable_reflections.load();
-#endif
     v.rt_rr_problem = nullptr;
     v.rt_nrd_problem = nullptr;
 #ifndef BB_PT_PUBLIC
@@ -604,7 +594,6 @@ void Load() {
     v.rt_nrd_reflections_active = false;
 #endif
     v.rt_keep_game_fog = defaults.rt_keep_game_fog.load();
-#ifndef BB_PT_PUBLIC
     v.post.style = v.post.tone = 0;
     v.post.compare = false;
     v.post.split = false;
@@ -613,11 +602,8 @@ void Load() {
     v.post.sharpness = 0;
     v.post.sharpened = false;
     for (auto& strength : v.post.strength) strength = 100;
-#endif
     std::optional<PtQuality> quality;
-#ifndef BB_PT_PUBLIC
     std::optional<LightSampling> light_sampling;
-#endif
     bool has_rt_settings = false;
     bool has_custom_values = false;
     bool has_fog_quality = false;
@@ -637,7 +623,6 @@ void Load() {
                 quality = ParsePtQuality(value);
                 continue;
             }
-#ifndef BB_PT_PUBLIC
             if (key == "rt_light_sampling") {
                 if (value == "standard") light_sampling = LightSampling::Standard;
                 if (value == "probabilistic") light_sampling = LightSampling::Probabilistic;
@@ -654,7 +639,6 @@ void Load() {
             if (ReadFogPreferences(v, key, value)) continue;
             // Session-only switches from older files must not select the Custom preset.
             if (key.starts_with("rt_debug_")) continue;
-#endif
             // An explicit fog level takes precedence regardless of INI order.
             if (key == "rt_high_res_fog" && has_fog_quality) continue;
             has_fog_quality |= key == "rt_fog_quality";
@@ -774,7 +758,6 @@ void Load() {
             Set(v, key, value);
         }
     }
-#ifndef BB_PT_PUBLIC
     // Keep the default tied to the final startup denoiser selection.
     const auto default_sampling = v.rt_path_denoiser == 1 ? LightSampling::Probabilistic
                                                           : LightSampling::Standard;
@@ -784,7 +767,6 @@ void Load() {
         default_light_sampling = default_sampling;
         v.rt_light_sampling = light_sampling.value_or(default_light_sampling);
     }
-#endif
     // Direct engine launches retain the explicit A/B overrides. Launcher starts refresh
     // their derived environment from this file in run.py, including after an overlay restart.
     const char* shared = std::getenv("BB_SHARED_GRAPHICS_CONFIG");
@@ -1132,7 +1114,6 @@ void Save() {
                  int(saved_pt.foliage.rt_foliage_solid), int(saved_pt.rt_half_bounce),
                  int(saved_pt.rt_extra_indirect), int(saved_pt.rt_extra_rough),
                  saved_pt.rt_fog_quality);
-#ifndef BB_PT_PUBLIC
     std::fprintf(file, "rt_fog_physics_area=%d\nrt_fog_slow_offscreen=%d\n"
                        "rt_fog_pair_near_layers=%d\nrt_fog_parallel_filter=%d\n",
                  v.rt_fog_physics_area.load(), int(v.rt_fog_slow_offscreen.load()),
@@ -1149,7 +1130,6 @@ void Save() {
     for (size_t i = 1; i < std::size(PostStyles); ++i) {
         std::fprintf(file, "post_strength_%s=%d\n", PostStyles[i], v.post.strength[i].load());
     }
-#endif
     for (const Readout& readout : Readouts) {
         std::fprintf(file, "%s=%d\n", readout.key, int((v.*readout.member).load()));
     }
@@ -1399,9 +1379,7 @@ void BbPtLog::ReportFrame(unsigned area) {
         int bounces, upscaler, preset, requested, frame_gen;
         PtQuality quality;
         ActiveDenoiser active;
-#ifndef BB_PT_PUBLIC
         LightSampling sampling, active_sampling;
-#endif
 #ifdef BB_NRD
         bool nrd_reflections;
 #endif
@@ -1416,9 +1394,7 @@ void BbPtLog::ReportFrame(unsigned area) {
     const State now{area, v.rt_path && v.rt_shadows, v.rt_reflect, v.rt_water, v.rt_fog,
                     v.rt_bounce_count, v.upscaler, v.preset, requested, v.frame_gen,
                     v.rt_quality, v.rt_active_denoiser,
-#ifndef BB_PT_PUBLIC
                     v.rt_light_sampling, v.rt_active_light_sampling,
-#endif
 #ifdef BB_NRD
                     v.rt_nrd_reflections_active,
 #endif
@@ -1435,27 +1411,23 @@ void BbPtLog::ReportFrame(unsigned area) {
     case ActiveDenoiser::RayReconstruction: filter = "DLSS Ray Reconstruction"; break;
     case ActiveDenoiser::Unfiltered: filter = "unfiltered"; break;
     case ActiveDenoiser::Nrd:
-        filter = "NVIDIA NRD-SH (diffuse)";
 #ifdef BB_NRD
+        filter = "NVIDIA NRD-SH (diffuse)";
         if (now.nrd_reflections) filter = "NVIDIA NRD-SH (diffuse + reflections)";
 #endif
         break;
     }
     std::printf("PT state: area=%u enabled=%d quality=%s bounces=%d reflections=%d water=%d "
                 "fog=%d upscaler=%s preset=%s frame_gen=%s requested=%s active=%s"
-#ifndef BB_PT_PUBLIC
                 " sampling=%s active_sampling=%s"
-#endif
                 "%s%s\n",
                 now.area, now.enabled, PtQualityNames[static_cast<size_t>(now.quality)].data(),
                 now.bounces, now.reflections, now.water, now.fog, UpscalerName(now.upscaler),
                 PresetName(now.preset), FrameGenName(now.frame_gen), RequestedDenoiserName(now.requested),
                 filter,
-#ifndef BB_PT_PUBLIC
                 LightSamplingName(now.sampling),
                 now.enabled && (now.active == ActiveDenoiser::RayReconstruction ||
                                 now.active == ActiveDenoiser::Nrd)
                     ? LightSamplingName(now.active_sampling) : "inactive",
-#endif
                 now.problem ? " reason=" : "", now.problem ? now.problem : "");
 }

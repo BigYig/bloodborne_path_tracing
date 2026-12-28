@@ -1648,12 +1648,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                         camera_motion->Depth(), eye_on);
             }
         }
-#ifndef BB_PT_PUBLIC
         // Frames without a path record can also end the sampling mode.
         if (!rt_path_recorded && rt_bounce && rt_bounce->ConsumeRrLobeTransition()) {
             upscaler->ResetRayReconstructionHistory();
         }
-#endif
         if (upscaler->Enabled()) {
             upscaler->OnDisplayPass(cb_descs[0].first ? cb_descs[0].first : last_colour_target);
         }
@@ -1684,7 +1682,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction && rt_bounce &&
             rt_bounce->SharedSharcUsed();
 #endif
-#ifndef BB_PT_PUBLIC
         // If RR could not evaluate, the active denoiser already reports that fallback.
         const bool sampled = active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction ||
                              active_denoiser == BbSettings::ActiveDenoiser::Nrd;
@@ -1692,7 +1689,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                                 : BbSettings::LightSampling::Standard;
         settings.post.graded = rt_grade_recorded;
         rt_grade_recorded = false;
-#endif
         BbPtLog::ReportFrame(rt_cache->Map());
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (gbuffer_frame_extent[0] != 0) {
@@ -1728,13 +1724,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const RtCpuScope cpu{RtCpuProfile::CacheFrameStart};
             rt_cache->OnFrameStart();
         }
-#ifndef BB_PT_PUBLIC
         // A map change can replace the geometry cache. Set both schedules after that reset.
-        const bool stagger_indices =
-            rt_cache->Active() && settings.rt_path && settings.rt_debug_stagger_indices;
+        bool stagger_indices = rt_cache->Active() && settings.rt_path;
+#ifndef BB_PT_PUBLIC
+        stagger_indices = stagger_indices && settings.rt_debug_stagger_indices;
+#endif
         rt_cache->StaggerIndexChecks(stagger_indices);
         object_motion->StaggerIndexChecks(stagger_indices);
-#endif
         // A change of light set can keep the geometry cache. Refresh hidden meshes and
         // glass before building the scene and drawing the first frame in the new area.
         const bool scope_changed = rt_marks && rt_marks->UpdateScope();
@@ -2035,15 +2031,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 const float glare = s.rt_path && s.rt_glare ? RtTuning::Glare : 0.0f;
                 // Snapshot the look once so a live comparison cannot change it mid-pass.
                 const auto grade = BbSettings::SceneGrade(s, rt_path_recorded);
-#ifndef BB_PT_PUBLIC
                 upscaler->SetPostSharpness(BbSettings::PostSharpness(s, rt_path_recorded));
-#endif
                 if (eye || glare > 0.0f || grade.Active()) {
                     // A valid grade request can still miss the scene target or its storage view.
                     const bool applied = rt_bounce->ApplyExposure(rt_post_picture, glare, grade);
-#ifndef BB_PT_PUBLIC
                     rt_grade_recorded |= applied && grade.Active();
-#endif
                 }
                 rt_post_picture = {};
             }
@@ -2514,11 +2506,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                              : 0,
                      .cache_generation = rt_cache->Generation(),
                      .mark_revision = rt_marks ? rt_marks->LightingRevision() : 0,
-#ifndef BB_PT_PUBLIC
                      .glass_coverage = rt_accel->GlassCoveragePending()
                                            ? nullptr
                                            : &rt_accel->GlassCoverage(),
-#endif
                      .probe_u = settings.probe_u,
                      .probe_v = settings.probe_v,
                      .surface_table = rt_cache->SurfaceTable(),
@@ -2549,9 +2539,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .reflect_rays = u32(settings.rt_reflect_rays),
                      .extra_rough = settings.rt_extra_rough,
                      .reflect_only = settings.rt_reflect_only,
-#ifndef BB_PT_PUBLIC
                      .stable_reflections = settings.rt_stable_reflections,
-#endif
                      .reflect_origins = settings.rt_precise_reflection_origins.load(),
 #ifndef BB_PT_PUBLIC
                      .reject_self_floor = settings.rt_debug_reject_self_floor,
@@ -2585,14 +2573,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                        BbSettings::FogQualityCount - 1)),
                              .reactive_mist = reactive_mist,
                              .physics = settings.rt_fog_physics.load(std::memory_order_relaxed),
-#ifndef BB_PT_PUBLIC
                              .physics_area = u32(std::clamp(settings.rt_fog_physics_area.load(),
                                                            BbSettings::FogPhysicsMin,
                                                            BbSettings::FogPhysicsMax)),
                              .slow_offscreen_light = settings.rt_fog_slow_offscreen,
                              .pair_near_layers = settings.rt_fog_pair_near_layers,
                              .parallel_filter = settings.rt_fog_parallel_filter,
-#endif
                              .density = rt_fog[BbSettings::FogLook::Density],
                              .puff_density =
                                  reactive_mist ? rt_fog[BbSettings::FogLook::PuffDensity] : 0.0f,
@@ -2674,11 +2660,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      }(),
                      .window_lights = rt_marks ? rt_marks->WindowLights()
                                                : std::vector<RtMeshMarks::WindowLightAt>{}});
-#ifndef BB_PT_PUBLIC
                 if (rt_bounce->ConsumeRrLobeTransition()) {
                     upscaler->ResetRayReconstructionHistory();
                 }
-#endif
 #ifdef BB_SHARC
                 if (path_raw && rt_path_recorded &&
                     (rt_bounce->SharcUsed() != settings.rt_active_sharc.load() ||

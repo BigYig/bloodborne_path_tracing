@@ -6,9 +6,7 @@
 #include <cstdio>
 #include <memory>
 
-#ifndef BB_PT_PUBLIC
 #include "bbport_post.h"
-#endif
 #include "video_core/host_shaders/rt_exposure_comp.h"
 #include "video_core/renderer_vulkan/rt_buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -25,16 +23,10 @@ struct Params {
     std::array<float, 4> response{0.25f, 0.5f, 0.0f, 0.5f};
     std::array<float, 4> scene_info{};
     std::array<float, 4> local_options{1.0f, 0.0f, -1.0f, -1.0f};
-#ifndef BB_PT_PUBLIC
     std::array<float, 4> grade{};
     std::array<float, 4> tint{};
-#endif
 };
-#ifdef BB_PT_PUBLIC
-static_assert(sizeof(Params) == 96);
-#else
 static_assert(sizeof(Params) == 128);
-#endif
 
 // Test inputs use nonnegative normal binary16 values and zero.
 u16 Half(float value) {
@@ -482,7 +474,6 @@ int main() {
     const auto restarted = run(0.03f);
     check("re-enabling starts from a fresh measurement", restarted.state[5], key.state[5], 0.0f);
 
-#ifndef BB_PT_PUBLIC
     const auto grade_params = [](Params params, int style, int strength, int tone) {
         const auto grade = BbSettings::MakePostGrade(style, strength, tone);
         params.grade = grade.grade;
@@ -670,7 +661,6 @@ int main() {
         check("grading preserves the local exposure probe", graded_map.diagnostic[i],
               map.diagnostic[i], 0.0f);
     }
-#endif
 
     if (!CheckVk("wait for device idle", device.waitIdle(d))) {
         return 1;

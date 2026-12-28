@@ -157,19 +157,15 @@ public:
     [[nodiscard]] bool RayReconstructionEvaluated() const {
         return rr_evaluated;
     }
-#ifndef BB_PT_PUBLIC
     // Restart RR history when the lighting passes switch sampling or cache modes.
     void ResetRayReconstructionHistory() { reset = true; }
-#endif
     /// This frame's guides (RtRrGuides, alive until the upscale). With guides DLSS runs as Ray
     /// Reconstruction, with null as Super Resolution. Cleared after each upscale.
     void SetRayReconstructionGuides(const Dlss::Guides* guides) {
         rr_guides = guides;
     }
-#ifndef BB_PT_PUBLIC
     // Only the main path-traced scene can arm the late pass for the current frame.
     void SetPostSharpness(float strength) { post_strength = strength; }
-#endif
 
 private:
     /// bbport: views of guest images the upscaler reads, kept across frames: FSR 4 registers
@@ -377,7 +373,6 @@ private:
     vk::UniquePipeline taa_sharpen_ldr_pipeline;
     vk::UniquePipeline taa_sharpen_direct_pipeline;
     vk::UniquePipeline taa_sharpen_fused_pipeline;
-#ifndef BB_PT_PUBLIC
     void SharpenBeforeUi(VideoCore::ImageId native = {});
     vk::UniquePipeline post_sharpen_pipeline;
     VideoCore::UniqueImage post_copy;
@@ -385,7 +380,6 @@ private:
     float post_strength = 0.0f;
     bool sharpen_at_start = false;
     bool post_sharpened = false;
-#endif
     HostSharpenPath reported_sharpen_path = HostSharpenPath::Unknown;
     u32 reported_sharpen_width = 0, reported_sharpen_height = 0;
     VideoCore::UniqueImage direct_sharpen_image;

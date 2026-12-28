@@ -4,10 +4,8 @@
 #include "reference_taa_sharpen_direct_comp.h"
 #include "video_core/host_shaders/taa_sharpen_fused_comp.h"
 #include "video_core/host_shaders/taa_sharpen_direct_comp.h"
-#ifndef BB_PT_PUBLIC
 #include "video_core/host_shaders/taa_sharpen_post_comp.h"
 #include "video_core/renderer_vulkan/vk_post_sharpen.h"
-#endif
 #include "video_core/renderer_vulkan/vk_common.h"
 #include <algorithm>
 #include <array>
@@ -51,13 +49,10 @@ int main(int argc, char** argv) {
     std::vector<std::array<u32, 2>> sizes{
         {{1, 1}, {17, 11}, {2049, 7}, {1920, 1080}, {2560, 1440}, {3840, 2160}}};
     std::vector<u16> captured;
-#ifndef BB_PT_PUBLIC
     const bool post_only = argc == 2 && std::strcmp(argv[1], "--post-sharpen") == 0;
     if (post_only) {
         sizes = {{1, 1}, {17, 11}, {2049, 7}, {1920, 1080}, {2560, 1440}};
-    } else
-#endif
-    if (argc != 1) {
+    } else if (argc != 1) {
         Require(argc == 4, "Usage: fsr41-fused-output-test [<fp16.raw> <width> <height>]");
         const u32 width = ParseUnsigned(argv[2], 7680, "Invalid capture width");
         const u32 height = ParseUnsigned(argv[3], 4320, "Invalid capture height");
@@ -224,11 +219,9 @@ int main(int argc, char** argv) {
     };
     auto old_pipeline = make_pipeline(*old_shader), current_pipeline = make_pipeline(*current_shader);
     auto new_pipeline = make_pipeline(*new_shader);
-#ifndef BB_PT_PUBLIC
     auto post_shader = device.createShaderModuleUnique(
         {.codeSize = sizeof(TAA_SHARPEN_POST_COMP), .pCode = TAA_SHARPEN_POST_COMP}, nullptr, d).value;
     auto post_pipeline = make_pipeline(*post_shader);
-#endif
     const auto barrier = [&](vk::CommandBuffer cmd, vk::PipelineStageFlags2 src,
                              vk::AccessFlags2 sa, vk::PipelineStageFlags2 dst,
                              vk::AccessFlags2 da) {
@@ -298,7 +291,6 @@ int main(int argc, char** argv) {
                 .value;
         check(device.bindBufferMemory(*staging, *staging_memory, 0, d));
         void* mapped = device.mapMemory(*staging_memory, 0, bytes * 4, {}, d).value;
-#ifndef BB_PT_PUBLIC
         // Exercise the same RGBA8 copy, barriers and dispatch used just before the HUD.
         if (post_only) {
             const auto begin_commands = [&] {
@@ -382,7 +374,6 @@ int main(int argc, char** argv) {
             device.unmapMemory(*staging_memory, d);
             continue;
         }
-#endif
         for (u32 pattern = 0; pattern < (captured.empty() ? 3u : 1u); ++pattern) {
             auto* input = static_cast<u16*>(mapped);
             const std::array<u16, 12> sdr{0,      1,      0x3c00, 0x3bff, 0x3800, 0x3c01,
@@ -524,9 +515,7 @@ int main(int argc, char** argv) {
         device.unmapMemory(*staging_memory, d);
         staging.reset();
     }
-#ifndef BB_PT_PUBLIC
     if (post_only) return 0;
-#endif
     std::printf("PASS: %u cases, %llu RGBA8 components bit-identical; inputs unchanged\n", cases,
                 static_cast<unsigned long long>(total_components));
 }

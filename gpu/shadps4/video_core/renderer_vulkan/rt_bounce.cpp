@@ -30,12 +30,17 @@
 #include "video_core/host_shaders/rt_bounce_path_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_nobounce_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_nodirect_comp.h"
+#ifndef BB_PT_PUBLIC
 #include "video_core/host_shaders/rt_bounce_path_probe_comp.h"
+#endif
 #include "video_core/host_shaders/rt_bounce_path_span_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_timing_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_filter_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_final_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_temporal_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lobe_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_lobe_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_final_lobe_comp.h"
 #ifndef BB_PT_PUBLIC
 #ifdef BB_SHARC
 #include "video_core/host_shaders/rt_bounce_path_sharc_comp.h"
@@ -55,10 +60,7 @@
 #include "video_core/host_shaders/rt_sharc_shared_update_comp.h"
 #include "video_core/host_shaders/rt_sharc_shared_water_comp.h"
 #endif
-#include "video_core/host_shaders/rt_bounce_path_lobe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
-#include "video_core/host_shaders/rt_bounce_reflect_lobe_comp.h"
-#include "video_core/host_shaders/rt_bounce_reflect_final_lobe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_rr_adaptive_comp.h"
@@ -252,16 +254,10 @@ struct ExposurePush {
     std::array<float, 4> response; ///< brightening and dimming shares, recovery, knee
     std::array<float, 4> scene_info; ///< render width, height and camera jitter in render pixels
     std::array<float, 4> local_options; ///< strength, gain map, and output pixel for the probe
-#ifndef BB_PT_PUBLIC
     std::array<float, 4> grade{}, tint{};
-#endif
 };
-#ifdef BB_PT_PUBLIC
-static_assert(sizeof(ExposurePush) == 96);
-#else
 static_assert(offsetof(ExposurePush, grade) == 96 && offsetof(ExposurePush, tint) == 112 &&
               sizeof(ExposurePush) == 128);
-#endif
 constexpr u32 ExposureHistogramBytes = 256 * sizeof(u32);
 constexpr u32 ExposureLocalTile = 32;
 constexpr u32 ExposureLocalBins = 32;
@@ -357,7 +353,6 @@ constexpr std::array<u32, 3> FogFlowCells{128, 32, 128};
 constexpr float FogFlowCellSize = 0.25f;
 constexpr s32 FogFlowCellsBelow = 22;
 constexpr u64 FogFlowCellCount = u64(FogFlowCells[0]) * FogFlowCells[1] * FogFlowCells[2];
-#ifndef BB_PT_PUBLIC
 // Keep the allocation fixed and dispatch just the selected width. Four cells per metre keep
 // even the odd metre widths centred and preserve the grid's height and resolution.
 constexpr std::array<u32, 3> FogFlowGrid(u32 metres) {
@@ -367,7 +362,6 @@ constexpr std::array<u32, 3> FogFlowGrid(u32 metres) {
 static_assert(FogFlowCellSize * 4.0f == 1.0f && FogFlowGrid(32) == FogFlowCells);
 static_assert(FogFlowGrid(4)[0] == 64 && FogFlowGrid(16)[0] == 64 && FogFlowGrid(17)[0] == 68);
 static_assert(FogFlowGrid(20)[0] == 80 && FogFlowGrid(33) == FogFlowCells);
-#endif
 constexpr s32 FogFlowIterations = 12;
 static_assert(FogFlowIterations % 2 == 0);
 /// The flow's stages (PassPush::step[0]; FlowStage* in rt_bounce.comp).
@@ -445,7 +439,6 @@ static_assert(FogGridFor(1920, 1080, 3).size == std::array<u32, 3>{120, 68, 128}
 static_assert(FogGridFor(1920, 1080, 4).size == std::array<u32, 3>{160, 90, 128});
 static_assert(FogGridFor(3840, 2160, 4).size == std::array<u32, 3>{160, 90, 128});
 
-#ifndef BB_PT_PUBLIC
 u32 FogNearLayerPairs(u32 layers, float distance) {
     if (layers < 2 || !std::isfinite(distance)) {
         return 0;
@@ -460,7 +453,6 @@ u32 FogNearLayerPairs(u32 layers, float distance) {
     return u32(std::clamp(pairs, 0.0, double(layers / 2)));
 }
 
-#endif
 /// FogParams in rt_bounce.comp (binding 50).
 struct FogParams {
     std::array<float, 4> a, b, c;
@@ -926,9 +918,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     const std::array particle_volume_bindings = {
         Binding(43, Type::eStorageBuffer), Binding(44, Type::eStorageBuffer),
         Binding(45, Type::eStorageBuffer), Binding(46, Type::eStorageBuffer),
-#ifndef BB_PT_PUBLIC
         Binding(10, Type::eStorageBuffer), Binding(49, Type::eStorageBuffer),
-#endif
         Binding(51, Type::eStorageBuffer), Binding(52, Type::eStorageBuffer),
         Binding(53, Type::eStorageBuffer),
     };
@@ -996,9 +986,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
         Binding(29, Type::eStorageBuffer), Binding(30, Type::eCombinedImageSampler),
         Binding(33, Type::eStorageBuffer), Binding(34, Type::eCombinedImageSampler),
         Binding(35, Type::eStorageBuffer),
-#ifndef BB_PT_PUBLIC
         Binding(36, Type::eStorageBuffer),
-#endif
         Binding(31, Type::eStorageBuffer), Binding(39, Type::eStorageBuffer),
         Binding(72, Type::eStorageBuffer),
     };
@@ -1045,9 +1033,8 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     // The late layouts can exceed the device's push descriptor limit. Count every
     // binding in each layout because allocation reserves space even for unused bindings.
     const auto late_pool_sizes = [](
-        [[maybe_unused]] std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+        std::span<const vk::DescriptorSetLayoutBinding> bindings) {
         std::vector<vk::DescriptorPoolSize> sizes;
-#ifndef BB_PT_PUBLIC
         for (const auto& binding : bindings) {
             const auto size = std::ranges::find(sizes, binding.descriptorType,
                                                 &vk::DescriptorPoolSize::type);
@@ -1057,7 +1044,6 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
                 size->descriptorCount += binding.descriptorCount;
             }
         }
-#endif
         return sizes;
     };
     // The water surface alone takes Ray Reconstruction's diffuse albedo guide as binding 76.
@@ -1314,9 +1300,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
         Binding(7, Type::eStorageImage),  Binding(10, Type::eStorageBuffer),
         Binding(23, Type::eStorageImage), Binding(38, Type::eStorageBuffer),
         Binding(43, Type::eStorageBuffer), Binding(46, Type::eStorageBuffer),
-#ifndef BB_PT_PUBLIC
         Binding(49, Type::eStorageBuffer),
-#endif
     };
     build(path_final_bindings, sizeof(PassPush), RT_BOUNCE_PATH_FINAL_COMP, path_final_layout,
           path_final_pipeline_layout, path_final_pipeline);
@@ -1367,13 +1351,8 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     entry_albedo = RtBuffer::Create(instance, (GlassEntries + 1) * 16,
                                     vk::BufferUsageFlagBits::eTransferDst,
                                     RtBuffer::Memory::Device);
-#ifndef BB_PT_PUBLIC
     constexpr u32 reflect_count_words = ReflectCountStorageWords + ReflectSampleWords;
     constexpr vk::BufferUsageFlags material_usage = vk::BufferUsageFlagBits::eTransferDst;
-#else
-    constexpr u32 reflect_count_words = ReflectCountStorageWords;
-    constexpr vk::BufferUsageFlags material_usage{};
-#endif
     reflect_counts = RtBuffer::Create(instance, reflect_count_words * sizeof(u32),
                                       vk::BufferUsageFlagBits::eTransferDst |
                                           vk::BufferUsageFlagBits::eTransferSrc,
@@ -1389,11 +1368,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
         std::memset(path_probe->mapped, 0, PathProbeWords * sizeof(u32));
     }
     auto frame_bytes = sizeof(FrameData);
-#ifndef BB_PT_PUBLIC
     // The tile mask follows all lamp shapes, keeping the shared frame layout unchanged.
     static_assert(MaxLights == 256 && sizeof(Rt::GlassCoverage::Tiles) == 64);
     frame_bytes += sizeof(Rt::GlassCoverage::Tiles);
-#endif
     frame_buffer = RtBuffer::Create(instance, frame_bytes,
                                     vk::BufferUsageFlagBits::eTransferDst,
                                     RtBuffer::Memory::Device);
@@ -1472,9 +1449,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
-#ifndef BB_PT_PUBLIC
         || fog_counters.readback || material
-#endif
 #ifdef BB_NRD
         || nrd_pass || nrd_reflections
 #endif
@@ -1497,7 +1472,6 @@ RtBounce::~RtBounce() {
     }
 }
 
-#ifndef BB_PT_PUBLIC
 vk::Pipeline RtBounce::SamplingPass::Get(vk::Device device, vk::PipelineLayout layout,
                                          std::span<const u32> code) {
     if (failed) {
@@ -1526,7 +1500,6 @@ vk::Pipeline RtBounce::SamplingPass::Get(vk::Device device, vk::PipelineLayout l
     }
     return *pipeline;
 }
-#endif
 
 #ifdef BB_NRD
 void RtBounce::RetireNrdReflections() {
@@ -1610,7 +1583,6 @@ void RtBounce::RetireNrd() {
 }
 #endif
 
-#ifndef BB_PT_PUBLIC
 bool RtBounce::ConsumeRrLobeTransition() {
     const bool active = recorded && sampling_used == BbSettings::LightSampling::Probabilistic;
     const bool changed = active != std::exchange(rr_lobe_active, active);
@@ -1619,11 +1591,10 @@ bool RtBounce::ConsumeRrLobeTransition() {
     }
     return changed;
 }
-#endif
 
 void RtBounce::OnFrameStart() {
-#ifndef BB_PT_PUBLIC
     sampling_used = BbSettings::LightSampling::Standard;
+#ifndef BB_PT_PUBLIC
 #ifdef BB_SHARC
     sharc.active = false;
     sharc.problem = nullptr;
@@ -3743,7 +3714,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         gun_muzzles.clear();
         projectile_tracks.clear();
     }
-#ifndef BB_PT_PUBLIC
     // Paired samples share lighting and lamp visibility across layers. Drop their history
     // before any early return or particle lighting can reuse it at a different depth.
     if (options.fog.pair_near_layers != fog_options.pair_near_layers ||
@@ -3757,7 +3727,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         fog_flow_ran = false;
         fog_history_valid = false;
     }
-#endif
     // Cleared here and set again once FlagPathSpec is decided below.
     path_owns_lighting = false;
     // A fresh start (docs/RT_SHADOWS.md, "Frozen bright light after a load"): about 30 frames
@@ -5711,8 +5680,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     const bool camera_light_fits = bool(camera_classes[2]) == bool(path_camera_classes[2]);
     path_camera_classes = camera_classes;
-#ifndef BB_PT_PUBLIC
     const auto& settings = BbSettings::Get();
+#ifndef BB_PT_PUBLIC
     const bool use_marks = options.reflect && settings.rt_debug_marked_glass.load();
     const bool select_origins = (options.precise_ray_origins || precise_reflections) &&
                                 settings.rt_debug_selective_origins.load();
@@ -5727,18 +5696,24 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         std::printf("RT path: marked glass only %s, selective ray origins %s\n",
                     use_marks ? "on" : "off", select_origins ? "on" : "off");
     }
+#else
+    const bool use_marks = options.reflect;
+#endif
     const bool manual_foliage = path && settings.rt_manual_static_foliage.load();
     if (manual_static_foliage != manual_foliage) {
         // Leaf transmission changes both direct shadows and cached light. Drop the old
         // lighting on a mode change while preserving exposure and mist movement.
         manual_static_foliage = manual_foliage;
-        cache_filled = scene_valid = false;
-        path_history_valid = rr_history_valid = restir_history_valid = false;
+        cache_filled = scene_valid = path_history_valid = false;
+#ifndef BB_PT_PUBLIC
+        rr_history_valid = restir_history_valid = false;
+#endif
         reflect_history_valid = final_history_available = false;
         fog_history_valid = fog_air_ran = false;
         std::printf("RT path: static foliage classification %s\n",
                     manual_foliage ? "marks only" : "automatic");
     }
+#ifndef BB_PT_PUBLIC
     const IndirectLighting gains{
         .strength = std::clamp(settings.rt_debug_indirect_strength.load(), 0.0f, 3.0f),
         .brightness = std::clamp(settings.rt_debug_bounce_brightness.load(), 1.0f, 4.0f),
@@ -5805,18 +5780,20 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     if (reflect_origins) {
         frame.test |= PathTestReflectOrigins;
     }
-#ifndef BB_PT_PUBLIC
     using BbSettings::LightSampling;
+    const auto sampling = settings.rt_light_sampling.load();
+#ifndef BB_PT_PUBLIC
     if (select_origins) {
         frame.test |= PathSelectiveOrigins;
     }
+#endif
     if (use_marks) {
         frame.test |= PathMarkedGlassOnly;
         if (options.glass_coverage && !options.glass_coverage->MaskGlassInstances()) {
             frame.test |= PathNoGlassPanes;
         }
     }
-    const auto sampling = settings.rt_light_sampling.load();
+#ifndef BB_PT_PUBLIC
     const bool sample_r2 = sampling == LightSampling::R2;
     const bool adaptive = sampling == LightSampling::Adaptive;
     const bool restir = sampling == LightSampling::RestirGi;
@@ -5827,10 +5804,10 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     if (sample_r2) {
         frame.test |= PathTestR2;
     }
+#endif
     if (manual_static_foliage) {
         frame.test |= PathManualStaticFoliage;
     }
-#endif
 #ifdef BB_NRD
     const bool narrow = options.path_nrd && settings.rt_debug_nrd_narrow;
     const bool reset_nrd = !path_fits || missed_frame || fresh_start ||
@@ -5951,7 +5928,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         frame.scene_jitter = {scene_jitter[0], scene_jitter[1], 0.0f, 0.0f};
     }
     // The GI probe at the menu's cursor over the frame (as for RT AO); -1 when there is none.
+#ifdef BB_PT_PUBLIC
+    constexpr bool probing = false;
+#else
     const bool probing = options.probe_u >= 0.0f && options.probe_v >= 0.0f;
+#endif
     frame.scene_jitter[2] =
         probing ? float(std::min(u32(options.probe_u * width), width - 1)) : -1.0f;
     frame.scene_jitter[3] =
@@ -5972,9 +5953,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             // The entries due an update this frame (rt_bounce.comp CacheDue): the indirect
             // dispatch's header, then up to every slot.
             auto due_bytes = CacheDueBytes;
-#ifndef BB_PT_PUBLIC
             due_bytes += sizeof(u32); // one live count after the last possible slot
-#endif
             cache_due = RtBuffer::Create(instance, due_bytes,
                                          vk::BufferUsageFlagBits::eIndirectBuffer |
                                              vk::BufferUsageFlagBits::eTransferDst,
@@ -6529,7 +6508,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before_update});
-#ifndef BB_PT_PUBLIC
     const bool sampling_supported =
         !path_timing_pipeline && !path_span_pipeline && !path_variant_pipeline &&
         options.path_view != PathViewCost && !hang_probe && !(frame.test & PathTestNoBounce);
@@ -6543,24 +6521,32 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                          3 * vk::DeviceSize(width) * height);
     if (sampling == LightSampling::Probabilistic && path && options.path_raw && reflect &&
         path_spec && sampling_supported && valid_camera && !path_test && !path_close_check &&
-        path_filter[0] && path_filter[0]->size >= lobe_bytes &&
-        !settings.rt_debug_solid_moon && !settings.rt_debug_cutout_mask) {
+#ifndef BB_PT_PUBLIC
+        !settings.rt_debug_solid_moon && !settings.rt_debug_cutout_mask &&
+#endif
+        path_filter[0] && path_filter[0]->size >= lobe_bytes) {
         // Switch all three passes together so the reflection trace always gets this frame's
         // proposals and the composite always reads the matching hit distances.
-        const auto code = probing ? std::span<const u32>{RT_BOUNCE_PATH_LOBE_PROBE_COMP}
-                                  : std::span<const u32>{RT_BOUNCE_PATH_LOBE_COMP};
         lobe_reflect = rr_lobe_reflect.Get(device, *reflect_pipeline_layout,
                                           RT_BOUNCE_REFLECT_LOBE_COMP);
         lobe_composite = rr_lobe_composite.Get(device, *reflect_final_pipeline_layout,
                                               RT_BOUNCE_REFLECT_FINAL_LOBE_COMP);
         if (lobe_reflect && lobe_composite) {
-            lobe_trace = rr_lobe_trace[probing].Get(device, *path_pipeline_layout, code);
+#ifndef BB_PT_PUBLIC
+            if (probing) {
+                lobe_trace = rr_lobe_probe_trace.Get(device, *path_pipeline_layout,
+                                                    RT_BOUNCE_PATH_LOBE_PROBE_COMP);
+            } else
+#endif
+            {
+                lobe_trace = rr_lobe_trace.Get(device, *path_pipeline_layout,
+                                              RT_BOUNCE_PATH_LOBE_COMP);
+            }
         }
     }
     if (bool(lobe_trace) != rr_lobe_active) {
         reflect_history_valid = final_history_available = false;
     }
-#endif
 #ifdef BB_SHARC
     // Pick the backend once before any cache work. In shared mode binding 16 holds a
     // different layout until the whole allocation is cleared on return to the original.
@@ -6611,17 +6597,14 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #else
     constexpr bool shared_cache = false;
 #endif
-#ifndef BB_PT_PUBLIC
     // Offscreen cells can stay untouched for many frames. Restart their lighting after a
     // scene or cache change so that they cannot retain samples from the old lighting.
     if (options.fog.slow_offscreen_light &&
         (fresh_start || cache_clear || new_area || options.fog.area != fog_options.area)) {
         fog_air_ran = false;
     }
-#endif
     // The lights' shapes follow all MaxLights slots (`lamp_shape` after `lights[]`).
     cmdbuf.updateBuffer(frame_buffer->buffer, 0, FrameShapes + 48 * count, &frame);
-#ifndef BB_PT_PUBLIC
     if (use_marks) {
         // Reproject every frame, including camera turns and subpixel jitter.
         const auto tiles = options.glass_coverage
@@ -6630,7 +6613,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                : Rt::GlassCoverage::Full();
         cmdbuf.updateBuffer(frame_buffer->buffer, sizeof(FrameData), sizeof(tiles), tiles.data());
     }
-#endif
     // Albedo learned per mesh: a new area's entries start over.
     if (!entry_albedo_cleared || entry_albedo_generation != options.cache_generation) {
         cmdbuf.fillBuffer(entry_albedo->buffer, 0, VK_WHOLE_SIZE, 0);
@@ -6860,13 +6842,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             buffer_write(35, entry_albedo_info),
             buffer_write(58, cache_due_info),
         };
-#ifndef BB_PT_PUBLIC
         // The header reset barrier also orders the count clear before the scan.
         const bool count_live = frame.frame % 60 == 0;
         if (count_live) {
             cmdbuf.fillBuffer(cache_due->buffer, CacheDueBytes, sizeof(u32), 0);
         }
-#endif
         // The due list starts empty (the header: no workgroups, y and z 1, no entries).
         const std::array<u32, 4> due_header{0u, 1u, 1u, 0u};
         cmdbuf.updateBuffer(cache_due->buffer, 0, sizeof(due_header), due_header.data());
@@ -6880,13 +6860,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         // The scan over every slot drops entries and lists those due an update; the update
         // pass then runs over the list alone (a lane per slot would leave most lanes idle).
         dispatch(*cache_pipeline, *cache_pipeline_layout, writes, {}, 1024, CacheSlots / 1024);
-#ifndef BB_PT_PUBLIC
         if (count_live) {
             // The scan barrier makes the total visible. Publish once even if the indirect
             // update has no work, keeping the controller on its existing schedule.
             dispatch(*cache_pipeline, *cache_pipeline_layout, writes, {.step = {1, 0}}, 1, 1);
         }
-#endif
         const vk::MemoryBarrier2 due_listed{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -6920,6 +6898,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         const auto path_in = buffer_info(path_history[path_history_index]);
         const auto path_out = buffer_info(path_history[path_history_index ^ 1]);
         const std::array filter_info = {buffer_info(path_filter[0]), buffer_info(path_filter[1])};
+        if (lobe_trace) {
+            // The reflection passes share this frame's proposals and hit distances.
+            guided_trace = lobe_trace;
+            span_or_guide = filter_info[0];
+            sampling_used = LightSampling::Probabilistic;
+        }
 #ifndef BB_PT_PUBLIC
         const bool half = (frame.flags & FlagHalfBounce) != 0;
         const bool rr_history_fits =
@@ -6978,12 +6962,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 if (guided_trace) {
                     sampling_used = LightSampling::R2;
                 }
-            } else if (lobe_trace) {
-                // The reflection trace reads this frame's pixel proposals and writes
-                // reflection results for the composite in the same allocation.
-                guided_trace = lobe_trace;
-                span_or_guide = filter_info[0];
-                sampling_used = LightSampling::Probabilistic;
             } else if (adaptive && valid_camera) {
                 const auto code = probing
                     ? std::span<const u32>{RT_BOUNCE_PATH_RR_ADAPTIVE_PROBE_COMP}
@@ -7163,6 +7141,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 }
             }
 #endif
+#ifndef BB_PT_PUBLIC
             const bool probe_pass = probing || hang_probe;
             if (probe_pass && !path_probe_pipeline && !guided_trace) {
                 const auto module = CompileSPV(RT_BOUNCE_PATH_PROBE_COMP, device);
@@ -7176,6 +7155,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 device.destroyShaderModule(module);
                 std::printf("RT path: the trace pass with its probes built\n");
             }
+#endif
             if (path_span_pipeline) {
                 // The timeline's words of this frame start at 0 (the rest add up).
                 cmdbuf.fillBuffer(path_span->buffer, 0, 3 * sizeof(u32), 0u);
@@ -7261,7 +7241,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     : path_timing_pipeline            ? *path_timing_pipeline
                     : path_span_pipeline              ? *path_span_pipeline
                     : path_variant_pipeline           ? *path_variant_pipeline
+#ifndef BB_PT_PUBLIC
                     : probe_pass && path_probe_pipeline ? *path_probe_pipeline
+#endif
                                                         : *path_pipeline;
                 std::span<const vk::WriteDescriptorSet> trace_writes = writes;
 #ifndef BB_PT_PUBLIC
@@ -7463,12 +7445,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 const vk::MemoryBarrier2 reads_done{
                     .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
                                     vk::PipelineStageFlagBits2::eComputeShader,
-#ifndef BB_PT_PUBLIC
                     .srcAccessMask = vk::AccessFlagBits2::eShaderRead |
                                      vk::AccessFlagBits2::eShaderWrite,
-#else
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
-#endif
                     .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
                     .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 };
@@ -7784,10 +7762,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             const auto header_info = volume_info(0, HeaderBytes);
             const auto samples_info = volume_info(SamplesOffset, VolumeHalfBytes);
-#ifndef BB_PT_PUBLIC
             const auto scene_light_info =
                 volume_info(SceneLightCountersOffset, SceneLightCountersBytes);
-#endif
             const std::array writes = {
                 buffer_write(0, frame_info),
                 image_write(1, vk::DescriptorType::eSampledImage, depth_info),
@@ -7800,9 +7776,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 buffer_write(38, path_spec_info),
                 buffer_write(43, header_info),
                 buffer_write(46, samples_info),
-#ifndef BB_PT_PUBLIC
                 buffer_write(49, scene_light_info),
-#endif
             };
             // The path cost view passes as 0: the PATH_COST trace already wrote the cost as
             // the light.
@@ -7834,10 +7808,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     buffer_write(44, before_info),
                     buffer_write(45, after_info),
                     buffer_write(46, samples_info),
-#ifndef BB_PT_PUBLIC
                     buffer_write(10, stats_info),
                     buffer_write(49, scene_light_info),
-#endif
                     buffer_write(51, presence_before_info),
                     buffer_write(52, presence_after_info),
                     buffer_write(53, presence_samples_info),
@@ -7906,13 +7878,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         auto reflect_hit_info = buffer_info(reflect_hit);
         auto cell_trace = *reflect_pipeline;
         auto cell_composite = *reflect_final_pipeline;
-#ifndef BB_PT_PUBLIC
         if (lobe_trace) {
             cell_trace = lobe_reflect;
             cell_composite = lobe_composite;
             reflect_hit_info = buffer_info(path_filter[0]);
         }
-#endif
 #ifdef BB_SHARC
         if (shared_cache) {
             cell_trace = *sharc.cell.pipeline;
@@ -7962,9 +7932,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             buffer_write(33, alpha_info),
             image_write(34, vk::DescriptorType::eCombinedImageSampler, alpha_array_info),
             buffer_write(35, entry_albedo_info),
-#ifndef BB_PT_PUBLIC
                 buffer_write(36, reflect_counts_info),
-#endif
                 buffer_write(31, lamp_glow_info),
                 buffer_write(39, pane_cells_info),
                 buffer_write(72, reflect_hit_info),
@@ -7987,14 +7955,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 dispatch(cell_trace, *reflect_pipeline_layout, writes, push, half_width,
                          half_height);
             }
-#ifndef BB_PT_PUBLIC
             if (lobe_trace) {
                 const RtProfileScope part{"RT reflect: trace (pixels)"};
                 push.step[0] = 1;
                 dispatch(cell_trace, *reflect_pipeline_layout, writes, push,
                          (frame.flags & FlagHalfBounce) ? half_width : width, height);
             }
-#endif
         }
 #ifdef BB_NRD
         if (guided_reflections) {
@@ -8074,13 +8040,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             cmdbuf.pipelineBarrier2(
                 {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &spec_hit_begin});
-            vk::DeviceSize final_history_stride = 8;
-#ifndef BB_PT_PUBLIC
             // Probabilistic reflections store an extra word per pixel for history validation.
-            if (lobe_trace) {
-                final_history_stride = 12;
-            }
-#endif
+            const vk::DeviceSize final_history_stride = lobe_trace ? 12 : 8;
             const vk::DeviceSize final_history_bytes =
                 vk::DeviceSize(width) * height * final_history_stride;
             const bool final_history_fits = final_history_available && camera_fits &&
@@ -8285,7 +8246,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         // Publish cumulative branch and sampled ray totals from the device buffer for logging.
         {
             const vk::MemoryBarrier2 to_copy{
-#ifndef BB_PT_PUBLIC
                 .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
                                 vk::PipelineStageFlagBits2::eAllTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
@@ -8293,23 +8253,15 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
                 .dstAccessMask =
                     vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
-#else
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-#endif
             };
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_copy});
             cmdbuf.copyBuffer(reflect_counts->buffer, stats->buffer,
                               vk::BufferCopy{0, ReflectCountBase * sizeof(u32),
                                              ReflectCountWords * sizeof(u32)});
-#ifndef BB_PT_PUBLIC
             cmdbuf.copyBuffer(reflect_counts->buffer, material->buffer,
                               vk::BufferCopy{ReflectCountStorageWords * sizeof(u32),
                                              ReflectSampleBase * sizeof(u32),
                                              ReflectSampleWords * sizeof(u32)});
-#endif
             const vk::MemoryBarrier2 copied{
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eTransferRead |
@@ -10779,7 +10731,6 @@ void RtBounce::ReportFogProbe(const std::array<s32, 2>& pixel) {
     }
 }
 
-#ifndef BB_PT_PUBLIC
 // Return how many frames the newly available statistics cover. The GPU writes only the
 // reporting counters here. Probes and everything used to render the picture keep binding 10.
 u32 RtBounce::BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, bool air,
@@ -10854,7 +10805,6 @@ void RtBounce::EndFogCounters(vk::CommandBuffer cmd) {
     c.tick = scheduler.CurrentTick();
 }
 
-#endif
 void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const Options::Fog& fog = fog_options;
     if (problem || !recorded || !late.valid || !picture_id || !fog_volume_pipeline ||
@@ -10889,11 +10839,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const u32 tile = froxel_grid.tile;
     const std::array<u32, 3>& grid = froxel_grid.size;
     const float far_depth = std::max(fog.distance, FogNear * 4.0f);
-#ifndef BB_PT_PUBLIC
     const u32 near_layer_pairs = fog.pair_near_layers ? FogNearLayerPairs(grid[2], fog.distance) : 0;
-#else
-    constexpr u32 near_layer_pairs = 0;
-#endif
     const u64 froxels = u64(grid[0]) * grid[1] * grid[2];
     if (grid != fog_grid || !fog_froxels[0] || !fog_froxels[1] || !fog_ages[0] || !fog_ages[1] ||
         !fog_integrated || !fog_tiles || !fog_params || !fog_light) {
@@ -10914,7 +10860,6 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_tiles = RtBuffer::Create(instance, u64(grid[0]) * grid[1] * 16, {},
                                      RtBuffer::Memory::Device);
         if (!fog_params) {
-#ifndef BB_PT_PUBLIC
             // Reserve a separate counter range so the shader never needs a host-write fallback.
             const auto dst = vk::BufferUsageFlagBits::eTransferDst;
             fog_params = RtBuffer::Create(instance, FogCounterOffset + StatsWords * sizeof(u32),
@@ -10927,11 +10872,6 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                     std::printf("RT fog: counter readback unavailable, skipping reports\n");
                 }
             }
-#else
-            fog_params = RtBuffer::Create(instance, sizeof(FogParams) + MistLevelMapBytes,
-                                          vk::BufferUsageFlagBits::eTransferDst,
-                                          RtBuffer::Memory::Device);
-#endif
         }
         if (!fog_froxels[0] || !fog_froxels[1] || !fog_ages[0] || !fog_ages[1] ||
             !fog_integrated || !fog_tiles || !fog_params || !fog_light) {
@@ -11001,11 +10941,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     if (!fog_flow_pressure) {
         flow = 0.0f;
     }
-#ifndef BB_PT_PUBLIC
     const auto flow_cells = FogFlowGrid(fog.physics_area);
-#else
-    const auto& flow_cells = FogFlowCells;
-#endif
     const std::array<s32, 3> flow_cells_below{
         s32(flow_cells[0] / 2), FogFlowCellsBelow, s32(flow_cells[2] / 2)};
     // Fog a moving body swept away fills back in over this many seconds (by e).
@@ -11062,11 +10998,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     }
     const bool air = RtTuning::FogAirLight && fog_air_pipeline && fog_air && fog_air_state &&
                      fog_air_due;
-#ifndef BB_PT_PUBLIC
     const float offscreen_air_interval = fog.slow_offscreen_light ? float(FogAirEveryStable) : 0.0f;
-#else
-    constexpr float offscreen_air_interval = 0.0f;
-#endif
     std::array<s32, 4> air_first{}, air_before{};
     if (air) {
         bool overlaps = fog_air_ran && time - fog_air_time < FogAirForgetAfter;
@@ -11316,15 +11248,10 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                          vk::AccessFlagBits2::eShaderWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
-#ifndef BB_PT_PUBLIC
     const u32 sampled_frames = BeginFogCounters(cmdbuf, fog, air, flow > 0.0f, ground_mist);
     const u64 address = fog_params->address + FogCounterOffset;
     params.counter_address = {u32(address), u32(address >> 32)};
     auto* diagnostics = fog_counters.totals.data();
-#else
-    constexpr u32 sampled_frames = 1;
-    auto* diagnostics = static_cast<u32*>(stats->mapped);
-#endif
     cmdbuf.updateBuffer(fog_params->buffer, 0, sizeof(params), &params);
     if (level_map_changed) {
         cmdbuf.updateBuffer(fog_params->buffer, sizeof(params), MistLevelMapBytes,
@@ -11622,7 +11549,6 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     }
     {
         const RtProfileScope stage{"RT fog: integrate"};
-#ifndef BB_PT_PUBLIC
         if (fog.parallel_filter) {
             // Filter each depth layer in parallel, then read that light to integrate each column.
             const auto layout = *fog_integrate_pipeline_layout;
@@ -11640,7 +11566,6 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                                  sizeof(integrate_push), &integrate_push);
             cmdbuf.dispatch((grid[0] + 7) / 8, (grid[1] + 7) / 8, 1);
         } else
-#endif
         {
             run(*fog_integrate_pipeline, *fog_integrate_pipeline_layout, grid[0], grid[1]);
         }
@@ -11658,7 +11583,6 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &done});
-#ifndef BB_PT_PUBLIC
     EndFogCounters(cmdbuf);
     const float pair_distance = std::isfinite(far_depth) ? far_depth : 0.0f;
     if (fog.pair_near_layers != fog_pairing_logged ||
@@ -11673,7 +11597,6 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_logged_layers = grid[2];
         fog_logged_pair_distance = pair_distance;
     }
-#endif
     EndLatePass(pass);
     fog_half = written;
     fog_history_valid = true;
@@ -12143,11 +12066,9 @@ bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare,
         {local_strength, local && settings.rt_debug_local_exposure_map.load() ? 1.0f : 0.0f,
          local_probe ? float(local_exposure_probe_pixel[0]) : -1.0f,
          local_probe ? float(local_exposure_probe_pixel[1]) : -1.0f}};
-#ifndef BB_PT_PUBLIC
     exposure.grade = grade.grade;
     exposure.tint = grade.tint;
     exposure.control[2] = grade.flags;
-#endif
     if (meter) {
         // The preceding automatic dispatch can still be reading and updating the same bins.
         const vk::MemoryBarrier2 before_clear{

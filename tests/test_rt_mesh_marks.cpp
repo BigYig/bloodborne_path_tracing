@@ -10,10 +10,8 @@
 #include <vector>
 
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_mesh_marks.h"
-#ifndef BB_PT_PUBLIC
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_forward_pane.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_glass_coverage.h"
-#endif
 
 using Vulkan::RtMeshMarks;
 using namespace BbSettings;
@@ -450,7 +448,6 @@ void TestScopedEditing() {
     assert(M::Resolve(shared, nullptr, CurtainModel, Curtain).bits == 0);
 }
 
-#ifndef BB_PT_PUBLIC
 void TestGlassCoverage() {
     using Vulkan::Rt::ForwardPaneMask;
     using Vulkan::Rt::GlassCoverage;
@@ -510,7 +507,6 @@ void TestGlassCoverage() {
     assert((left[8] & Bit(15)) != 0 && (left[8] & Bit(16)) == 0);
     assert((right[8] & Bit(16)) != 0 && (right[8] & Bit(15)) == 0);
 }
-#endif
 
 } // namespace
 
@@ -523,9 +519,7 @@ int main() {
     TestResolve();
     TestForceBeamDirection();
     TestScopedEditing();
-#ifndef BB_PT_PUBLIC
     TestGlassCoverage();
-#endif
     std::puts("rt mesh marks: ok");
     return 0;
 }

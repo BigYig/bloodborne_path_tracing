@@ -87,7 +87,6 @@ int main() {
     Expect(!v.rt_path && !v.rt_shadows, "stock lighting on clean load");
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
            "prefer RR without claiming it is running");
-#ifndef BB_PT_PUBLIC
     Expect(!v.rt_stable_reflections, "rough reflection stabilization defaults off");
     Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
                v.rt_active_light_sampling == LightSampling::Standard,
@@ -96,6 +95,7 @@ int main() {
     SelectPtQuality(High);
     Expect(v.rt_light_sampling == LightSampling::Standard && v.rt_half_bounce,
            "quality preserves explicit Standard and the default half rate");
+#ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
     v.rt_debug_combined_lamp_core = true;
     Expect(v.rt_debug_marked_glass &&
@@ -173,10 +173,10 @@ int main() {
     std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\n";
     Load();
     Expect(v.rt_path_denoiser == 0, "explicit built-in denoising with DLSS");
-#ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::Standard &&
                v.rt_active_light_sampling == LightSampling::Standard,
            "a new session clears light sampling selection and status");
+#ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
     Expect(v.rt_debug_marked_glass &&
                !v.rt_debug_selective_origins,
@@ -197,28 +197,22 @@ int main() {
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive &&
                !v.rt_rr_problem.load() && !v.rt_nrd_problem.load(),
            "no stale selection or fallback on a fresh profile");
-#ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::Probabilistic && !v.rt_half_bounce,
            "RR sampling default preserves explicit full-rate configuration");
-#endif
     Environment("BB_RT_PATH_DENOISER", "0");
     Load();
     Expect(v.rt_path_denoiser == 0, "denoiser environment override");
-#ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::Standard,
            "sampling default follows the denoiser environment override");
-#endif
     Environment("BB_RT_PATH_DENOISER", nullptr);
 
     std::ofstream(path) << "rt_path_denoiser=2\n";
     Load();
 #ifdef BB_NRD
     Expect(v.rt_path_denoiser == 2, "optional NRD selection");
-#ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::Standard &&
                v.rt_active_light_sampling == LightSampling::Standard,
            "NRD starts with Standard sampling");
-#endif
     Expect(!v.rt_debug_nrd_detail && !v.rt_debug_nrd_narrow, "NRD comparisons default off");
     v.rt_debug_nrd_detail = v.rt_debug_nrd_narrow = true;
     Save();
@@ -245,7 +239,6 @@ int main() {
     Load();
     Expect(v.rt_path_denoiser == 1, "an unknown value retains legacy clamping");
 
-#ifndef BB_PT_PUBLIC
     // Creative choices survive quality changes without turning an old file into Custom.
     std::ofstream(path) << "post_style=realism\npost_tone=filmic\npost_strength_realism=73\n"
                           "post_strength_gothic=32\npost_strength_cinematic=101\n"
@@ -268,7 +261,8 @@ int main() {
     Expect(!SceneGrade(v, false).Active() && grade.grade[0] == 0.73f &&
                grade.grade[1] == 1.04f && grade.grade[2] == 0.32f &&
                grade.grade[3] == 0.96f, "tone overrides only the curve on traced frames");
-    // The comparison changes just the curve, only with Realism's own tone response.
+    // The development comparison only changes the preset curve.
+#ifndef BB_PT_PUBLIC
     Expect(!v.post.strong_realism, "stronger Realism defaults off");
     v.post.strong_realism = true;
     Expect(SceneGrade(v, true).flags == 0, "explicit tone overrides the comparison");
@@ -277,6 +271,13 @@ int main() {
     v.post.split = true;
     Expect(SceneGrade(v, true).flags == (PostGrade::Split | PostGrade::StrongRealism),
            "Realism and split comparisons work together");
+#else
+    v.post.strong_realism = true;
+    v.post.tone = 0;
+    v.post.split = true;
+    Expect(SceneGrade(v, true).flags == PostGrade::Split,
+           "public Realism uses the normal tone curve");
+#endif
     v.post.compare = true;
     Expect(SceneGrade(v, true).flags == 0 && !SceneGrade(v, true).Active(),
            "Hold for Original bypasses both comparisons");
@@ -308,7 +309,6 @@ int main() {
     Expect(!SceneGrade(v, true).Active() && !v.post.style && !v.post.tone &&
                v.post.strength[1] == 100 && v.post.sharpness == 0,
            "invalid grade falls back to Original and missing sharpness resets to zero");
-#endif
 
     // A legacy INI keeps its prior settings. Named profiles change only the quality fields.
     std::ofstream(path) << "rt_path=1\nrt_shadows=1\nrt_water=0\nrt_reflect=0\n"
@@ -426,7 +426,6 @@ int main() {
            "restore foliage-only Custom values while using a named preset");
     Expect(!v.rt_keep_game_fog, "game fog override defaults off");
 
-#ifndef BB_PT_PUBLIC
     // Static foliage classification is a saved preference for all quality presets.
     Expect(!v.rt_manual_static_foliage, "static foliage classification defaults to Automatic");
     for (bool marks_only : {true, false}) {
@@ -468,12 +467,20 @@ int main() {
         Check(Low, low);
         Expect(v.rt_light_sampling == mode && v.rt_stable_reflections == stabilize,
                "lighting preferences survive named quality selection");
+#ifndef BB_PT_PUBLIC
         SelectLightSampling(RestirGi);
         Expect(v.rt_light_sampling == RestirGi, "experimental sampling applies for the session");
         Expect(RegularLightSampling() == mode, "experimental sampling preserves the regular choice");
         RestoreRegularLightSampling();
         Expect(v.rt_light_sampling == mode, "stop experimental sampling without editing the choice");
         SelectLightSampling(R2);
+#else
+        for (auto experimental : {R2, Adaptive, RestirGi}) {
+            SelectLightSampling(experimental);
+            Expect(v.rt_light_sampling == mode && RegularLightSampling() == mode,
+                   "unsupported samplers preserve the public choice");
+        }
+#endif
         Save();
         v.rt_active_light_sampling = Probabilistic;
         v.rt_stable_reflections = !stabilize;
@@ -488,8 +495,7 @@ int main() {
     Load();
     Check(High, high);
     Expect(v.rt_light_sampling == Standard && !v.rt_stable_reflections,
-           "ignore private and retired values and use startup defaults");
-#endif
+           "ignore unsupported and retired values and use startup defaults");
 
     // Keep each old numeric mode when moving between presets and saving.
     for (int level = 0; level < FogQualityCount; ++level) {
@@ -508,7 +514,6 @@ int main() {
         Expect(v.rt_fog_quality == level, "restore saved Custom fog level");
     }
 
-#ifndef BB_PT_PUBLIC
     auto check_fog_preferences = [&](int area, bool slow, bool pair, bool parallel) {
         Expect(v.rt_fog_physics_area == area && v.rt_fog_slow_offscreen == slow &&
                    v.rt_fog_pair_near_layers == pair && v.rt_fog_parallel_filter == parallel,
@@ -567,7 +572,6 @@ int main() {
         const std::string ini{std::istreambuf_iterator<char>(in), {}};
         Expect(ini.find("rt_debug_") == std::string::npos, "omit retired fog and counter keys");
     }
-#endif
 
     // A water toggle must not change fog, even when a named preset is saved in between.
     std::ofstream(path) << "rt_quality=custom\nrt_fog=1\nrt_fog_quality=3\nrt_water=1\n";
