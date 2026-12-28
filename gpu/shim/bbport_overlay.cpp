@@ -1160,12 +1160,20 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
     using BbSettings::LightSamplingName;
     const int denoiser = s.rt_path_denoiser.load();
     const bool builtin = denoiser == 0;
+    const bool ray_reconstruction = denoiser == 1;
     const auto initial = s.rt_light_sampling.load();
-    const auto preview = builtin ? LightSampling::Standard : initial;
+    // Keep the session request on a denoiser switch. Standard remains selectable to clear it.
+    const bool rr_only_fallback = !ray_reconstruction && initial == LightSampling::Probabilistic;
+    const char* preview = rr_only_fallback ? "Standard (fallback)"
+                                          : LightSamplingName(builtin ? LightSampling::Standard
+                                                                      : initial);
     ImGui::BeginDisabled(builtin);
-    if (ImGui::BeginCombo("Light sampling", LightSamplingName(preview))) {
+    if (ImGui::BeginCombo("Light sampling", preview)) {
         for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
-                                LightSampling::RestirGi}) {
+                                LightSampling::RestirGi, LightSampling::Probabilistic}) {
+            if (mode == LightSampling::Probabilistic && !ray_reconstruction) {
+                continue;
+            }
             const bool selected = mode == initial;
             if (ImGui::Selectable(LightSamplingName(mode), selected) && !selected) {
                 s.rt_light_sampling = mode;
@@ -1176,10 +1184,11 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
-    Hint("First diffuse bounce debug comparison for this session. R2 spreads ray directions "
-         "more evenly over time. Adaptive uses recent light direction to choose a ray. "
-         "Experimental ReSTIR GI randomly reuses recent diffuse light samples and may trace "
-         "one extra ray to check visibility. It can cause local flicker.");
+    Hint("Sampling changes last for this session. R2 spreads directions over time. Adaptive uses "
+         "recent light to guide rays. ReSTIR GI reuses nearby samples and can flicker. "
+         "With Ray Reconstruction and half-rate bounced light, Probabilistic independently "
+         "chooses diffuse light or a rough or medium-gloss reflection at each sampled pixel. "
+         "Wet ground keeps its own reflection. Noise may increase.");
 
     const auto requested = s.rt_light_sampling.load();
     if ((denoiser == 1 || denoiser == 2) && requested == LightSampling::RestirGi) {
@@ -1197,18 +1206,29 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
 
     // The chosen mode survives fallback. Only show a mode as active after a filtered frame.
     const auto active = pt_active ? s.rt_active_denoiser.load() : ActiveDenoiser::Inactive;
+    const char* sampling_problem = nullptr;
+    if (requested == LightSampling::Probabilistic) {
+        if (!ray_reconstruction) {
+            sampling_problem = "Probabilistic light sampling requires DLSS Ray Reconstruction.";
+        } else if (!s.rt_reflect.load()) {
+            sampling_problem = "Probabilistic light sampling requires RT reflections.";
+        }
+    }
     if (builtin) {
         ImGui::TextDisabled("Built-in denoising always uses Standard sampling.");
     } else if (active == ActiveDenoiser::RayReconstruction || active == ActiveDenoiser::Nrd) {
         const auto sampling = s.rt_active_light_sampling.load();
         ImGui::Text("Active light sampling: %s", LightSamplingName(sampling));
-        if (sampling != requested) {
+        if (sampling != requested && !sampling_problem) {
             ImGui::TextDisabled("Selected light sampling is warming up or unavailable.");
         }
     } else if (active == ActiveDenoiser::BuiltIn) {
         ImGui::TextDisabled("Light sampling unavailable. Built-in fallback uses Standard.");
     } else {
         ImGui::TextDisabled("Light sampling inactive. Waiting for a filtered path-traced frame.");
+    }
+    if (sampling_problem) {
+        ImGui::TextDisabled("%s", sampling_problem);
     }
 }
 #endif
@@ -3911,7 +3931,8 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
             LogToggle("Stabilize rough reflections", stable_reflections);
             s.rt_debug_stable_reflections = stable_reflections;
         }
-        Hint("Blends resolved rough reflections across frames to reduce shimmer. Not saved.");
+        Hint("Optionally smooths rough reflections across frames and starts off each launch. "
+             "With Probabilistic sampling, it can cause bright flicker in motion.");
         ImGui::EndDisabled();
         bool reject_self_floor = s.rt_debug_reject_self_floor;
         if (ImGui::Checkbox("Ignore false floor hits", &reject_self_floor)) {

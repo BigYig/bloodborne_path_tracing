@@ -55,6 +55,10 @@
 #include "video_core/host_shaders/rt_sharc_shared_update_comp.h"
 #include "video_core/host_shaders/rt_sharc_shared_water_comp.h"
 #endif
+#include "video_core/host_shaders/rt_bounce_path_lobe_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_lobe_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_final_lobe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_rr_adaptive_comp.h"
@@ -274,7 +278,8 @@ static_assert(sizeof(FogScalePush) == 8);
 
 /// Push constants of every pass except EYE (rt_bounce.comp `Push`); each pass reads its own.
 struct PassPush {
-    std::array<s32, 2> step; ///< CACHE_UPDATE uses x for the number of indirect rays per entry.
+    /// CACHE_UPDATE: indirect rays per entry. REFLECT_LOBE: x=1 traces pixels.
+    std::array<s32, 2> step;
     s32 spacing = 0;    ///< BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter enabled.
     s32 no_history = 0; ///< TEMPORAL and REFLECT_FINAL: bit 0 discards history, bit 2 enables motion.
     float metal = 1.0f; ///< REFLECT_FINAL: metal reflectivity. RESTIR_GI: skylight gain.
@@ -1540,6 +1545,17 @@ void RtBounce::RetireNrd() {
         // Earlier submissions still reference the guide, images, pipeline and descriptor sets.
         scheduler.DeferOperation([pass = std::move(nrd_pass), guide = std::move(nrd_guide)] {});
     }
+}
+#endif
+
+#ifndef BB_PT_PUBLIC
+bool RtBounce::ConsumeRrLobeTransition() {
+    const bool active = recorded && sampling_used == BbSettings::LightSampling::Probabilistic;
+    const bool changed = active != std::exchange(rr_lobe_active, active);
+    if (changed && !recorded) {
+        reflect_history_valid = reflect_final_history_valid = false;
+    }
+    return changed;
 }
 #endif
 
@@ -6393,6 +6409,31 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         options.path_view != PathViewCost && !hang_probe && !(frame.test & PathTestNoBounce);
     const bool valid_camera = view.valid && frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
                               frame.proj[3] < 0.0f;
+    vk::Pipeline lobe_trace{}, lobe_reflect{}, lobe_composite{};
+    // The probabilistic raw path can reuse filter scratch if it fits one distance per
+    // reflection cell and three floats per scene pixel.
+    const vk::DeviceSize lobe_bytes =
+        sizeof(float) * (vk::DeviceSize(half_width) * half_height +
+                         3 * vk::DeviceSize(width) * height);
+    if (sampling == LightSampling::Probabilistic && path && options.path_raw && reflect &&
+        path_spec && sampling_supported && valid_camera && !path_test && !path_close_check &&
+        path_filter[0] && path_filter[0]->size >= lobe_bytes &&
+        !settings.rt_debug_solid_moon && !settings.rt_debug_cutout_mask) {
+        // Switch all three passes together so the reflection trace always gets this frame's
+        // proposals and the composite always reads the matching hit distances.
+        const auto code = probing ? std::span<const u32>{RT_BOUNCE_PATH_LOBE_PROBE_COMP}
+                                  : std::span<const u32>{RT_BOUNCE_PATH_LOBE_COMP};
+        lobe_reflect = rr_lobe_reflect.Get(device, *reflect_pipeline_layout,
+                                          RT_BOUNCE_REFLECT_LOBE_COMP);
+        lobe_composite = rr_lobe_composite.Get(device, *reflect_final_pipeline_layout,
+                                              RT_BOUNCE_REFLECT_FINAL_LOBE_COMP);
+        if (lobe_reflect && lobe_composite) {
+            lobe_trace = rr_lobe_trace[probing].Get(device, *path_pipeline_layout, code);
+        }
+    }
+    if (bool(lobe_trace) != rr_lobe_active) {
+        reflect_history_valid = final_history_available = false;
+    }
 #endif
 #ifdef BB_SHARC
     // Pick the backend once before any cache work. In shared mode binding 16 holds a
@@ -6779,6 +6820,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 if (guided_trace) {
                     sampling_used = LightSampling::R2;
                 }
+            } else if (lobe_trace) {
+                // The reflection trace reads this frame's pixel proposals and writes
+                // reflection results for the composite in the same allocation.
+                guided_trace = lobe_trace;
+                span_or_guide = filter_info[0];
+                sampling_used = LightSampling::Probabilistic;
             } else if (adaptive && valid_camera) {
                 const auto code = probing
                     ? std::span<const u32>{RT_BOUNCE_PATH_RR_ADAPTIVE_PROBE_COMP}
@@ -7685,6 +7732,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         auto reflect_hit_info = buffer_info(reflect_hit);
         auto cell_trace = *reflect_pipeline;
         auto cell_composite = *reflect_final_pipeline;
+#ifndef BB_PT_PUBLIC
+        if (lobe_trace) {
+            cell_trace = lobe_reflect;
+            cell_composite = lobe_composite;
+            reflect_hit_info = buffer_info(path_filter[0]);
+        }
+#endif
 #ifdef BB_SHARC
         if (shared_cache) {
             cell_trace = *sharc.cell.pipeline;
@@ -7708,7 +7762,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         const auto reflect_in = buffer_info(reflect_history[reflect_history_index]);
         const auto reflect_out = buffer_info(reflect_history[reflect_history_index ^ 1]);
         {
-            const RtProfileScope part{"RT reflect: trace (cells)"};
             auto tlas_write = vk::WriteDescriptorSet{
                 .pNext = &tlas_info,
                 .dstBinding = 3,
@@ -7741,18 +7794,30 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             const auto rays =
                 BbSettings::ReflectRaysByTier(s32(options.reflect_rays), options.extra_rough);
-            dispatch(cell_trace, *reflect_pipeline_layout, writes,
-                     {.glass_reflect = std::clamp(options.glass_reflect, 0.0f, 4.0f),
-                      .glass_clear = std::clamp(options.glass_clear, 0.0f, 1.0f),
-                      .mirror_f0 = std::clamp(options.mirror_reflect, 0.0f, 1.0f),
-                      .glass_refraction = std::clamp(options.glass_refraction, 0.0f, 1.0f),
-                      .reflect_bounces = s32(std::clamp(options.reflect_bounces, 1u, 4u)),
-                      .reflect_rays_glossy = rays.glossy,
-                      .reflect_rays_mid = rays.mid,
-                      .reflect_rays_rough = rays.rough,
-                      .sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
-                      .wet_gloss = RtTuning::WetGloss},
-                     half_width, half_height);
+            PassPush push{.step = {0, 0},
+                          .glass_reflect = std::clamp(options.glass_reflect, 0.0f, 4.0f),
+                          .glass_clear = std::clamp(options.glass_clear, 0.0f, 1.0f),
+                          .mirror_f0 = std::clamp(options.mirror_reflect, 0.0f, 1.0f),
+                          .glass_refraction = std::clamp(options.glass_refraction, 0.0f, 1.0f),
+                          .reflect_bounces = s32(std::clamp(options.reflect_bounces, 1u, 4u)),
+                          .reflect_rays_glossy = rays.glossy,
+                          .reflect_rays_mid = rays.mid,
+                          .reflect_rays_rough = rays.rough,
+                          .sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
+                          .wet_gloss = RtTuning::WetGloss};
+            {
+                const RtProfileScope part{"RT reflect: trace (cells)"};
+                dispatch(cell_trace, *reflect_pipeline_layout, writes, push, half_width,
+                         half_height);
+            }
+#ifndef BB_PT_PUBLIC
+            if (lobe_trace) {
+                const RtProfileScope part{"RT reflect: trace (pixels)"};
+                push.step[0] = 1;
+                dispatch(cell_trace, *reflect_pipeline_layout, writes, push,
+                         (frame.flags & FlagHalfBounce) ? half_width : width, height);
+            }
+#endif
         }
 #ifdef BB_NRD
         if (guided_reflections) {
@@ -7832,7 +7897,15 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             cmdbuf.pipelineBarrier2(
                 {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &spec_hit_begin});
-            const vk::DeviceSize final_history_bytes = vk::DeviceSize(width) * height * 8;
+            vk::DeviceSize final_history_stride = 8;
+#ifndef BB_PT_PUBLIC
+            // Probabilistic reflections store an extra word per pixel for history validation.
+            if (lobe_trace) {
+                final_history_stride = 12;
+            }
+#endif
+            const vk::DeviceSize final_history_bytes =
+                vk::DeviceSize(width) * height * final_history_stride;
             const bool final_history_fits = final_history_available && camera_fits &&
                                             !fresh_start && reflect_final_history[0] &&
                                             reflect_final_history[0]->size >= final_history_bytes;

@@ -157,8 +157,8 @@ public:
     [[nodiscard]] bool RayReconstructionEvaluated() const {
         return rr_evaluated;
     }
-#ifdef BB_SHARC
-    // A change of diffuse cache should not leave the previous comparison in RR's history.
+#ifndef BB_PT_PUBLIC
+    // Restart RR history when the lighting passes switch sampling or cache modes.
     void ResetRayReconstructionHistory() { reset = true; }
 #endif
     /// This frame's guides (RtRrGuides, alive until the upscale). With guides DLSS runs as Ray

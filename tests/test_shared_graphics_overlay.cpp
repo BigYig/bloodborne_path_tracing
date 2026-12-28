@@ -186,7 +186,9 @@ int main() {
     constexpr const char* restir_skylight = "ReSTIR skylight";
     assert(text.find(light_sampling) != std::string::npos);
     assert(text.find(restir_skylight) == std::string::npos);
-    assert(s.rt_light_sampling == LightSampling::Standard);
+    // The RR preference is independent of whether the current frame can use it.
+    assert(s.rt_light_sampling == LightSampling::Probabilistic);
+    assert(s.rt_active_light_sampling == LightSampling::Standard);
     assert(text.find("Light sampling inactive") != std::string::npos);
 #endif
     s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
@@ -210,6 +212,13 @@ int main() {
     assert(text.find("Active denoiser: DLSS Ray Reconstruction") != std::string::npos);
     assert(text.find("Active denoiser: Built-in") == std::string::npos);
 #ifndef BB_PT_PUBLIC
+    assert(s.rt_light_sampling == LightSampling::Probabilistic);
+    s.rt_active_light_sampling = LightSampling::Probabilistic;
+    assert(Frame().find("Active light sampling: Probabilistic") != std::string::npos);
+    choose_combo(light_sampling, "Standard");
+    assert(s.rt_light_sampling == LightSampling::Standard);
+    choose_combo(light_sampling, "Probabilistic");
+    assert(s.rt_light_sampling == LightSampling::Probabilistic);
     text = choose_combo(light_sampling, "R2");
     assert(s.rt_light_sampling == LightSampling::R2 && s.rt_path_denoiser == 1);
     s.rt_active_light_sampling = LightSampling::R2;
@@ -478,7 +487,7 @@ int main() {
     const auto active_denoiser = s.rt_active_denoiser.load();
     s.rt_active_denoiser = ActiveDenoiser::RayReconstruction;
     for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
-                            LightSampling::RestirGi}) {
+                            LightSampling::RestirGi, LightSampling::Probabilistic}) {
         s.rt_light_sampling = s.rt_active_light_sampling = mode;
         text = Frame();
         for (const char* label : {"Indirect lighting", "Overall indirect strength",
@@ -534,15 +543,15 @@ int main() {
     assert(s.rt_path_view == 2);
     choose_combo(path_view, "All light");
     assert(s.rt_path_view == 0);
-    assert(s.rt_reflect && s.rt_debug_stable_reflections);
-    activate(stabilize);
-    assert(!s.rt_debug_stable_reflections);
+    assert(s.rt_reflect && !s.rt_debug_stable_reflections);
     s.rt_reflect = false;
     activate(stabilize);
     assert(!s.rt_debug_stable_reflections);
     s.rt_reflect = true;
     activate(stabilize);
     assert(s.rt_debug_stable_reflections);
+    activate(stabilize);
+    assert(!s.rt_debug_stable_reflections);
     assert(tab("World Editor").find("Mesh marks") != std::string::npos);
     s.rt_sun_action = 0;
     BbOverlay::sun_marking = true;

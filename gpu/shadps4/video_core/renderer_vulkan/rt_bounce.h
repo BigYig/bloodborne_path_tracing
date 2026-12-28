@@ -660,6 +660,7 @@ public:
                 const Options& options);
 #ifndef BB_PT_PUBLIC
     [[nodiscard]] BbSettings::LightSampling SamplingUsed() const { return sampling_used; }
+    bool ConsumeRrLobeTransition();
 #ifdef BB_SHARC
     [[nodiscard]] bool SharcUsed() const { return sharc.active; }
     [[nodiscard]] const char* SharcProblem() const { return sharc.problem; }
@@ -2106,6 +2107,9 @@ private:
         vk::Pipeline Get(vk::Device device, vk::PipelineLayout layout, std::span<const u32> code);
     };
     std::array<SamplingPass, 2> r2_trace, rr_adaptive_trace;
+    std::array<SamplingPass, 2> rr_lobe_trace;
+    SamplingPass rr_lobe_reflect, rr_lobe_composite;
+    bool rr_lobe_active = false;
     std::array<SamplingPass, 2> restir_trace;
     SamplingPass rr_history_pass;
     SamplingPass solid_moon_trace;

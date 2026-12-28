@@ -465,6 +465,10 @@ bool GlassByMarks(uint marks, bool white) {
 // take their glow from the picture.
 const uint MaskGlass = 0x20u;
 
+// Leave potential water hits to the dedicated reflection and refraction paths.
+#define WATER_MIN_GLOSS 0.65
+const float ReflectMidGloss = 0.4; // Standard ray counts and reflection history tiers
+
 // The scene pixel a cell traces from.
 ivec2 CellPixel(ivec2 cell) {
     return min(cell * 2, ivec2(size) - 1);
@@ -556,6 +560,17 @@ const Cell SkyCell = Cell(vec3(0.0), 0.0, vec3(0.0, 0.0, 1.0), 0.0);
 uint CellIndex(ivec2 cell) {
     return uint(cell.y) * uint(half_size.x) + uint(cell.x);
 }
+
+#ifdef RR_LOBE
+// Binding 75 in TRACE and 72 in REFLECT and REFLECT_FINAL alias the same RR
+// scratch. The cell distances come first, followed by three words per pixel.
+// The first word is negative for the normal cell path, zero for an empty
+// reflection sample or positive for a ray. The other two hold RGB and hit distance.
+uint LobeOffset(ivec2 pixel) {
+    return uint(half_size.x) * uint(half_size.y) +
+           3u * (uint(pixel.y) * uint(size.x) + uint(pixel.x));
+}
+#endif
 
 bool InsideCells(ivec2 cell) {
     return all(greaterThanEqual(cell, ivec2(0))) && all(lessThan(cell, ivec2(half_size)));
@@ -3526,6 +3541,9 @@ uint leaf_probe_kind = 0u, leaf_probe_custom = ~0u, leaf_probe_geometry = 0u,
      leaf_probe_entry = ~0u, leaf_probe_candidates = 0u, leaf_probe_judge_custom = ~0u,
      leaf_probe_judge_geometry = 0u, leaf_probe_verdict = 0u;
 float leaf_probe_t = 0.0, leaf_probe_factor = 0.0;
+#ifdef RR_LOBE
+bool lobe_opaque = false;
+#endif
 bool leaf_cloth = false;  // the last PixelLeafFactor's pixel is marked cloth
 float leaf_sheen = 0.0;   // and its sheen (ClothSheen)
 uint leaf_marks = 0u;     // and its mesh's marks (0: none, or no static mesh there)
@@ -3625,6 +3643,16 @@ float PixelLeafFactor(vec3 camera, vec3 world, float distance, bool leaves, bool
             }
         }
     }
+#ifdef RR_LOBE
+    // Exclude thin and animated geometry on both checkerboard phases, even
+    // when leaf transmission or precise origins are disabled.
+    if (custom < SurfaceEntries && candidates <= MaxCandidates &&
+        rayQueryGetIntersectionTEXT(query, true) != confirmed_min) {
+        const uint e = EntryOf(custom, geometry);
+        const uint thin = MarkFoliage | MarkGlass | MarkMirror | MarkWindow | MarkWater | MarkCloth;
+        lobe_opaque = e < SurfaceEntries && (EntryMarks(e) & thin) == 0u && !OpaqueFoliageEntry(e);
+    }
+#endif
     if (!leaves) {
         return 0.0; // The camera light uses the committed hit, without applying foliage marks.
     }
@@ -3694,6 +3722,50 @@ layout(binding = 17) uniform texture2D normal_tex; // G-buffer 0: world normal, 
 layout(binding = 18) uniform texture2D path_gloss_tex;  // G-buffer 1: gloss in x
 layout(binding = 19) uniform texture2D path_colour_tex; // G-buffer 3: specular colour
 layout(binding = 79) uniform texture2D camera_class_tex; // sun pass material class in alpha
+
+#ifdef RR_LOBE
+#include "rt_specular_albedo.glsl"
+
+// Estimate the share of reflected light with the same roughness and viewing
+// angle as the RR guide. The wet pixel's own ray already covers part of it.
+float LobeReflectionChance(vec3 diffuse, vec3 f0, float gloss, float n_v, float wet) {
+    const vec3 spec = EnvBRDFApprox2(f0, GgxAlpha(gloss), n_v);
+    const float reflected = max(Luminance(spec), 0.0) * (1.0 - wet);
+    const float matte = max(Luminance(diffuse), 0.0);
+    if (reflected <= 1e-6) {
+        return 0.0;
+    }
+    if (matte <= 1e-4) {
+        return 1.0;
+    }
+    // Bound the weight of rare samples while keeping both lobes represented.
+    return clamp(reflected / (reflected + matte), 0.25, 0.75);
+}
+
+layout(binding = 75, std430) writeonly buffer LobeChoices {
+    float lobe_choices[];
+};
+
+// Each pixel advances on its sampled frames only. Shuffle four strata per pixel
+// and jitter within them so a material can choose any intermediate probability.
+float LobeDraw(uvec2 pixel, uint phase, bool halfRate) {
+    const uint visit = halfRate ? phase >> 1u : phase;
+    const uint key = Hash(pixel.x ^ Hash(pixel.y + 0x9e3779b9u));
+    const uint bits = Hash(key ^ Hash((visit >> 2u) ^ 0x6a09e667u));
+    const uint rank = (visit ^ bits) & 3u;
+    const float u = float(Hash(key ^ Hash(visit + 0x27d4eb2du)) >> 10u) / 4194304.0;
+    return (float(rank) + u) * 0.25;
+}
+
+// Only one lobe is sampled. The diffuse path already carries the checkerboard
+// factor, while reflection radiance needs both that and its selection weight.
+vec2 LobeWeights(float p, float draw, bool halfRate) {
+    if (p > 0.0 && draw < p) {
+        return vec2(0.0, (halfRate ? 2.0 : 1.0) / p);
+    }
+    return vec2(1.0 / (1.0 - p), 0.0);
+}
+#endif
 
 uint CameraLightRow(ivec2 pixel, out uint material) {
     material = ~0u;
@@ -4760,6 +4832,9 @@ void main() {
     const float depth = DepthAt(pixel);
     const bool specular = (flags & FlagPathSpec) != 0u;
     if (depth >= 1.0) {
+#ifdef RR_LOBE
+        lobe_choices[LobeOffset(pixel)] = 0.0;
+#endif
 #ifndef BB_SHARC_UPDATE
 #ifdef RESTIR_GI
         if (!half_bounce || ((uint(pixel.x + pixel.y) + frame) & 1u) == 0u) {
@@ -4836,7 +4911,11 @@ void main() {
     // Skipped pixels have no bounced light. Avoid a camera lookup just for their ray origin.
     const bool skip_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u ||
                              (half_bounce && ((uint(pixel.x + pixel.y) + frame) & 1u) != 0u);
+#ifdef RR_LOBE
+    const bool need_leaf_hit = true; // also classify the pixels sitting out this frame
+#else
     const bool need_leaf_hit = leaves || camera_row != 0u;
+#endif
     const bool find_origin = (test & PathPreciseOrigins) != 0u && !skip_bounce &&
                              !NonFinite(distance) && distance > 0.0 &&
                              dot(ng_world, ng_world) > 0.0;
@@ -4869,6 +4948,25 @@ void main() {
                 WetRoughness(game_gloss, surface_n, wet_gloss);
         }
     }
+#ifdef RR_LOBE
+    // The choice depends only on this pixel's material, view and sample sequence.
+    // Never promote a neighbouring pixel to represent a different surface.
+    vec2 lobe_weights = vec2(1.0, -1.0);
+    if (lobe_opaque && !animated && leaf_factor == 0.0 && !leaf_cloth && spec_gloss >= gi.z &&
+        spec_gloss < WATER_MIN_GLOSS && !IsGlass(spec_colour) &&
+        Metalness(spec_f0, surface_n) == 0.0) {
+        lobe_weights.y = 0.0;
+        if (!skip_bounce) {
+            const float wet = (flags & FlagWet) != 0u
+                                  ? WetAmountAt(spec_gloss, surface_n, wet_gloss) : 0.0;
+            const float p = LobeReflectionChance(texelFetch(albedo_tex, pixel, 0).rgb, spec_f0,
+                                                 spec_gloss, dot(surface_n, spec_view), wet);
+            lobe_weights = LobeWeights(p, LobeDraw(uvec2(pixel), frame, half_bounce), half_bounce);
+        }
+    }
+    lobe_choices[LobeOffset(pixel)] = lobe_weights.y;
+    const bool traded = lobe_weights.y > 0.0;
+#endif
     const bool leaf = leaf_factor > 0.0 && !LeafCovered(world, ng, offset);
 #if (defined(NRD_GUIDES) || defined(RR_ADAPTIVE)) && !defined(PATH_CLOSE)
 #ifdef RR_ADAPTIVE
@@ -4967,6 +5065,10 @@ void main() {
     float weight =
         (!leaf ? 1.0 : back ? leaf_factor / back_share : 1.0 / (1.0 - back_share)) *
         (half_bounce ? 2.0 : 1.0);
+#ifdef RR_LOBE
+    // Both inline and queued close hits apply this weight after the firefly clamp.
+    weight *= lobe_weights.x;
+#endif
     const vec3 side = back ? -ng : ng;
     vec3 t0, b0;
     Basis(back ? -n : n, t0, b0);
@@ -4993,6 +5095,9 @@ void main() {
     }
 #endif
     const bool check_floor =
+#ifdef RR_LOBE
+        !traded &&
+#endif
         !use_origin && !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
     // Search twice the bias so the origin can always keep half the gap to a detected floor.
     const float floor_reach = 2.0 * offset;
@@ -5071,7 +5176,11 @@ void main() {
     const bool use_screen = (flags & FlagScreen) != 0u;
     const bool use_cache = (flags & FlagCache) != 0u;
     const float ray_length = use_sky ? sky.w : params.x;
+#ifdef RR_LOBE
+    const uint bounces = skip_bounce || traded ? 0u : clamp(uint(params.z), 1u, 4u);
+#else
     const uint bounces = skip_bounce ? 0u : clamp(uint(params.z), 1u, 4u);
+#endif
     vec3 path = vec3(0.0);
     uint end_kind = ProbeEndDirect;
     float end_t = 0.0;
@@ -5883,7 +5992,6 @@ bool PaneContinue(inout vec3 origin, vec3 direction, inout vec3 throughput, vec3
 // the surface's gloss before Sharp highlights: sharpening tightens the lobe and leaves the
 // filtering alone. A sharpened cell needs the long history and the hold all the more: its rare
 // bright rays show as flickering dots without them.
-const float ReflectMidGloss = 0.4;    // the mid tier starts here (below: rough)
 const float ReflectGlossyGloss = 0.7; // the glossy tier starts here
 const uint TierRough = 0u, TierMid = 1u, TierGlossy = 2u;
 
@@ -5954,9 +6062,6 @@ uint NrdReflectionOffset(uint cell) {
     return uint(half_size.x) * uint(half_size.y) + 5u * cell;
 }
 #endif
-
-// The gloss threshold for water also bounds GGX sampling on ordinary rough surfaces.
-#define WATER_MIN_GLOSS 0.65
 
 #endif // REFLECT || REFLECT_FINAL
 
@@ -6143,12 +6248,46 @@ struct ReflectDirect {
     bool sampled;
 };
 
+#ifdef RR_LOBE
+// Non-probabilistic materials still use the filtered cells. A mixed cell must
+// provide their fallback even when its top-left pixel takes the independent path.
+bool NeedsReflectionCell(ivec2 top) {
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            const ivec2 p = top + ivec2(x, y);
+            if (all(lessThan(p, ivec2(size))) && reflect_hit[LobeOffset(p)] < 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 void main() {
+#ifdef RR_LOBE
+    // The second dispatch uses one lane per sampled pixel. Keep the original
+    // pixel coordinates for the origin, orientation, random sequence and guide.
+    const bool pixel_pass = step.x != 0;
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel_pass && (flags & FlagHalfBounce) != 0u) {
+        cell.x = 2 * cell.x + ((cell.y ^ int(frame & 1u)) & 1);
+    }
+    const ivec2 pixel = pixel_pass ? cell : cell * 2;
+    if (any(greaterThanEqual(pixel, ivec2(size)))) {
+        return;
+    }
+    const uint index = pixel_pass ? LobeOffset(pixel) : CellIndex(cell);
+    if (pixel_pass && reflect_hit[index] <= 0.0) {
+        return;
+    }
+#else
     const ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
     if (!InsideCells(cell)) {
         return;
     }
     const uint index = CellIndex(cell);
+#endif
 #ifdef NRD_REFLECT
     const uint guide = NrdReflectionOffset(index);
     // Clear skipped cells too, since this buffer held last frame's resolved light.
@@ -6157,10 +6296,18 @@ void main() {
     }
     vec3 deferred_direction[ReflectRaysMax];
 #endif
+#ifndef RR_LOBE
     const ivec2 pixel = CellPixel(cell);
+#endif
     const float depth = DepthAt(pixel);
     const float game_gloss = texelFetch(gloss_tex, pixel, 0).x;
     if (depth >= 1.0) {
+#ifdef RR_LOBE
+        if (pixel_pass) {
+            reflect_hit[index] = 0.0;
+            return;
+        }
+#endif
         raw[index] = PackCell(SkyCell); // no reflection traced here
         reflect_hit[index] = SpecHitNone;
         pane_cells[index] = 0u;
@@ -6172,14 +6319,25 @@ void main() {
     // See-through glass: a pane in front of the surface reflects instead, from the pane.
     float pane_t;
     vec3 pane_normal;
-    const bool pane = (flags & FlagSeeThrough) != 0u &&
+    const bool pane =
+#ifdef RR_LOBE
+                      !pixel_pass &&
+#endif
+                      (flags & FlagSeeThrough) != 0u &&
                       PaneInFront(camera, surface, pane_t, pane_normal);
     const vec3 world =
         pane ? camera + (surface - camera) * (pane_t / max(length(surface - camera), 1e-6))
              : surface;
-    const bool glass_here = !pane && GlassAt(pixel, world, camera);
+    const bool glass_here =
+#ifdef RR_LOBE
+        !pixel_pass &&
+#endif
+        !pane && GlassAt(pixel, world, camera);
     vec3 mirror_face;
     const bool mirror =
+#ifdef RR_LOBE
+        !pixel_pass &&
+#endif
         !pane && !glass_here && MirrorAt(pixel, world, camera, game_gloss, mirror_face);
     // A marked tinted window (FlagWindows: the area has some) gets a small glass-like
     // reflection over its drawn look, with its gloss raised to WindowGloss. A mesh marked Not
@@ -6195,14 +6353,29 @@ void main() {
         plain && sharp_metal > 0.0 && NotMetalMarks() &&
         Metalness(specular_colour * specular_colour, surface_normal) > 0.0;
     bool window = false, not_metal = false;
+#ifdef RR_LOBE
+    if (!pixel_pass && (window_maybe || metal_maybe)) {
+#else
     if (window_maybe || metal_maybe) {
+#endif
         float entry_t;
         vec3 entry_face;
         const uint entry = EntryHit(world, camera, entry_t, entry_face);
         window = window_maybe && WindowEntry(entry);
         not_metal = metal_maybe && NotMetalEntry(entry);
     }
+#ifdef RR_LOBE
+    if (!pixel_pass) {
+        pane_cells[index] = pane ? 1u : window ? 2u : 0u;
+        if (plain && !window && !NeedsReflectionCell(pixel)) {
+            raw[index] = PackCell(SkyCell);
+            reflect_hit[index] = SpecHitNone;
+            return;
+        }
+    }
+#else
     pane_cells[index] = pane ? 1u : window ? 2u : 0u;
+#endif
     // The surface's own gloss sets the cell's ray count and history cap. The shaded gloss sets
     // the lobe and whether the cell reflects: Sharp highlights raises it on metal; glass,
     // mirrors, windows and meshes marked Not metal keep theirs.
@@ -6216,6 +6389,12 @@ void main() {
                             : ShadedGloss(base_gloss, specular_colour * specular_colour,
                                           surface_normal, sharp_metal);
     if (gloss < gi.z) {
+#ifdef RR_LOBE
+        if (pixel_pass) {
+            reflect_hit[index] = 0.0;
+            return;
+        }
+#endif
         raw[index] = PackCell(SkyCell);
         reflect_hit[index] = SpecHitNone;
         return;
@@ -6259,8 +6438,18 @@ void main() {
     const bool use_cache = (flags & FlagCache) != 0u;
     const bool sampled_cell = ((cell.x | cell.y) & 7) == 0;
     uint seed = Hash(uint(cell.x) * 7919u + uint(cell.y) * 104729u + frame * 15485863u);
+#ifdef RR_LOBE
+    const uint rays = pixel_pass ? 1u : min(ReflectRays(base_gloss), ReflectRaysMax);
+#else
     const uint rays = min(ReflectRays(base_gloss), ReflectRaysMax);
+#endif
+#ifdef RR_LOBE
+    const bool probed = scene_jitter.z >= 0.0 && (pixel_pass
+        ? pixel == ivec2(scene_jitter.zw) : cell == ivec2(scene_jitter.zw) / 2 &&
+          reflect_hit[LobeOffset(ivec2(scene_jitter.zw))] < 0.0);
+#else
     const bool probed = scene_jitter.z >= 0.0 && cell == ivec2(scene_jitter.zw) / 2;
+#endif
     if (use_origin && probed) {
         atomicAdd(material[3], 1u); // cells that used the matched triangle
     }
@@ -6407,6 +6596,17 @@ void main() {
                        hit_parallax);
     }
     HangEnd();
+#ifdef RR_LOBE
+    if (pixel_pass) {
+        // Store the clamped, unweighted light and its true hit distance. The final
+        // pass applies the probability weight to radiance only.
+        const vec3 light = sum / (ggx ? sum_weight : 1.0);
+        const float hit = SpecHitOf(hit_parallax / hit_weight, distance);
+        reflect_hit[index + 1u] = uintBitsToFloat(packHalf2x16(light.rg));
+        reflect_hit[index + 2u] = uintBitsToFloat(packHalf2x16(vec2(light.b, hit)));
+        return;
+    }
+#endif
     raw[index] =
         PackCell(Cell(sum / (ggx ? sum_weight : float(rays)), distance, normal,
                       ReflectHistoryCap(base_gloss)));
@@ -6460,6 +6660,34 @@ layout(binding = 23, r11f_g11f_b10f) uniform image2D specular_img; // the specul
 layout(binding = 27, std430) readonly buffer SceneFull {
     uvec2 scene_full[];
 };
+#ifdef RR_LOBE
+// A diffuse sample or checkerboard hole still needs an RR distance guide. Use
+// only traced neighbours at matching depth and normal. Never copy their colour.
+float LobeGuide(ivec2 pixel, float distance, vec3 n) {
+    float parallax = 0.0, weight = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const ivec2 q = pixel + ivec2(x, y);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(size)))) {
+                continue;
+            }
+            const uint at = LobeOffset(q);
+            if (reflect_hit[at] <= 0.0) {
+                continue;
+            }
+            const float z = length(ViewFromDepth(vec2(q) + 0.5, DepthAt(q)));
+            const vec3 other = texelFetch(normal_tex, q, 0).rgb * 2.0 - 1.0;
+            const float d = max(0.0, 1.0 - abs(z - distance) / max(0.05 * distance, 1e-4));
+            const float w = d * smoothstep(0.8, 1.0, dot(n, other));
+            const float hit = unpackHalf2x16(floatBitsToUint(reflect_hit[at + 2u])).y;
+            parallax += w * SpecParallax(hit, distance);
+            weight += w;
+        }
+    }
+    return weight > 1e-3 ? parallax / weight : SpecParallax(SpecHitNone, distance);
+}
+#endif
+
 // The specular hit distance per scene pixel, for Ray Reconstruction (SpecHit*). REFLECT_FINAL's
 // main writes every pixel; WATER_SURFACE rewrites those of the forward water.
 layout(binding = 73, r16f) uniform writeonly image2D spec_hit_img;
@@ -7504,12 +7732,31 @@ vec3 WaterShade(ivec2 pixel, vec3 world, vec3 camera, vec3 n, vec3 face, float f
 // The final pixel mixes several independently changing reflection cells. Keep the resulting
 // reflected colour and surface distance together, after the material's Fresnel response.
 layout(binding = 71) uniform texture2D resolved_motion;
+#ifdef RR_LOBE
+// Independent reflection history stores a third word for surface compatibility.
+layout(binding = 83, std430) readonly buffer PreviousReflection {
+    uint previous_reflection[];
+};
+layout(binding = 84, std430) writeonly buffer NextReflection {
+    uint next_reflection[];
+};
+
+uvec2 PreviousRough(uint index) {
+    const uint at = 3u * index;
+    return uvec2(previous_reflection[at], previous_reflection[at + 1u]);
+}
+
+uint PreviousRoughMeta(uint index) {
+    return previous_reflection[3u * index + 2u];
+}
+#else
 layout(binding = 83, std430) readonly buffer PreviousReflection {
     uvec2 previous_reflection[];
 };
 layout(binding = 84, std430) writeonly buffer NextReflection {
     uvec2 next_reflection[];
 };
+#endif
 
 vec3 ResolveRoughReflection(ivec2 pixel, float depth, vec3 world, float view_z, vec3 current) {
     if ((no_history & 1) != 0) {
@@ -7545,7 +7792,15 @@ vec3 ResolveRoughReflection(ivec2 pixel, float depth, vec3 world, float view_z, 
             if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(size)))) {
                 continue;
             }
+#ifdef RR_LOBE
+            const uint index = uint(q.y) * uint(size.x) + uint(q.x);
+            if (PreviousRoughMeta(index) != 0u) {
+                continue;
+            }
+            const uvec2 packed = PreviousRough(index);
+#else
             const uvec2 packed = previous_reflection[q.y * int(size.x) + q.x];
+#endif
             const vec2 bd = unpackHalf2x16(packed.y);
             if (bd.y <= 0.0 || abs(bd.y - expected) > 0.01 * expected + 0.01) {
                 continue;
@@ -7562,6 +7817,10 @@ vec3 ResolveRoughReflection(ivec2 pixel, float depth, vec3 world, float view_z, 
     const float persistence = 0.92 * (1.0 - smoothstep(0.0, 8.0, speed)) * weight;
     return mix(current, history / weight, persistence);
 }
+
+#ifdef RR_LOBE
+#include "rt_lobe_resolve.glsl"
+#endif
 
 void main() {
     const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -7646,6 +7905,9 @@ void main() {
     float spec_hit = depth >= 1.0 ? SpecHitSky : SpecHitNone;
     const uint resolved_index = uint(pixel.y) * uint(size.x) + uint(pixel.x);
     uvec2 resolved_pixel = uvec2(0); // zero distance rejects sky, glass and other excluded pixels
+#ifdef RR_LOBE
+    uint resolved_metadata = 0u;
+#endif
     if (reflected) {
         const vec3 background_view = ViewFromDepth(vec2(pixel) + 0.5, depth);
         vec3 view_pos = background_view;
@@ -7670,6 +7932,32 @@ void main() {
         bool nrd_contributed = false;
 #endif
         uint on_surface = 0u; // for the probe: cells within the depth test
+#ifdef RR_LOBE
+        const uint sample_at = LobeOffset(pixel);
+        const float choice = reflect_hit[sample_at];
+        const bool sampled_pixel = choice >= 0.0 && !glass && !mirror && !window && !water;
+        const vec3 lobe_normal = normalize(surface_normal);
+        const bool stabilize_pixel = spacing != 0 && sampled_pixel && metalness == 0.0 &&
+                                     gloss < WaterMinGloss &&
+                                     ((flags & FlagWet) == 0u ||
+                                      WetAmount(base_gloss, lobe_normal) == 0.0);
+        if (sampled_pixel) {
+            if (stabilize_pixel) {
+                // Preserve the probe's count of current rays while resolving the light below.
+                weight = choice > 0.0 ? 1.0 : 0.0;
+                on_surface = uint(weight);
+            } else if (choice > 0.0) {
+                const vec2 rg = unpackHalf2x16(floatBitsToUint(reflect_hit[sample_at + 1u]));
+                const vec2 bt = unpackHalf2x16(floatBitsToUint(reflect_hit[sample_at + 2u]));
+                sum = vec3(rg, bt.x) * choice;
+                parallax_sum = SpecParallax(bt.y, distance);
+                weight = 1.0;
+                on_surface = 1u;
+            } else {
+                nearest_parallax = LobeGuide(pixel, distance, surface_normal);
+            }
+        } else
+#endif
         for (int y = 0; y < 2; ++y) {
             for (int x = 0; x < 2; ++x) {
                 const ivec2 c = clamp(base + ivec2(x, y), ivec2(0), ivec2(half_size) - 1);
@@ -7708,7 +7996,15 @@ void main() {
         float parallax = weight > 1e-3 ? parallax_sum / weight : nearest_parallax;
         const vec3 world = ToWorld(view_pos);
         const vec3 camera = vec3(inv_view[0].w, inv_view[1].w, inv_view[2].w);
+#ifdef RR_LOBE
+        const vec3 normal = pane ? pane_normal : mirror ? mirror_face : lobe_normal;
+        if (stabilize_pixel) {
+            light = ResolveLobeLight(pixel, depth, world, view_pos.z, distance, normal, gloss,
+                                     parallax, resolved_pixel, resolved_metadata);
+        }
+#else
         const vec3 normal = pane ? pane_normal : mirror ? mirror_face : normalize(surface_normal);
+#endif
         const vec3 soft_light = light; // the cells' soft reflection (the grime's scatter)
         // The pixel's own rays (TraceSharpRays, at most two): the reflection of glass, mirrors,
         // wet ground or water, and the refraction of a pane or water.
@@ -7875,6 +8171,9 @@ void main() {
         // Accumulate only the soft reflection. Water, glass and sharp highlights have
         // their own paths and motion, so their pixels invalidate the previous sample.
         if (spacing != 0 && !glass && !mirror && !window && !water && wet == 0.0 &&
+#ifdef RR_LOBE
+            !stabilize_pixel &&
+#endif
 #ifdef NRD_REFLECT
             // Do not accumulate NRD's already filtered reflection again in the optional stabilizer.
             !(nrd_contributed && weight > 1e-3) &&
@@ -7930,7 +8229,14 @@ void main() {
         atomicAdd(material[127], 1u);
     }
     if (spacing != 0) {
+#ifdef RR_LOBE
+        const uint at = 3u * resolved_index;
+        next_reflection[at] = resolved_pixel.x;
+        next_reflection[at + 1u] = resolved_pixel.y;
+        next_reflection[at + 2u] = resolved_metadata;
+#else
         next_reflection[resolved_index] = resolved_pixel;
+#endif
     }
     // Show glass (debug): the TLAS's glass (MaskGlass) at the pixel or in front of it, cyan;
     // else a mesh marked Glass, not in the TLAS yet, magenta; marked Mirror, yellow.

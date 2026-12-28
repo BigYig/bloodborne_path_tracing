@@ -88,9 +88,15 @@ int main() {
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
            "prefer RR without claiming it is running");
 #ifndef BB_PT_PUBLIC
-    Expect(v.rt_light_sampling == LightSampling::Standard &&
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
                v.rt_active_light_sampling == LightSampling::Standard,
-           "light sampling defaults to Standard");
+           "RR starts with Probabilistic requested and no active frame");
+    v.rt_light_sampling = LightSampling::Standard;
+    SelectPtQuality(High);
+    Expect(v.rt_light_sampling == LightSampling::Standard && v.rt_half_bounce,
+           "quality preserves explicit Standard and the default half rate");
+    Expect(!v.rt_debug_stable_reflections, "rough reflection stabilization defaults off");
+    v.rt_debug_stable_reflections = true;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
     v.rt_light_sampling = LightSampling::RestirGi;
     v.rt_active_light_sampling = LightSampling::R2;
@@ -124,10 +130,13 @@ int main() {
 #ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
+    Expect(v.rt_debug_stable_reflections, "quality preserves the rough reflection comparison");
     Save();
     {
         std::ifstream file(path);
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
+        Expect(ini.find("stable_reflections") == std::string::npos,
+               "rough reflection stabilization is session-only");
         Expect(ini.find("light_sampling") == std::string::npos, "light sampling is session-only");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
         for (const char* key : {"rt_debug_indirect_strength", "rt_debug_bounce_brightness",
@@ -146,6 +155,7 @@ int main() {
     Expect(v.rt_light_sampling == LightSampling::Standard &&
                v.rt_active_light_sampling == LightSampling::Standard,
            "a new session clears light sampling selection and status");
+    Expect(!v.rt_debug_stable_reflections, "a new session resets rough reflection stabilization");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif
@@ -156,20 +166,33 @@ int main() {
     v.rt_active_denoiser = ActiveDenoiser::BuiltIn;
     v.rt_rr_problem = "Unavailable";
     v.rt_nrd_problem = "Unavailable";
-    std::ofstream(path) << "upscaler=dlss\n";
+    std::ofstream(path) << "upscaler=dlss\nrt_half_bounce=0\n";
     Load();
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive &&
                !v.rt_rr_problem.load() && !v.rt_nrd_problem.load(),
            "no stale selection or fallback on a fresh profile");
+#ifndef BB_PT_PUBLIC
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic && !v.rt_half_bounce,
+           "RR sampling default preserves explicit full-rate configuration");
+#endif
     Environment("BB_RT_PATH_DENOISER", "0");
     Load();
     Expect(v.rt_path_denoiser == 0, "denoiser environment override");
+#ifndef BB_PT_PUBLIC
+    Expect(v.rt_light_sampling == LightSampling::Standard,
+           "sampling default follows the denoiser environment override");
+#endif
     Environment("BB_RT_PATH_DENOISER", nullptr);
 
     std::ofstream(path) << "rt_path_denoiser=2\n";
     Load();
 #ifdef BB_NRD
     Expect(v.rt_path_denoiser == 2, "optional NRD selection");
+#ifndef BB_PT_PUBLIC
+    Expect(v.rt_light_sampling == LightSampling::Standard &&
+               v.rt_active_light_sampling == LightSampling::Standard,
+           "NRD starts with Standard sampling");
+#endif
     Expect(!v.rt_debug_nrd_detail && !v.rt_debug_nrd_narrow, "NRD comparisons default off");
     v.rt_debug_nrd_detail = v.rt_debug_nrd_narrow = true;
     Save();

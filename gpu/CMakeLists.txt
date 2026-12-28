@@ -294,6 +294,11 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_path_rr_adaptive_comp TRACE=1 PATH=1 NO_PROBES=1 RR_ADAPTIVE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_rr_adaptive_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_ADAPTIVE=1)
     add_host_shader(rt_bounce.comp rt_bounce_sampling_history_comp PATH=1 SAMPLING_HISTORY=1)
+    # The RR path and both reflection passes share the rough-cell proposal.
+    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_comp TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_comp REFLECT=1 RR_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_comp REFLECT_FINAL=1 RR_LOBE=1)
     # Both denoisers use the same first-hit reservoirs. Only NRD consumes the selected guide.
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1 RESTIR_GI=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1 RESTIR_GI=1)

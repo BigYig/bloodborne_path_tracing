@@ -521,9 +521,9 @@ void Load() {
     v.rt_rr_problem = nullptr;
     v.rt_nrd_problem = nullptr;
 #ifndef BB_PT_PUBLIC
-    v.rt_light_sampling = LightSampling::Standard;
     v.rt_active_light_sampling = LightSampling::Standard;
     v.rt_restir_sky_gain = 1.0f;
+    v.rt_debug_stable_reflections = false;
     v.ResetIndirectLighting();
 #ifdef BB_SHARC
     v.rt_debug_sharc = false;
@@ -687,6 +687,11 @@ void Load() {
             Set(v, key, value);
         }
     }
+#ifndef BB_PT_PUBLIC
+    // Base this session's default on the final startup denoiser selection.
+    v.rt_light_sampling = v.rt_path_denoiser == 1 ? LightSampling::Probabilistic
+                                                 : LightSampling::Standard;
+#endif
     // Direct engine launches retain the explicit A/B overrides. Launcher starts refresh
     // their derived environment from this file in run.py, including after an overlay restart.
     const char* shared = std::getenv("BB_SHARED_GRAPHICS_CONFIG");

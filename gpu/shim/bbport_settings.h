@@ -50,13 +50,14 @@ inline bool UsesHostSharpen(int upscaler, bool active) {
 }
 enum class PtQuality { Low, Med, High, Ultra, Custom };
 #ifndef BB_PT_PUBLIC
-enum class LightSampling { Standard, R2, Adaptive, RestirGi };
+enum class LightSampling { Standard, R2, Adaptive, RestirGi, Probabilistic };
 constexpr const char* LightSamplingName(LightSampling mode) {
     switch (mode) {
     case LightSampling::Standard: return "Standard";
     case LightSampling::R2: return "R2";
     case LightSampling::Adaptive: return "Adaptive";
     case LightSampling::RestirGi: return "ReSTIR GI";
+    case LightSampling::Probabilistic: return "Probabilistic";
     }
     return "Standard";
 }
@@ -913,7 +914,7 @@ struct Values {
     std::atomic<bool> rt_reflect_only{false};
 #ifndef BB_PT_PUBLIC
     // Compare stable rough reflection samples in the current session.
-    std::atomic<bool> rt_debug_stable_reflections{true};
+    std::atomic<bool> rt_debug_stable_reflections{false};
     // Compare the diffuse bounce's floor search during the current session.
     std::atomic<bool> rt_debug_reject_self_floor{false};
     // Use the previous frame for diffuse bounces unless disabled at startup.

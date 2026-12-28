@@ -1648,6 +1648,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                         camera_motion->Depth(), eye_on);
             }
         }
+#ifndef BB_PT_PUBLIC
+        // Frames without a path record can also end the sampling mode.
+        if (!rt_path_recorded && rt_bounce && rt_bounce->ConsumeRrLobeTransition()) {
+            upscaler->ResetRayReconstructionHistory();
+        }
+#endif
         if (upscaler->Enabled()) {
             upscaler->OnDisplayPass(cb_descs[0].first ? cb_descs[0].first : last_colour_target);
         }
@@ -2648,6 +2654,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      }(),
                      .window_lights = rt_marks ? rt_marks->WindowLights()
                                                : std::vector<RtMeshMarks::WindowLightAt>{}});
+#ifndef BB_PT_PUBLIC
+                if (rt_bounce->ConsumeRrLobeTransition()) {
+                    upscaler->ResetRayReconstructionHistory();
+                }
+#endif
 #ifdef BB_SHARC
                 if (path_raw && rt_path_recorded &&
                     (rt_bounce->SharcUsed() != settings.rt_active_sharc.load() ||
