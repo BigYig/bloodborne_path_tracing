@@ -189,6 +189,13 @@ function(add_host_shader FILENAME SHADER_NAME)
     endif()
     if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp")
         list(APPEND DEFINES COMBINED_LAMP_CORE=1)
+        # Keep the ordinary frame layout for the dedicated fog, water and mirror passes.
+        if ("REFLECT=1" IN_LIST DEFINES OR
+            ("REFLECT_FINAL=1" IN_LIST DEFINES AND NOT SHADER_NAME MATCHES "_(fog|air|water|mirror)_") OR
+            ("TRACE=1" IN_LIST DEFINES AND "PATH=1" IN_LIST DEFINES AND
+             NOT "PATH_CLOSE=1" IN_LIST DEFINES AND NOT "BB_SHARC_UPDATE=1" IN_LIST DEFINES))
+            list(APPEND DEFINES REFLECTION_TESTS=1)
+        endif()
     endif()
     if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
         "FOG_INTEGRATE=1" IN_LIST DEFINES)

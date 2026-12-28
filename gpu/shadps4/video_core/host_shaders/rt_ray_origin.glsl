@@ -7,6 +7,40 @@ struct PreciseRayOrigin {
     float depth_delta;
 };
 
+#ifdef REFLECTION_TESTS
+bool OriginNeighbourOnPlane(vec3 delta, vec3 view_normal) {
+    // Reject a missing or unbounded step before forming dot products with invalid coordinates.
+    if (any(greaterThanEqual(floatBitsToUint(delta) & uvec3(0x7fffffffu), uvec3(0x7f800000u)))) {
+        return false;
+    }
+    const float step_sq = dot(delta, delta);
+    const float height = dot(delta, view_normal);
+    return step_sq > 0.0 && !NonFinite(step_sq) && height * height <= 0.0004 * step_sq;
+}
+
+// Use the standard bias only inside well-sampled planes with a reliable launch normal.
+bool StandardBiasForPlanarOrigin(float distance, vec3 to_camera, vec3 raster_normal,
+                                 vec3 shading_normal, vec3 view_cross, vec3 left, vec3 right,
+                                 vec3 up, vec3 down) {
+    const float shade_sq = dot(shading_normal, shading_normal);
+    const float area_sq = dot(view_cross, view_cross);
+    if (!(distance >= 2.0 && raster_normal.y >= -0.7 &&
+          dot(raster_normal, to_camera) >= 0.35 * distance &&
+          shade_sq >= 0.25 && shade_sq <= 2.25 && area_sq > 1e-24 && !NonFinite(area_sq))) {
+        return false;
+    }
+    const vec3 shade = shading_normal * inversesqrt(shade_sq);
+    if (!(shade.y >= -0.7 && dot(raster_normal, shade) >= 0.98)) {
+        return false;
+    }
+    const vec3 view_normal = view_cross * inversesqrt(area_sq);
+    return OriginNeighbourOnPlane(left, view_normal) &&
+           OriginNeighbourOnPlane(right, view_normal) &&
+           OriginNeighbourOnPlane(up, view_normal) &&
+           OriginNeighbourOnPlane(down, view_normal);
+}
+#endif
+
 bool ReconstructRayOrigin(rayQueryEXT query, vec3 world, float distance, vec3 direction,
                           vec3 raster_normal, out PreciseRayOrigin origin) {
     const float depth_delta = rayQueryGetIntersectionTEXT(query, true) - distance;

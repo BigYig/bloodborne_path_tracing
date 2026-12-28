@@ -2514,6 +2514,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                              : 0,
                      .cache_generation = rt_cache->Generation(),
                      .mark_revision = rt_marks ? rt_marks->LightingRevision() : 0,
+#ifndef BB_PT_PUBLIC
+                     .glass_coverage = rt_accel->GlassCoveragePending()
+                                           ? nullptr
+                                           : &rt_accel->GlassCoverage(),
+#endif
                      .probe_u = settings.probe_u,
                      .probe_v = settings.probe_v,
                      .surface_table = rt_cache->SurfaceTable(),

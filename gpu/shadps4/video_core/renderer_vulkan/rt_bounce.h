@@ -387,6 +387,10 @@ public:
         u64 cache_generation = 0;
         /// A mesh edit or a different set of active overrides changes cached lighting only.
         u64 mark_revision = 0;
+#ifndef BB_PT_PUBLIC
+        // Null during a mark transition. Search the whole screen until the next TLAS build.
+        const Rt::GlassCoverage* glass_coverage = nullptr;
+#endif
         /// The GI probe (`RT GI: probe` in the log): the menu's cursor over the frame, as a
         /// fraction of its size (negative: none).
         float probe_u = -1.0f, probe_v = -1.0f;
@@ -2037,6 +2041,8 @@ private:
     std::array<u32, 12> reflect_probe_last{}; ///< the reflection probe's counters (log)
     bool reflect_origins = false;
 #ifndef BB_PT_PUBLIC
+    bool marked_glass_only = false;
+    bool selective_origins = false;
     // Reports crossing the switch cannot compare origins until older GPU work finishes.
     u64 reflect_origins_transition_tick = 0;
     u32 reflect_origins_probe_last = 0; ///< material word 3, exact matches at the probe

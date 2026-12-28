@@ -2,6 +2,7 @@
 // Mesh marks file (gpu/shadps4/video_core/renderer_vulkan/rt_mesh_marks_file.cpp): an older
 // file's marks, the values a placed mesh's mark keeps over its model's, and the file written
 // and read back.
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -9,6 +10,10 @@
 #include <vector>
 
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_mesh_marks.h"
+#ifndef BB_PT_PUBLIC
+#include "gpu/shadps4/video_core/renderer_vulkan/rt_forward_pane.h"
+#include "gpu/shadps4/video_core/renderer_vulkan/rt_glass_coverage.h"
+#endif
 
 using Vulkan::RtMeshMarks;
 using namespace BbSettings;
@@ -445,6 +450,68 @@ void TestScopedEditing() {
     assert(M::Resolve(shared, nullptr, CurtainModel, Curtain).bits == 0);
 }
 
+#ifndef BB_PT_PUBLIC
+void TestGlassCoverage() {
+    using Vulkan::Rt::ForwardPaneMask;
+    using Vulkan::Rt::GlassCoverage;
+    constexpr std::array<float, 12> view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    constexpr std::array<float, 2> size{1706, 960};
+    constexpr std::array<float, 4> positive_z{1, 1, 1, -1}, negative_z{1, 1, 1, 1};
+    constexpr GlassCoverage::Tiles empty{};
+    const auto full = GlassCoverage::Full();
+    GlassCoverage coverage;
+    const auto project = [&](const auto& proj, std::array<float, 2> jitter = {}) {
+        return coverage.Project(view, proj, size, jitter);
+    };
+    assert(project(positive_z) == empty);
+    assert(coverage.MarkedInstances() == 0 && coverage.MaskGlassInstances() == 0);
+
+    // A marked pane remains a surface when light through glass is off.
+    constexpr u32 GlassMask = 0x20u;
+    coverage.AddMarkedInstance((ForwardPaneMask(false, true) & GlassMask) != 0, true,
+                               {0.9f, 0.9f, 5}, {1.1f, 1.1f, 5});
+    const auto marked = project(positive_z);
+    assert(marked != full && (marked[6] & Bit(19)) != 0);
+    assert(coverage.MarkedInstances() == 1 && coverage.MaskGlassInstances() == 0);
+    coverage.AddMarkedInstance((ForwardPaneMask(true, false) & GlassMask) != 0, true,
+                               {-1, -1, 5}, {-1, -1, 5});
+    const auto both = project(positive_z);
+    assert((both[6] & Bit(19)) != 0 && (both[9] & Bit(12)) != 0);
+    assert(coverage.MarkedInstances() == 2 && coverage.MaskGlassInstances() == 1);
+
+    coverage.Clear();
+    assert(project(positive_z) == empty);
+    assert(coverage.MarkedInstances() == 0 && coverage.MaskGlassInstances() == 0);
+    coverage.AddMarkedInstance(true, true, {-1, -1, -5}, {-1, -1, -5});
+    assert((project(negative_z)[6] & Bit(19)) != 0);
+    assert(project(positive_z) == empty);
+    coverage.AddMarkedInstance(true, true, {20, 10, 5}, {25, 15, 10});
+    assert(project(positive_z) == empty);
+
+    coverage.Clear();
+    coverage.AddMarkedInstance(true, true, {-1, -1, -5}, {1, 1, 5});
+    assert(project(positive_z) == full && project(negative_z) == full);
+    coverage.Clear();
+    coverage.AddMarkedInstance(true, false, {}, {});
+    assert(project(positive_z) == full);
+    coverage.Clear();
+    coverage.AddMarkedInstance(true, true, {1, 0, 5}, {-1, 0, 5});
+    assert(project(positive_z) == full);
+    coverage.Clear();
+    coverage.SetUncertain();
+    assert(project(positive_z) == full);
+    assert(coverage.MarkedInstances() == 0 && coverage.MaskGlassInstances() == 0);
+    coverage.Clear();
+    assert(project(positive_z) == empty);
+
+    coverage.AddMarkedInstance(true, true, {0, 0, 5}, {0, 0, 5});
+    const auto left = project(positive_z, {-8, 0});
+    const auto right = project(positive_z, {8, 0});
+    assert((left[8] & Bit(15)) != 0 && (left[8] & Bit(16)) == 0);
+    assert((right[8] & Bit(16)) != 0 && (right[8] & Bit(15)) == 0);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -456,6 +523,9 @@ int main() {
     TestResolve();
     TestForceBeamDirection();
     TestScopedEditing();
+#ifndef BB_PT_PUBLIC
+    TestGlassCoverage();
+#endif
     std::puts("rt mesh marks: ok");
     return 0;
 }

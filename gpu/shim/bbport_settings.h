@@ -928,8 +928,12 @@ struct Values {
     std::atomic<bool> rt_debug_manual_static_foliage{false};
     // Compare stable rough reflection samples in the current session.
     std::atomic<bool> rt_debug_stable_reflections{false};
+    // Use marked glass meshes and their projected bounds to limit pane searches.
+    std::atomic<bool> rt_debug_marked_glass{true};
     // Spread repeated mesh index checks across frames to avoid checking all meshes together.
     std::atomic<bool> rt_debug_stagger_indices{true};
+    // Compare reserving precise ray origins for edges and uncertain surfaces.
+    std::atomic<bool> rt_debug_selective_origins{false};
     // Compare the diffuse bounce's floor search during the current session.
     std::atomic<bool> rt_debug_reject_self_floor{false};
     // Use the previous frame for diffuse bounces unless disabled at startup.

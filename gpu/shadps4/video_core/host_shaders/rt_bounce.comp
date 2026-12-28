@@ -124,7 +124,12 @@ layout(binding = 0, std430) readonly buffer Frame {
                        // diffuse colour, flags (LampFresh, LampTransient, LampFalloff);
                        // specular colour, the specular exponent scale (float 7 of the light's
                        // record; negated for a family-B light shader, SpecLobe)
+#ifdef REFLECTION_TESTS
+    vec4 lamp_shape[768]; // same three rows per lamp, including inactive slots
+    uvec4 glass_tiles[4]; // 32 columns by 16 rows, reprojected from the current marked meshes
+#else
     vec4 lamp_shape[]; // three per light: its shape (zero: a point lamp; LampPanel, LampBall)
+#endif
 };
 
 // A lamp's flags (lights[3i + 1].a; RtBounce::Record). 1: the lamp is new in its slot, so its
@@ -454,9 +459,33 @@ const uint MarkFoliage = 1u, MarkNotFoliage = 2u, MarkGlass = 4u, MarkMirror = 8
 // The entry's second word (EntryMore). MoreNotMetal: the mesh is not metal, however much it
 // reflects; Sharp highlights and Metal reflections leave it alone (Metalness).
 const uint MoreNotMetal = 1u;
-// Whether a bright-specular pixel on a mesh with these marks (0: none, or no mesh known) is
-// glass: its glass marks decide, else a pure white specular colour (`white`, the game's glass).
+// Only primary rays share these screen bounds. A reflection can still reach a pane off screen.
+bool GlassPossible(ivec2 pixel) {
+#ifdef REFLECTION_TESTS
+    if ((test & PathMarkedGlassOnly) != 0u) {
+        const ivec2 tile = clamp(pixel * ivec2(32, 16) / ivec2(size), ivec2(0), ivec2(31, 15));
+        return (glass_tiles[tile.y / 4][tile.y % 4] & (1u << tile.x)) != 0u;
+    }
+#endif
+    return true;
+}
+
+bool PanePossible(ivec2 pixel) {
+#ifdef REFLECTION_TESTS
+    if ((test & PathNoGlassPanes) != 0u) {
+        return false;
+    }
+#endif
+    return GlassPossible(pixel);
+}
+
+// A white specular colour alone can also indicate other shiny materials.
 bool GlassByMarks(uint marks, bool white) {
+#ifdef REFLECTION_TESTS
+    if ((test & PathMarkedGlassOnly) != 0u) {
+        return (marks & MarkGlass) != 0u;
+    }
+#endif
     if ((marks & (MarkGlass | MarkMirror | MarkNotGlass | MarkWindow)) != 0u) {
         return (marks & MarkGlass) != 0u;
     }
@@ -721,15 +750,15 @@ bool MirrorAt(ivec2 pixel, vec3 world, vec3 camera, float game_gloss, out vec3 f
 // Whether a bright-specular pixel on mesh `entry` (~0u: none) is glass: by the mesh's marks,
 // else by a pure white specular colour (`white`). See GlassByMarks.
 bool GlassVerdict(uint entry, bool white) {
-    return entry >= GlassEntries ? white : GlassByMarks(EntryMarks(entry), white);
+    return GlassByMarks(entry < GlassEntries ? EntryMarks(entry) : 0u, white);
 }
 
 // Glass at a scene pixel (its surface at `world`): a bright specular colour on a mesh marked
 // Glass, or a pure white one on a mesh without glass marks.
 bool GlassAt(ivec2 pixel, vec3 world, vec3 camera) {
     const vec3 c = texelFetch(colour_tex, pixel, 0).rgb;
-    if (min(c.r, min(c.g, c.b)) < 0.5) {
-        return false; // not bright
+    if (min(c.r, min(c.g, c.b)) < 0.5 || !GlassPossible(pixel)) {
+        return false;
     }
     float t;
     vec3 face;
@@ -3732,6 +3761,12 @@ float PixelLeafFactor(vec3 camera, vec3 world, float distance, bool leaves, bool
     }
 #endif
     if (!leaves) {
+#ifdef REFLECTION_TESTS
+        // The glass decision is independent of leaf transmission.
+        if ((test & PathMarkedGlassOnly) != 0u) {
+            leaf_marks = EntryMarks(EntryOf(custom, geometry)) & MarkGlass;
+        }
+#endif
         return 0.0; // The camera light uses the committed hit, without applying foliage marks.
     }
     const uint entry = EntryOf(custom, geometry);
@@ -4931,10 +4966,14 @@ void main() {
     }
     const vec3 view_pos = ViewFromDepth(vec2(pixel) + 0.5, depth);
     // The geometric normal from depth (as TRACE): rays leave from its side.
-    const vec3 left = ViewFromDepth(vec2(pixel) + vec2(-0.5, 0.5), DepthAt(pixel - ivec2(1, 0)));
-    const vec3 right = ViewFromDepth(vec2(pixel) + vec2(1.5, 0.5), DepthAt(pixel + ivec2(1, 0)));
-    const vec3 up = ViewFromDepth(vec2(pixel) + vec2(0.5, -0.5), DepthAt(pixel - ivec2(0, 1)));
-    const vec3 down = ViewFromDepth(vec2(pixel) + vec2(0.5, 1.5), DepthAt(pixel + ivec2(0, 1)));
+    const float left_depth = DepthAt(pixel - ivec2(1, 0));
+    const float right_depth = DepthAt(pixel + ivec2(1, 0));
+    const float up_depth = DepthAt(pixel - ivec2(0, 1));
+    const float down_depth = DepthAt(pixel + ivec2(0, 1));
+    const vec3 left = ViewFromDepth(vec2(pixel) + vec2(-0.5, 0.5), left_depth);
+    const vec3 right = ViewFromDepth(vec2(pixel) + vec2(1.5, 0.5), right_depth);
+    const vec3 up = ViewFromDepth(vec2(pixel) + vec2(0.5, -0.5), up_depth);
+    const vec3 down = ViewFromDepth(vec2(pixel) + vec2(0.5, 1.5), down_depth);
     const vec3 dx = abs(right.z - view_pos.z) < abs(view_pos.z - left.z) ? right - view_pos
                                                                          : view_pos - left;
     const vec3 dy = abs(down.z - view_pos.z) < abs(view_pos.z - up.z) ? down - view_pos
@@ -4956,8 +4995,8 @@ void main() {
     //   and a surface turned to match it would go black every few frames. The rays leave from
     //   the G-buffer normal's side there.
     const float NormalsOppose = -0.2, FacesAway = -0.1;
-    vec3 n = texelFetch(normal_tex, pixel, 0).rgb * 2.0 - 1.0;
-    n = dot(n, n) > 0.01 ? normalize(n) : ng;
+    const vec3 raw_normal = texelFetch(normal_tex, pixel, 0).rgb * 2.0 - 1.0;
+    vec3 n = dot(raw_normal, raw_normal) > 0.01 ? normalize(raw_normal) : ng;
     const vec3 surface_n = n; // the G-buffer's, as the reflections read it
     if (dot(n, ng) < NormalsOppose) {
         if (dot(n, normalize(camera - world)) < FacesAway) {
@@ -4992,11 +5031,30 @@ void main() {
 #ifdef RR_LOBE
     const bool need_leaf_hit = true; // also classify the pixels sitting out this frame
 #else
-    const bool need_leaf_hit = leaves || camera_row != 0u;
+    bool need_leaf_hit = leaves || camera_row != 0u;
+#ifdef REFLECTION_TESTS
+    if (!need_leaf_hit && (test & PathMarkedGlassOnly) != 0u && specular &&
+        (flags & FlagPhysical) != 0u && GlassPossible(pixel)) {
+        const vec3 c = texelFetch(path_colour_tex, pixel, 0).rgb;
+        need_leaf_hit = min(c.r, min(c.g, c.b)) >= 0.5;
+    }
 #endif
-    const bool find_origin = (test & PathPreciseOrigins) != 0u && !skip_bounce &&
-                             !NonFinite(distance) && distance > 0.0 &&
-                             dot(ng_world, ng_world) > 0.0;
+#endif
+    bool find_origin = (test & PathPreciseOrigins) != 0u && !skip_bounce &&
+                       !NonFinite(distance) && distance > 0.0 &&
+                       dot(ng_world, ng_world) > 0.0;
+#ifdef REFLECTION_TESTS
+    if (find_origin && (test & PathSelectiveOrigins) != 0u &&
+        all(greaterThan(pixel, ivec2(0))) && all(lessThan(pixel + 1, ivec2(size)))) {
+        const vec4 neighbours = vec4(left_depth, right_depth, up_depth, down_depth);
+        if (depth >= 0.0 && all(greaterThanEqual(neighbours, vec4(0.0))) &&
+            all(lessThan(neighbours, vec4(1.0)))) {
+            find_origin = !StandardBiasForPlanarOrigin(
+                distance, camera - world, raster_normal, raw_normal, ng_cross,
+                left - view_pos, right - view_pos, up - view_pos, down - view_pos);
+        }
+    }
+#endif
     const bool white_specular =
         find_origin && specular && IsGlass(texelFetch(path_colour_tex, pixel, 0).rgb);
     const float leaf_factor = need_leaf_hit || find_origin
@@ -5212,7 +5270,7 @@ void main() {
     // threshold, so deducting the full Schlick would turn carpets black edge-on.
     // The game's glass look reflects as glass (REFLECT_FINAL: GlassF0, the full grazing term),
     // not by its white specular colour's F0 of 1, which would leave it no diffuse light at
-    // all. The mesh's marks are known only with Light through leaves on.
+    // all. Marked-only mode uses the shared surface hit even with leaf transmission off.
     float diffuse_keep = 1.0;
     if ((flags & FlagPhysical) != 0u && spec_power > 0.0) {
         const float n_v = clamp(dot(n, spec_view), 0.0, 1.0);
@@ -6181,8 +6239,16 @@ layout(binding = 22, std430) buffer Material {
 };
 
 // Use the smaller depth step along each axis and discard steps across large depth changes.
-vec3 ReflectDepthStep(ivec2 pixel, ivec2 axis, vec3 view_pos) {
+vec3 ReflectDepthStep(ivec2 pixel, ivec2 axis, vec3 view_pos
+#ifdef REFLECTION_TESTS
+                      , out vec3 negative, out vec3 positive
+#endif
+) {
     vec3 step = vec3(0.0);
+#ifdef REFLECTION_TESTS
+    negative = vec3(0.0);
+    positive = vec3(0.0);
+#endif
     float gap = 0.05 * abs(view_pos.z);
     for (int side = -1; side <= 1; side += 2) {
         const ivec2 p = pixel + side * axis;
@@ -6194,6 +6260,15 @@ vec3 ReflectDepthStep(ivec2 pixel, ivec2 axis, vec3 view_pos) {
             continue;
         }
         const vec3 delta = ViewFromDepth(vec2(p) + 0.5, depth) - view_pos;
+#ifdef REFLECTION_TESTS
+        if (depth >= 0.0) {
+            if (side < 0) {
+                negative = delta;
+            } else {
+                positive = delta;
+            }
+        }
+#endif
         if (abs(delta.z) < gap) {
             gap = abs(delta.z);
             step = float(side) * delta;
@@ -6203,14 +6278,22 @@ vec3 ReflectDepthStep(ivec2 pixel, ivec2 axis, vec3 view_pos) {
 }
 
 // Match the drawn surface before replacing the bias. Uncertain hits keep the original start.
-bool ReflectPreciseOrigin(ivec2 pixel, vec3 view_pos, vec3 camera, vec3 world, float distance,
-                          bool white_specular, out PreciseRayOrigin origin) {
+bool ReflectPreciseOrigin(ivec2 pixel, float depth, vec3 view_pos, vec3 camera, vec3 world,
+                          float distance, vec3 shading_normal, bool white_specular,
+                          out PreciseRayOrigin origin) {
     if (NonFinite(distance) || !(distance > 0.0)) {
         return false;
     }
+#ifdef REFLECTION_TESTS
+    vec3 left, right, up, down;
+    const vec3 dx = ReflectDepthStep(pixel, ivec2(1, 0), view_pos, left, right);
+    const vec3 dy = ReflectDepthStep(pixel, ivec2(0, 1), view_pos, up, down);
+#else
     const vec3 dx = ReflectDepthStep(pixel, ivec2(1, 0), view_pos);
     const vec3 dy = ReflectDepthStep(pixel, ivec2(0, 1), view_pos);
-    vec3 raster_normal = ToWorldDirection(cross(dy, dx));
+#endif
+    const vec3 view_cross = cross(dy, dx);
+    vec3 raster_normal = ToWorldDirection(view_cross);
     const float area = length(raster_normal);
     if (NonFinite(area) || !(area > 1e-12)) {
         return false;
@@ -6220,6 +6303,14 @@ bool ReflectPreciseOrigin(ivec2 pixel, vec3 view_pos, vec3 camera, vec3 world, f
     if (dot(raster_normal, direction) > 0.0) {
         raster_normal = -raster_normal;
     }
+
+#ifdef REFLECTION_TESTS
+    if ((test & PathSelectiveOrigins) != 0u && depth >= 0.0 && !white_specular &&
+        StandardBiasForPlanarOrigin(distance, camera - world, raster_normal, shading_normal,
+                                    view_cross, left, right, up, down)) {
+        return false;
+    }
+#endif
 
     const float reach = 0.02;
     rayQueryEXT query;
@@ -6413,7 +6504,7 @@ void main() {
 #ifdef RR_LOBE
                       !pixel_pass &&
 #endif
-                      (flags & FlagSeeThrough) != 0u &&
+                      (flags & FlagSeeThrough) != 0u && PanePossible(pixel) &&
                       PaneInFront(camera, surface, pane_t, pane_normal);
     const vec3 world =
         pane ? camera + (surface - camera) * (pane_t / max(length(surface - camera), 1e-6))
@@ -6501,8 +6592,8 @@ void main() {
     const bool use_origin =
         (test & PathTestReflectOrigins) != 0u && plain && !window &&
         ((flags & FlagWet) == 0u || WetAmountAt(base_gloss, normal, wet_gloss) == 0.0) &&
-        ReflectPreciseOrigin(pixel, view_pos, camera, world, distance, IsGlass(specular_colour),
-                             precise_origin);
+        ReflectPreciseOrigin(pixel, depth, view_pos, camera, world, distance, surface_normal,
+                             IsGlass(specular_colour), precise_origin);
     const float n_v = dot(normal, v);
     if (n_v < 0.02) {
         normal = normalize(normal + v * (0.02 - n_v)); // normal maps can face away
@@ -7927,7 +8018,8 @@ void main() {
     // for only next to cells where REFLECT found one.
     float pane_t = 0.0;
     vec3 pane_normal = vec3(0.0);
-    const bool pane_near = depth < 1.0 && (flags & FlagSeeThrough) != 0u && PaneNear(pixel);
+    const bool pane_near = depth < 1.0 && (flags & FlagSeeThrough) != 0u &&
+                           PanePossible(pixel) && PaneNear(pixel);
     const bool pane = pane_near && PaneInFront(eye, surface, pane_t, pane_normal);
     // Path-traced water (a marked water surface), glass (bright specular: GlassAt) and
     // mirrors (smooth dielectric: MirrorAt) need the mesh at the pixel: one ray to the surface
@@ -7937,7 +8029,8 @@ void main() {
     const vec3 surface_normal = texelFetch(normal_tex, pixel, 0).rgb * 2.0 - 1.0;
     const bool water_maybe =
         !pane && depth < 1.0 && (flags & FlagWater) != 0u && game_gloss >= WaterMinGloss;
-    const bool glass_maybe = !pane && depth < 1.0 && min(colour.r, min(colour.g, colour.b)) >= 0.5;
+    const bool glass_maybe = !pane && depth < 1.0 &&
+                             min(colour.r, min(colour.g, colour.b)) >= 0.5 && GlassPossible(pixel);
     const bool mirror_maybe = !pane && depth < 1.0 && game_gloss >= 0.85 &&
                               max(colour.r, max(colour.g, colour.b)) <= 0.316;
     // A marked tinted window: only next to the cells REFLECT found one at (WindowNear).
@@ -8334,13 +8427,17 @@ void main() {
         const vec3 surface = ToWorld(ViewFromDepth(vec2(pixel) + 0.5, depth));
         const vec3 d = surface - eye;
         const float len = length(d);
-        rayQueryEXT query;
-        rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, MaskGlass, eye, 0.0, d / len,
-                              len * 1.02 + 0.05);
-        while (rayQueryProceedEXT(query)) {
+        bool saw_pane = false;
+        if (PanePossible(pixel)) {
+            rayQueryEXT query;
+            rayQueryInitializeEXT(query, tlas, gl_RayFlagsOpaqueEXT, MaskGlass, eye, 0.0, d / len,
+                                  len * 1.02 + 0.05);
+            while (rayQueryProceedEXT(query)) {
+            }
+            saw_pane = rayQueryGetIntersectionTypeEXT(query, true) !=
+                       gl_RayQueryCommittedIntersectionNoneEXT;
         }
-        if (rayQueryGetIntersectionTypeEXT(query, true) !=
-            gl_RayQueryCommittedIntersectionNoneEXT) {
+        if (saw_pane) {
             reflection += vec3(0.0, 0.5, 0.6);
         } else {
             const uint entry = EntryAt(surface, eye);

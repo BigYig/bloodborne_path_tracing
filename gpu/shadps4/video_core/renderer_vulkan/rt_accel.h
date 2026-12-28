@@ -25,6 +25,9 @@
 #include <vector>
 
 #include "common/types.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/renderer_vulkan/rt_glass_coverage.h"
+#endif
 #include "video_core/renderer_vulkan/rt_range_allocator.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
@@ -81,6 +84,14 @@ public:
     [[nodiscard]] const std::vector<u8>& MarkedGlassEntries() const noexcept {
         return marked_glass;
     }
+#ifndef BB_PT_PUBLIC
+    [[nodiscard]] const Rt::GlassCoverage& GlassCoverage() const noexcept {
+        return glass_coverage;
+    }
+    [[nodiscard]] bool GlassCoveragePending() const noexcept {
+        return glass_changed;
+    }
+#endif
     /// "Light through glass". Off: the marked glass stays opaque.
     void SetGlassThrough(bool through) {
         glass_changed |= through != glass_through;
@@ -391,6 +402,11 @@ private:
     std::vector<u32> marked_hidden; ///< sorted cache indices excluded from the TLAS
     std::vector<u32> hidden_snapshot; ///< reused storage for the next frame
     std::vector<u8> marked_glass; ///< per cache entry: 1 = glass (SetMarkedGlass)
+#ifndef BB_PT_PUBLIC
+    Rt::GlassCoverage glass_coverage;
+    std::vector<u32> marked_glass_indices;
+    std::vector<u8> glass_merged_cells;
+#endif
     std::vector<u8> marked_tinted_panes; ///< per cache entry: 1 = explicitly tinted forward pane
     bool glass_changed = false;    ///< rebuild the TLAS at the next frame start
     bool glass_through = true;     ///< SetGlassThrough

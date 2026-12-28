@@ -368,6 +368,11 @@ void RtAccel::Reset() {
     marked_glass.clear();
     marked_tinted_panes.clear();
     glass_changed = false;
+#ifndef BB_PT_PUBLIC
+    glass_coverage.Clear();
+    marked_glass_indices.clear();
+    glass_merged_cells.clear();
+#endif
 }
 
 bool RtAccel::UpdateHidden(const RtMeshMarks* marks) {
@@ -2007,9 +2012,22 @@ void RtAccel::BuildTlas() {
 #else
     constexpr u32 RasterAlpha = 0;
 #endif
+    const auto entries = cache.Entries();
+#ifndef BB_PT_PUBLIC
+    glass_coverage.Clear();
+    glass_merged_cells.assign(marked_glass_indices.empty() ? 0 : cells.size(), 0);
+    bool marked_dynamic = false;
+    for (const u32 i : marked_glass_indices) {
+        if (i < merge.size() && merge[i].live) {
+            glass_merged_cells[merge[i].cell] = 1;
+        }
+        marked_dynamic |= i < entries.size() && !entries[i].evicted && entries[i].dynamic;
+    }
+#endif
     u32 count = 0;
     // The merged cells first (one instance each; their members have no instance of their own).
-    for (const auto& cell : cells) {
+    for (size_t index = 0; index < cells.size(); ++index) {
+        const auto& cell = cells[index];
         if (!cell.address || count >= MaxInstances) {
             continue;
         }
@@ -2026,6 +2044,12 @@ void RtAccel::BuildTlas() {
         instance_data.instanceShaderBindingTableRecordOffset =
             RasterMerged | (cell.foliage ? RasterAlpha : 0u);
         instance_data.accelerationStructureReference = cell.address;
+#ifndef BB_PT_PUBLIC
+        // A marked mesh can still be inside a merged BLAS while its removal waits.
+        if (!glass_merged_cells.empty() && glass_merged_cells[index]) {
+            glass_coverage.AddMarkedInstance(false, !cell.foliage, cell.min, cell.max);
+        }
+#endif
     }
     // BB_RT_NO_DYNAMIC leaves the animated meshes out of the TLAS: bit 0 the opaque ones, bit 1
     // the alpha-tested ones (hair, capes). This isolates either group during hang diagnosis.
@@ -2039,7 +2063,6 @@ void RtAccel::BuildTlas() {
         }
         return v;
     }();
-    const auto entries = cache.Entries();
     const auto eligible = [&](u32 i) {
         const auto& entry = entries[i];
         return blas[i].address && built_serial[i] == entry.serial && !entry.evicted &&
@@ -2097,7 +2120,18 @@ void RtAccel::BuildTlas() {
         instance_data.instanceShaderBindingTableRecordOffset =
             entry.raster | (entry.alpha ? RasterAlpha : 0u);
         instance_data.accelerationStructureReference = blas[i].address;
+#ifndef BB_PT_PUBLIC
+        if (marked_as_glass) {
+            // Animated refits can move outside the cache's last box.
+            const bool bounded = entry.bounded && !entry.movable && !blas[i].update_scratch;
+            glass_coverage.AddMarkedInstance((instance_data.mask & MaskGlass) != 0, bounded,
+                                             entry.min, entry.max);
+        }
+#endif
     }
+#ifndef BB_PT_PUBLIC
+    const u32 static_count = count;
+#endif
     if (dynamic_live && !(no_dynamic & 1) && count < MaxInstances) {
         VkAccelerationStructureInstanceKHR& instance_data = out[count++];
         instance_data = {};
@@ -2138,6 +2172,12 @@ void RtAccel::BuildTlas() {
                               VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
         instance_data.accelerationStructureReference = dynamic_alpha_address;
     }
+#ifndef BB_PT_PUBLIC
+    // The animated BLASes combine multiple draws and carry no cache entry bounds.
+    if (marked_dynamic && count != static_count) {
+        glass_coverage.SetUncertain();
+    }
+#endif
     tlas_instances = count;
     ++tlas_generation;
     instance_ticks[slot] = scheduler.CurrentTick();
@@ -2325,7 +2365,15 @@ bool RtAccel::SetMarkedGlass(u64 generation, const std::vector<u32>& glass,
                 "of a marked mesh)\n",
                 total, added, removed, same_mesh);
     u32 lines = 0;
+#ifndef BB_PT_PUBLIC
+    marked_glass_indices.clear();
+#endif
     for (size_t i = 0; i < now.size(); ++i) {
+#ifndef BB_PT_PUBLIC
+        if (now[i]) {
+            marked_glass_indices.push_back(u32(i));
+        }
+#endif
         if (now[i] && !marked_glass[i] && ++lines <= 16) {
             const auto& entry = entries[i];
             std::printf("RT glass:   + entry %zu: ps %08x, %u triangles, %.2f x %.2f x %.2f m "

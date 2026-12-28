@@ -3939,6 +3939,15 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Optionally smooths rough reflections across frames and starts off each launch. "
              "With Probabilistic sampling, it can cause bright flicker in motion.");
         ImGui::EndDisabled();
+        ImGui::BeginDisabled(!s.rt_reflect);
+        bool marked_glass = s.rt_debug_marked_glass;
+        if (ImGui::Checkbox("Marked glass only", &marked_glass)) {
+            LogToggle("Marked glass only", marked_glass);
+            s.rt_debug_marked_glass = marked_glass;
+        }
+        Hint("Limits glass to marked meshes and skips pane searches outside their projected "
+             "bounds. Mirrors and tinted windows keep their own rules. Applies for this session.");
+        ImGui::EndDisabled();
         bool stagger_indices = s.rt_debug_stagger_indices;
         if (ImGui::Checkbox("Stagger mesh index checks", &stagger_indices)) {
             LogToggle("Stagger mesh index checks", stagger_indices);
@@ -3946,6 +3955,17 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         Hint("Checks mesh indices on first use and spreads repeat checks across frames. "
              "Each repeat check is due within 32 frames. Applies for this session.");
+        ImGui::BeginDisabled(!s.rt_precise_ray_origins &&
+                             !(s.rt_reflect && s.rt_precise_reflection_origins));
+        bool selective_origins = s.rt_debug_selective_origins;
+        if (ImGui::Checkbox("Selective ray origins", &selective_origins)) {
+            LogToggle("Selective ray origins", selective_origins);
+            s.rt_debug_selective_origins = selective_origins;
+        }
+        Hint("Uses the regular ray offset on low-risk surfaces and keeps precise origins at "
+             "edges and uncertain surfaces. Requires Precise ray origins or Precise reflection "
+             "origins with reflections enabled. Applies for this session.");
+        ImGui::EndDisabled();
         bool reject_self_floor = s.rt_debug_reject_self_floor;
         if (ImGui::Checkbox("Ignore false floor hits", &reject_self_floor)) {
             LogToggle("Ignore false floor hits", reject_self_floor);

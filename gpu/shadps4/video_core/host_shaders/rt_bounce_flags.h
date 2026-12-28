@@ -98,6 +98,12 @@ RT_FLAG(PathManualStaticFoliage, 9) // classify static foliage by mesh marks
 RT_FLAG(PathCombinedLampCore, 10) // trace static and character lamp blockers together
 #endif
 
+#if defined(REFLECTION_TESTS) || (defined(__cplusplus) && !defined(BB_PT_PUBLIC))
+RT_FLAG(PathMarkedGlassOnly, 12)  // classify only marked glass and use projected coverage
+RT_FLAG(PathSelectiveOrigins, 13) // keep the ordinary bias on smooth interiors
+RT_FLAG(PathNoGlassPanes, 14)     // the current TLAS has no instance with the glass mask
+#endif
+
 #undef RT_FLAG
 #ifdef __cplusplus
 } // namespace Vulkan

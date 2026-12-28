@@ -1215,7 +1215,8 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     // BB_RT_PATH_TEST (PathTest* in rt_bounce_flags.h): cost tests that skip parts on every pixel.
     if (const char* env = std::getenv("BB_RT_PATH_TEST"); env) {
         path_test = u32(std::strtoul(env, nullptr, 0)) &
-                    ~(PathTestRejectSelfFloor | PathPreciseOrigins | PathTestReflectOrigins);
+                    (PathTestNoBounce | PathTestNoDirect | PathTestNoLeafBack |
+                     PathTestHalfLayout | PathTestNoMoonRay);
         std::printf("RT path: test %u (BB_RT_PATH_TEST):%s%s%s%s%s\n", path_test,
                     path_test & PathTestNoBounce ? " no bounce" : "",
                     path_test & PathTestNoDirect ? " no direct light" : "",
@@ -1366,7 +1367,13 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     if (path_probe) {
         std::memset(path_probe->mapped, 0, PathProbeWords * sizeof(u32));
     }
-    frame_buffer = RtBuffer::Create(instance, sizeof(FrameData),
+    auto frame_bytes = sizeof(FrameData);
+#ifndef BB_PT_PUBLIC
+    // The tile mask follows all lamp shapes, keeping the shared frame layout unchanged.
+    static_assert(MaxLights == 256 && sizeof(Rt::GlassCoverage::Tiles) == 64);
+    frame_bytes += sizeof(Rt::GlassCoverage::Tiles);
+#endif
+    frame_buffer = RtBuffer::Create(instance, frame_bytes,
                                     vk::BufferUsageFlagBits::eTransferDst,
                                     RtBuffer::Memory::Device);
     no_sun_light = RtBuffer::Create(instance, RtBaked::SunLightBytes, {},
@@ -5686,6 +5693,20 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #ifndef BB_PT_PUBLIC
     const auto& settings = BbSettings::Get();
     const bool gpu_scene_light = settings.rt_debug_gpu_scene_light.load();
+    const bool use_marks = options.reflect && settings.rt_debug_marked_glass.load();
+    const bool select_origins = (options.precise_ray_origins || precise_reflections) &&
+                                settings.rt_debug_selective_origins.load();
+    if (use_marks != marked_glass_only || select_origins != selective_origins) {
+        // A different glass verdict or ray start can change both the reflected and bounced light.
+        path_history_valid = rr_history_valid = restir_history_valid = false;
+        reflect_history_valid = final_history_available = false;
+        reflect_origins_transition_tick = scheduler.CurrentTick();
+        path_precise_origins_change = frame_index;
+        marked_glass_only = use_marks;
+        selective_origins = select_origins;
+        std::printf("RT path: marked glass only %s, selective ray origins %s\n",
+                    use_marks ? "on" : "off", select_origins ? "on" : "off");
+    }
     const bool manual_foliage = path && settings.rt_debug_manual_static_foliage.load();
     if (manual_static_foliage != manual_foliage) {
         // Leaf transmission changes both direct shadows and cached light. Drop the old
@@ -5766,6 +5787,15 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
 #ifndef BB_PT_PUBLIC
     using BbSettings::LightSampling;
+    if (select_origins) {
+        frame.test |= PathSelectiveOrigins;
+    }
+    if (use_marks) {
+        frame.test |= PathMarkedGlassOnly;
+        if (options.glass_coverage && !options.glass_coverage->MaskGlassInstances()) {
+            frame.test |= PathNoGlassPanes;
+        }
+    }
     const auto sampling = settings.rt_light_sampling.load();
     const bool sample_r2 = sampling == LightSampling::R2;
     const bool adaptive = sampling == LightSampling::Adaptive;
@@ -6570,6 +6600,16 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #endif
     // The lights' shapes follow all MaxLights slots (`lamp_shape` after `lights[]`).
     cmdbuf.updateBuffer(frame_buffer->buffer, 0, FrameShapes + 48 * count, &frame);
+#ifndef BB_PT_PUBLIC
+    if (use_marks) {
+        // Reproject every frame, including camera turns and subpixel jitter.
+        const auto tiles = options.glass_coverage
+                               ? options.glass_coverage->Project(frame.view, frame.proj, frame.size,
+                                                                 frame.jitter)
+                               : Rt::GlassCoverage::Full();
+        cmdbuf.updateBuffer(frame_buffer->buffer, sizeof(FrameData), sizeof(tiles), tiles.data());
+    }
+#endif
     // Albedo learned per mesh: a new area's entries start over.
     if (!entry_albedo_cleared || entry_albedo_generation != options.cache_generation) {
         cmdbuf.fillBuffer(entry_albedo->buffer, 0, VK_WHOLE_SIZE, 0);
