@@ -55,6 +55,10 @@
 #endif
 #extension GL_GOOGLE_include_directive : require // rt_bounce_flags.h
 
+#if defined(BB_SHARC_UPDATE) || defined(BB_SHARC_QUERY)
+#include "rt_sharc.glsl"
+#endif
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // RtBounce::FrameData, written in the command stream before the passes.
@@ -3044,6 +3048,37 @@ float WindowLightThrough(uint j, vec3 origin, vec3 direction, float t_max) {
 }
 
 // --- Radiance cache (FlagCache; docs/RT_SHADOWS.md, "Radiance cache") ---
+#ifdef BB_SHARC_SHARED
+#ifdef BB_SHARC_QUERY
+// Throttle requests independently of the ray RNG. Off-screen hits and forward water can
+// need samples where the sparse camera pass sends few or no paths.
+void RequestSharc(vec3 p, vec3 n, uint mask) {
+    const uint pixel = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65537u;
+    if ((Hash(pixel ^ Hash(frame)) & mask) != 0u || NonFinite(p) || NonFinite(n)) {
+        return;
+    }
+    SharcRequests requests = BbRequests();
+    const uint index = atomicAdd(requests.count, 1u);
+    if (index < SharcRequestLimit) {
+        requests.points[index] = uvec4(floatBitsToUint(p), PackNormal(n));
+    }
+}
+
+bool cache_bounced_only = false;
+
+bool CacheLookup(vec3 hit, vec3 n, bool camera_ray, inout uint seed, out vec3 light) {
+    vec3 bounced;
+    const bool found = BbReadLight(hit, n, light, bounced);
+    RequestSharc(hit, n, found ? 127u : 31u);
+#ifdef INDIRECT_LIGHTING
+    if (found && (cache_bounced_only || any(notEqual(IndirectDirectGains(), vec2(1.0))))) {
+        light = bounced;
+    }
+#endif
+    return found;
+}
+#endif
+#else
 // Per slot, the checksum of its entry's key (0 when free). Linear probing; a lookup checks all
 // CacheProbe slots, so dropped entries leave no holes in a chain.
 layout(binding = 15, std430) coherent buffer CacheKeys {
@@ -3268,6 +3303,9 @@ vec3 CacheIndirectOf(uint slot) {
     return vec3(unpackHalf2x16(p.x), unpackHalf2x16(p.y).x);
 }
 
+#endif // BB_SHARC_SHARED
+
+#ifndef BB_SHARC_UPDATE
 // The light arriving at a hit from the cache without CacheLookup's random spot, so sharp
 // reflections do not shimmer: bilinear over the 4 nearest patches in the plane of the hit's
 // facing axis. Read only; false when none of them is written yet. `indirect` is the same over
@@ -3275,7 +3313,11 @@ vec3 CacheIndirectOf(uint slot) {
 bool CacheSmoothParts(vec3 hit, vec3 n, out vec3 light, out vec3 indirect) {
     light = vec3(0.0);
     indirect = vec3(0.0);
+#ifdef BB_SHARC_SHARED
+    const float size = BbVoxelSize(hit);
+#else
     const float size = CacheKeyAt(hit, n).size;
+#endif
     const vec3 a = abs(n);
     const ivec2 axes = a.x >= a.y && a.x >= a.z ? ivec2(1, 2) : a.y >= a.z ? ivec2(0, 2)
                                                                           : ivec2(0, 1);
@@ -3288,6 +3330,15 @@ bool CacheSmoothParts(vec3 hit, vec3 n, out vec3 light, out vec3 indirect) {
             vec3 p = hit;
             p[axes.x] = (base.x + float(x) + 0.5) * size;
             p[axes.y] = (base.y + float(y) + 0.5) * size;
+#ifdef BB_SHARC_SHARED
+            vec3 total, bounced;
+            if (!BbReadLight(p, n, total, bounced)) {
+                continue;
+            }
+            const float b = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
+            light += total * b;
+            indirect += bounced * b;
+#else
             const int slot = CacheFind(CacheKeyAt(p, n), p, n, false);
             if (slot < 0) {
                 continue;
@@ -3300,6 +3351,7 @@ bool CacheSmoothParts(vec3 hit, vec3 n, out vec3 light, out vec3 indirect) {
             const float b = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
             light += vec3(unpackHalf2x16(e.x), b_samples.x) * b;
             indirect += CacheIndirectOf(uint(slot)) * b;
+#endif
             weight += b;
         }
     }
@@ -3328,7 +3380,11 @@ const float CacheSpread = 4.0;
 vec3 CacheSpreadSpot(vec3 hit, vec3 n) {
     const uvec2 pixel = gl_GlobalInvocationID.xy;
     uint seed = Hash(Hash(Hash(pixel.x) ^ pixel.y) ^ frame ^ 0x7F4A7C15u);
+#ifdef BB_SHARC_SHARED
+    const float r = CacheSpread * BbVoxelSize(hit) * sqrt(float(seed >> 8u) / 16777216.0);
+#else
     const float r = CacheSpread * CacheKeyAt(hit, n).size * sqrt(float(seed >> 8u) / 16777216.0);
+#endif
     seed = Hash(seed);
     const float phi = 6.2831853 * float(seed >> 8u) / 16777216.0;
     const vec3 a = abs(n);
@@ -3349,6 +3405,9 @@ bool CacheSpreadParts(vec3 hit, vec3 n, out vec3 light, out vec3 indirect) {
     return found;
 }
 
+#endif // !BB_SHARC_UPDATE
+
+#ifndef BB_SHARC_SHARED
 // The cache's counters into the stats, one atomic per subgroup.
 void CacheStats(uint live, uint dropped) {
     const uvec4 sum = subgroupAdd(uvec4(live, cache_added, dropped, cache_full));
@@ -3380,6 +3439,8 @@ void CacheStats(uint live, uint dropped) {
         atomicAdd(stats[183], work.w);
     }
 }
+
+#endif // !BB_SHARC_SHARED
 
 // The albedo of the last FirstHit at `world`: the G-buffer's where it shows the hit itself (exact,
 // decals and blood included), else its texture's (SurfaceAlbedo with `lod` and `footprint`), else
@@ -4521,6 +4582,116 @@ void StoreBounceGuide(uint index, vec3 direction, bool hit, float distance) {
 #include "rt_restir_gi.glsl"
 #endif
 
+#if defined(BB_SHARC_UPDATE) || defined(BB_SHARC_QUERY)
+// Keep animated meshes, windows, water and transmission on their existing shading paths.
+bool SharcDiffuseHit() {
+    const uint special = MarkFoliage | MarkGlass | MarkMirror | MarkWater | MarkWindow | MarkCloth;
+    return hit_entry < SurfaceEntries && !HitIsLeaf() && (EntryMarks(hit_entry) & special) == 0u;
+}
+#endif
+
+#if defined(BB_SHARC_UPDATE)
+// One path per 5x5 block, shuffled every frame. Start at the raster surface but only put
+// secondary hits in the grid, where the diffuse trace will actually read them.
+void UpdateSharc(vec3 from, vec3 normal, float front) {
+    SharcParameters grid = BbSharcParameters();
+    SharcState state;
+    SharcInit(state);
+    const bool use_sky = (flags & FlagSky) != 0u;
+    const uint limit = clamp(uint(params.z), 1u, 4u);
+    [[dont_unroll]] for (uint b = 0u; b < limit; ++b) {
+#ifdef BB_SHARC_SHARED
+        // A requested point is already a surface hit, including the face of forward water
+        // that has no triangle in the path tracer. Sample its own hemisphere from here.
+        const bool requested = step.x != 0 && b == 0u;
+#else
+        const bool requested = false;
+#endif
+        vec3 p = from, n = normal, direction = normal;
+        float t = length(from - sharcFrame.camera.xyz);
+        if (!requested) {
+            vec3 tangent, bitangent;
+            Basis(normal, tangent, bitangent);
+            direction = CosineDirection(vec2(Random(), Random()), normal, tangent, bitangent);
+            layer_normal = normal;
+            const bool found = FirstHit(from, direction, use_sky ? sky.w : params.x, t, n);
+            layer_normal = vec3(0.0);
+            if (!found) {
+                if (use_sky && b > 0u) {
+                    const vec3 sky_light = Finite(DiffuseGiSky(direction), NanCacheSky);
+                    SharcUpdateMiss(grid, state, max(sky_light, vec3(0.0)));
+                }
+                break;
+            }
+            p = from + direction * t;
+        }
+        if (NonFinite(p) || NonFinite(n) || dot(n, n) < 0.5) {
+            break;
+        }
+        const bool diffuse = requested || SharcDiffuseHit();
+        if (!diffuse && b == 0u) {
+            break;
+        }
+        // Store incoming light. A new hit's albedo weights earlier vertices only. The
+        // querying path will multiply by the material it actually hit, once.
+        const uint entry = min(hit_entry, SurfaceEntries);
+        const bool window = !diffuse && hit_entry < SurfaceEntries && WindowEntry(entry);
+        if (b > 0u) {
+            const vec3 albedo = HitAlbedo(p, front, GiAlbedoLod, 0.0);
+            vec3 weight = max(Finite(BounceAlbedo(albedo), NanCacheHit), vec3(0.0));
+            if (window) {
+                weight = min(weight * WindowThrough, vec3(0.95));
+            }
+            SharcSetThroughput(state, weight);
+        }
+        vec3 ordinary;
+#ifdef BB_SHARC_SHARED
+        vec3 direct = DirectLight(p, window ? -n : n, IndirectDirectGains(), true, ordinary);
+#else
+        vec3 direct = DirectLight(p, window ? -n : n, IndirectDirectGains(), false, ordinary);
+#endif
+        if (window) {
+            direct = vec3(WindowLight * WindowScale(entry) * WindowDiffusion(entry) *
+                          WindowSunLobe(direction) * Luminance(direct));
+        }
+        direct = max(Finite(direct, NanCacheDirect), vec3(0.0));
+        if (!diffuse) {
+            // A special material can illuminate an earlier hit without becoming a cache entry.
+            SharcUpdateMiss(grid, state, direct);
+            break;
+        }
+#ifdef BB_SHARC_SHARED
+        ordinary = max(Finite(ordinary, NanCacheDirect), vec3(0.0));
+        if (!BbUpdateHit(grid, state, p, n, direct, ordinary, Random())) {
+#else
+        if (!SharcUpdateHit(grid, state, SharcHitData(p, n), direct, Random())) {
+#endif
+            break;
+        }
+        from = p + n * (0.01 + 0.001 * t);
+        normal = n;
+    }
+}
+#elif defined(BB_SHARC_QUERY)
+bool QuerySharc(vec3 p, vec3 n, float segment, out vec3 light) {
+    SharcParameters grid = BbSharcParameters();
+    const uint level = HashGridGetLevel(p, grid.hashGridParameters);
+    if (segment < HashGridGetVoxelSize(level, grid.hashGridParameters)) {
+        return false;
+    }
+#ifdef BB_SHARC_SHARED
+    vec3 bounced;
+    const bool found = BbReadLight(p, n, light, bounced);
+    if (found && any(notEqual(IndirectDirectGains(), vec2(1.0)))) {
+        light = bounced;
+    }
+    return found;
+#else
+    return SharcGetCachedRadiance(grid, SharcHitData(p, n), light, false) && !NonFinite(light);
+#endif
+}
+#endif
+
 // TRACE PATH: one invocation per pixel. PATH_CLOSE: one per listed path (dispatched indirectly,
 // 64 a workgroup), which goes on from its close hit and adds its light to the pixel's.
 void main() {
@@ -4548,6 +4719,27 @@ void main() {
     bool resume = true;
     const bool skip_bounce = false;
 #else
+#ifdef BB_SHARC_UPDATE
+#ifdef BB_SHARC_SHARED
+    if (step.x != 0) {
+        const uint request = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        SharcRequests requests = BbRequests();
+        if (request < min(requests.count, SharcRequestLimit)) {
+            const uvec4 surface = requests.points[request];
+            path_seed = Hash(request ^ Hash(frame));
+            UpdateSharc(uintBitsToFloat(surface.xyz), UnpackNormal(surface.w), -proj.w);
+        }
+        return;
+    }
+#endif
+    uvec2 block = gl_GlobalInvocationID.xy;
+    // Without extra indirect samples, alternate between the two halves of each 10x5 tile.
+    if (step.y != 0) {
+        block.x = 2u * block.x + ((block.y ^ frame) & 1u);
+    }
+    const uint pick = Hash(Hash(block.y * 65537u + block.x) ^ frame) % 25u;
+    const ivec2 pixel = ivec2(block * 5u + uvec2(pick % 5u, pick / 5u));
+#else
     SpanBegin();
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     const bool half_bounce = (flags & FlagHalfBounce) != 0u;
@@ -4560,6 +4752,7 @@ void main() {
         pixel = ivec2(uvec2((gl_WorkGroupID.x >> 1u) * 16u, gl_WorkGroupID.y * 8u) +
                       uvec2(2u * k + ((row ^ half_index) & 1u), row));
     }
+#endif
     if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
         return;
     }
@@ -4567,6 +4760,7 @@ void main() {
     const float depth = DepthAt(pixel);
     const bool specular = (flags & FlagPathSpec) != 0u;
     if (depth >= 1.0) {
+#ifndef BB_SHARC_UPDATE
 #ifdef RESTIR_GI
         if (!half_bounce || ((uint(pixel.x + pixel.y) + frame) & 1u) == 0u) {
             GiDiscard(pixel);
@@ -4579,6 +4773,7 @@ void main() {
         if (specular) {
             raw_spec[index] = uvec2(0u);
         }
+#endif
         return;
     }
     const vec3 view_pos = ViewFromDepth(vec2(pixel) + 0.5, depth);
@@ -4622,6 +4817,13 @@ void main() {
     const float offset = 0.01 + 0.001 * distance;
     const float front = view_pos.z;
     path_seed = Hash(Hash(Hash(uint(pixel.x)) ^ uint(pixel.y)) ^ frame); // independent samples
+#ifdef BB_SHARC_UPDATE
+    if (!NonFinite(world) && !NonFinite(ng)) {
+        path_seed ^= 0xb5a2d3c7u;
+        UpdateSharc(world + ng * offset, ng, front);
+    }
+    return;
+#else
     path_probing = ProbedPixel(pixel);
     HangBegin(3u, index);
     TimingStart(pixel);
@@ -4862,7 +5064,9 @@ void main() {
     const bool list_close =
         (flags & FlagCloseQueue) != 0u && !path_probing &&
         !((flags & FlagPathNoise) != 0u && (pixel.x & 7) == 3 && (pixel.y & 7) == 5);
-#endif
+#endif // BB_SHARC_UPDATE
+#endif // PATH_CLOSE
+#ifndef BB_SHARC_UPDATE
     const bool use_sky = (flags & FlagSky) != 0u;
     const bool use_screen = (flags & FlagScreen) != 0u;
     const bool use_cache = (flags & FlagCache) != 0u;
@@ -4881,6 +5085,10 @@ void main() {
         float t;
         vec3 hit_normal, hit, albedo = vec3(0.0);
         bool close;
+#ifdef BB_SHARC_EARLY
+        vec3 seen, cached = vec3(0.0);
+        bool in_cache = false, picture = false, try_sharc = false;
+#endif
 #if defined(PATH_CLOSE)
         if (resume) {
             // The listed path's close hit (its throughput holds the hit's albedo).
@@ -4970,20 +5178,40 @@ void main() {
 #endif
             }
             hit = from + direction * t;
+#ifndef BB_SHARC_EARLY
             albedo = HitAlbedo(hit, front, GiAlbedoLod, 0.0);
             TimingLap(7u);
+#endif
             // A close hit (within one cache patch; docs/RT_SHADOWS.md, "Close bounces"): the
             // cache's patch there and the picture's pixel also hold the lit side of what lies
             // between, such as the face beside hair under a hat. So it takes its own direct
             // light with shadow rays, and only the cache's bounced share.
             close = use_cache && (flags & FlagCloseHits) != 0u && !HitIsLeaf() &&
+#ifdef BB_SHARC_SHARED
+                    t < BbVoxelSize(hit);
+#else
                     t < CacheKeyAt(hit, hit_normal).size;
+#endif
             if (path_probing && b == 0u) {
                 path_probe[98] = 1u;
                 path_probe[99] = hit_entry;
                 path_probe[100] = floatBitsToUint(t);
                 path_probe[101] = (close ? 1u : 0u) | (HitIsLeaf() ? 2u : 0u);
             }
+#ifdef BB_SHARC_EARLY
+            // Previous-frame colour takes priority. Only a completely dark cache hit can
+            // skip its material, since live sun or lamp gains may add light to a black cell.
+            picture = !close && use_screen && SceneLight(hit, front, seen);
+            try_sharc = !close && !picture && use_cache && SharcDiffuseHit();
+            if (try_sharc) {
+                in_cache = QuerySharc(hit, hit_normal, t, cached);
+                if (in_cache && cached == vec3(0.0) && IndirectDirectGains() == vec2(1.0)) {
+                    end_kind = ProbeEndCache;
+                    break;
+                }
+            }
+            albedo = HitAlbedo(hit, front, GiAlbedoLod, 0.0);
+#endif
             if (close) {
 #ifdef RESTIR_GI
                 // A near hit can finish later in PATH_CLOSE. Never share its unfinished path.
@@ -5033,8 +5261,12 @@ void main() {
         vec3 gather_normal = hit_normal; // the side whose light the hit gives
         bool window_hit = false;
         if (!close) {
+#ifdef BB_SHARC_EARLY
+            if (picture) {
+#else
             vec3 seen;
             if (use_screen && SceneLight(hit, front, seen)) {
+#endif
                 path += throughput * BounceSeen(seen, albedo); // holds the bounces behind it
                 TimingLap(4u);
                 TimingCount(4u);
@@ -5063,9 +5295,22 @@ void main() {
         const bool close_last =
             kind == HitClose &&
             (b + 1u == bounces || max(throughput.r, max(throughput.g, throughput.b)) < 0.01);
+#ifndef BB_SHARC_EARLY
         vec3 cached = vec3(0.0);
         bool in_cache = false;
-        if (use_cache && kind != HitLeafOn && (kind != HitClose || close_last)) {
+#endif
+#if defined(BB_SHARC_QUERY) && !defined(BB_SHARC_EARLY)
+        // A cold path can continue to the bounce limit. Close hits take only bounced light.
+        const bool try_sharc = use_cache && kind == HitSurface && SharcDiffuseHit();
+        if (try_sharc) {
+            in_cache = QuerySharc(hit, gather_normal, t, cached);
+        } else
+#endif
+        if (use_cache && kind != HitLeafOn && (kind != HitClose || close_last)
+#ifdef BB_SHARC_EARLY
+            && !try_sharc
+#endif
+        ) {
             cache_bounced_only = kind == HitClose;
             in_cache = CacheLookup(hit, gather_normal, true, path_seed, cached);
             cache_bounced_only = false;
@@ -5075,12 +5320,25 @@ void main() {
             throughput *= BounceAlbedo(albedo);
         }
         vec3 hit_direct = vec3(0.0);
+#ifdef BB_SHARC_SHARED
+        // Reflections and fog consume unscaled direct lighting. For a diffuse-only sun or
+        // lamp adjustment, retrace just that term and keep the stored indirect contribution.
+        const bool adjust_direct = in_cache && kind != HitClose &&
+                                   any(notEqual(IndirectDirectGains(), vec2(1.0)));
+        if (kind == HitClose || kind == HitLeafOn || !in_cache || adjust_direct) {
+#else
         if (kind == HitClose || kind == HitLeafOn || !in_cache) {
+#endif
 #if defined(INDIRECT_LIGHTING)
             vec3 ordinary;
             hit_direct = DirectLight(hit, gather_normal, IndirectDirectGains(), false, ordinary);
 #else
             hit_direct = DirectLight(hit, gather_normal);
+#endif
+#ifdef BB_SHARC_SHARED
+            if (adjust_direct) {
+                cached += hit_direct;
+            }
 #endif
             TimingLap(9u);
         }
@@ -5118,7 +5376,11 @@ void main() {
             }
         } else {
             TimingCount(6u);
+#ifdef BB_SHARC_QUERY
+            if ((use_cache && !try_sharc) || b + 1u == bounces || faint) {
+#else
             if (use_cache || b + 1u == bounces || faint) {
+#endif
                 break;
             }
         }
@@ -5138,9 +5400,11 @@ void main() {
     }
 #if defined(PATH_CLOSE)
     HangEnd();
+#ifndef BB_SHARC_SHARED
     if (use_cache) {
         CacheStats(0u, 0u);
     }
+#endif
     // The pixel's indirect light (TRACE PATH wrote none for a listed path).
     const vec3 indirect =
         Finite(path * uintBitsToFloat(listed_scale.x), NanPathIndirect);
@@ -5158,7 +5422,6 @@ void main() {
     raw[index].y =
         (raw[index].y & 0xffffu) | (packHalf2x16(vec2(0.0, indirect.b)) & 0xffff0000u);
     raw[index].z = packHalf2x16(indirect.rg);
-}
 #else
 #ifdef RESTIR_GI
     // The probe groups fresh paths by their own endpoint. Keep that measurement
@@ -5186,9 +5449,11 @@ void main() {
 #else
     vec3 indirect = path * weight;
 #endif
+#ifndef BB_SHARC_SHARED
     if (use_cache) {
         CacheStats(0u, 0u);
     }
+#endif
     if (path_probing) {
 #if defined(SKY_ESCAPE_PROBE)
         // The first-floor identity counters follow the window probe's words.
@@ -5341,8 +5606,9 @@ void main() {
     TimingLap(5u);
     TimingFlush();
     SpanEnd();
-}
 #endif // PATH_CLOSE
+#endif // BB_SHARC_UPDATE
+}
 #endif // PATH
 #endif // TRACE
 
@@ -6574,6 +6840,10 @@ vec3 SharpRayLight(vec3 ray_origin, vec3 ray_dir, float front, float base_distan
                     (flags & FlagCache) != 0u &&
                     CacheSmoothParts(bottom ? CacheSpreadSpot(hit, hit_normal) : hit, hit_normal,
                                      cached, bounced);
+#ifdef BB_SHARC_SHARED
+                // Sample the actual surface, never the offset point used to filter a water bed.
+                RequestSharc(hit, hit_normal, in_cache ? 127u : 31u);
+#endif
                 if (smoothed && in_cache) {
                     light = albedo * cached;
                     pr_kind = 3u;
@@ -7134,7 +7404,9 @@ WaterRays WaterRaysAt(ivec2 pixel, vec3 world, vec3 camera, vec3 n, vec3 face, f
         down = refract(-v, face, 1.0 / WaterIor);
     }
     w.sigma = 1.0 / max(gi2.y, 0.05);
-#if defined(WATER_SURFACE)
+#if defined(BB_SHARC_SHARED)
+    RequestSharc(world, vec3(0.0, 1.0, 0.0), 31u);
+#elif defined(WATER_SURFACE)
     // The water pixel is a camera surface for the cache, as TRACE's pixels are: its up-facing
     // patch at the surface is added and kept alive while seen. The G-buffer there is the
     // floor, so nothing else keeps it, and the patches would live only while the player
@@ -11870,6 +12142,9 @@ void main() {
                 !CacheSpreadParts(at, vec3(0.0, 1.0, 0.0), at_surface, bounced)) {
                 bounced = vec3(0.0);
             }
+#ifdef BB_SHARC_SHARED
+            RequestSharc(at, vec3(0.0, 1.0, 0.0), 31u);
+#endif
             const vec3 lit = WaterLayerShown(layer_colour, at, bounced);
             kept = max(kept + layer_alpha * (lit - layer_colour), vec3(0.0));
         } else if (!(data.a > WaterLayerMark)) {

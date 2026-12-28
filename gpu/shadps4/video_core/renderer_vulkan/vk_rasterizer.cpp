@@ -1670,6 +1670,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         settings.rt_rr_problem = rt_rr_frame_problem;
         settings.rt_active_denoiser = active_denoiser;
+#ifdef BB_SHARC
+        settings.rt_sharc_problem = rt_path_recorded && rt_bounce ? rt_bounce->SharcProblem() : nullptr;
+        settings.rt_active_sharc = active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction &&
+                                   rt_bounce && rt_bounce->SharcUsed();
+        settings.rt_active_sharc_shared =
+            active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction && rt_bounce &&
+            rt_bounce->SharedSharcUsed();
+#endif
 #ifndef BB_PT_PUBLIC
         // If RR could not evaluate, the active denoiser already reports that fallback.
         const bool sampled = active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction ||
@@ -2640,6 +2648,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      }(),
                      .window_lights = rt_marks ? rt_marks->WindowLights()
                                                : std::vector<RtMeshMarks::WindowLightAt>{}});
+#ifdef BB_SHARC
+                if (path_raw && rt_path_recorded &&
+                    (rt_bounce->SharcUsed() != settings.rt_active_sharc.load() ||
+                     rt_bounce->SharedSharcUsed() != settings.rt_active_sharc_shared.load())) {
+                    upscaler->ResetRayReconstructionHistory();
+                }
+#endif
                 // Ray Reconstruction's last guide comes from the reflections just traced: the
                 // distance to each pixel's reflection.
                 if (path_raw && RtTuning::RrHitDistance) {

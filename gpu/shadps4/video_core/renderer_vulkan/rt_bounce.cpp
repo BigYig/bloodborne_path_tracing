@@ -37,6 +37,24 @@
 #include "video_core/host_shaders/rt_bounce_path_final_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_temporal_comp.h"
 #ifndef BB_PT_PUBLIC
+#ifdef BB_SHARC
+#include "video_core/host_shaders/rt_bounce_path_sharc_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_sharc_probe_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_path_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_sharc_update_comp.h"
+#include "video_core/host_shaders/rt_sharc_resolve_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_air_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_close_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_early_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_early_probe_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_final_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_mirror_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_path_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_reflect_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_resolve_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_update_comp.h"
+#include "video_core/host_shaders/rt_sharc_shared_water_comp.h"
+#endif
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_rr_adaptive_comp.h"
@@ -562,6 +580,112 @@ float Apart(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 } // namespace
 
 #ifndef BB_PT_PUBLIC
+#ifdef BB_SHARC
+bool RtBounce::PrepareSharc(vk::CommandBuffer cmd, const FrameData& frame, bool clear, bool shared,
+                            bool probing) {
+    auto& failed = shared ? sharc.shared_failed : sharc.failed;
+    auto& passes = shared ? sharc.all : sharc.diffuse;
+    if (failed) {
+        return false;
+    }
+    auto& query = passes.query[probing];
+    if (!query.pipeline) {
+        // These features are enabled when supported in Instance::CreateDevice. Keep the normal
+        // trace if a required feature is missing, before asking the driver for a pipeline.
+        const auto features = instance.GetPhysicalDevice()
+                                  .getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                vk::PhysicalDeviceVulkan11Features,
+                                                vk::PhysicalDeviceVulkan12Features>();
+        const auto& vulkan12 = features.get<vk::PhysicalDeviceVulkan12Features>();
+        if (!features.get<vk::PhysicalDeviceFeatures2>().features.shaderInt64 ||
+            !features.get<vk::PhysicalDeviceVulkan11Features>().storageBuffer16BitAccess ||
+            !vulkan12.shaderFloat16 || !vulkan12.shaderBufferInt64Atomics ||
+            !vulkan12.bufferDeviceAddress) {
+            failed = true;
+            std::printf("RT SHaRC: required Vulkan features unavailable, keeping original cache\n");
+            return false;
+        }
+        const auto device = instance.GetDevice();
+        const auto layout = *path_pipeline_layout;
+        // Build every consumer before handing over the old cache allocation. The main query
+        // is built last so partial pipeline creation can never select a mixed set of readers.
+        if (shared) {
+            failed = !passes.update.Get(device, layout, RT_SHARC_SHARED_UPDATE_COMP) ||
+                     !passes.resolve.Get(device, layout, RT_SHARC_SHARED_RESOLVE_COMP) ||
+                     !sharc.close.Get(device, layout, RT_SHARC_SHARED_CLOSE_COMP) ||
+                     !sharc.cell.Get(device, *reflect_pipeline_layout, RT_SHARC_SHARED_REFLECT_COMP) ||
+                     !sharc.composite.Get(device, *reflect_final_pipeline_layout,
+                                          RT_SHARC_SHARED_FINAL_COMP) ||
+                     !sharc.mirror.Get(device, *mirror_pipeline_layout, RT_SHARC_SHARED_MIRROR_COMP) ||
+                     !sharc.water.Get(device, *water_surface_pipeline_layout, RT_SHARC_SHARED_WATER_COMP) ||
+                     !sharc.air.Get(device, *fog_air_pipeline_layout, RT_SHARC_SHARED_AIR_COMP) ||
+                     !query.Get(device, layout,
+                                probing ? std::span<const u32>{RT_SHARC_SHARED_PATH_PROBE_COMP}
+                                        : std::span<const u32>{RT_SHARC_SHARED_PATH_COMP});
+        } else {
+            failed = !passes.update.Get(device, layout, RT_BOUNCE_SHARC_UPDATE_COMP) ||
+                     !passes.resolve.Get(device, layout, RT_SHARC_RESOLVE_COMP) ||
+                     !query.Get(device, layout,
+                                probing ? std::span<const u32>{RT_BOUNCE_PATH_SHARC_PROBE_COMP}
+                                        : std::span<const u32>{RT_BOUNCE_PATH_SHARC_COMP});
+        }
+        if (failed) {
+            std::printf("RT SHaRC: pipeline unavailable, keeping original cache\n");
+            return false;
+        }
+    }
+    if (shared && (!cache_entries->address || cache_entries->address % 16 != 0)) {
+        std::printf("RT SHaRC: invalid shared cache address, keeping original cache\n");
+        failed = true;
+        return false;
+    }
+    if (!shared && !sharc.storage) {
+        // One 64-bit key and two 16-byte records per slot with the SDK's default RGB packing.
+        constexpr vk::DeviceSize bytes = sizeof(SharcHeader) + vk::DeviceSize(CacheSlots) * 40;
+        auto storage = RtBuffer::Create(instance, bytes, vk::BufferUsageFlagBits::eTransferDst,
+                                        RtBuffer::Memory::Device);
+        if (!storage || !storage->address || storage->address % 16 != 0) {
+            sharc.failed = true;
+            std::printf("RT SHaRC: cache allocation failed, keeping original cache\n");
+            return false;
+        }
+        sharc.storage = std::move(storage);
+        clear = true;
+        std::printf("RT SHaRC: diffuse cache allocated (%u slots, %llu MiB)\n", CacheSlots,
+                    static_cast<unsigned long long>(bytes >> 20));
+    }
+
+    // Finish earlier reads before updating the camera or repurposing the original storage.
+    const vk::MemoryBarrier2 before{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eAllTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+                         vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer |
+                        vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eShaderWrite,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    const u32 bounces = u32(frame.params[2]);
+    clear |= sharc.shared != shared || sharc.frame + 1 != frame.frame || sharc.bounces != bounces;
+    const std::array<float, 4> camera{frame.inv_view[3], frame.inv_view[7], frame.inv_view[11]};
+    const auto& storage = shared ? cache_entries : sharc.storage;
+    const u32 slots = shared ? SharedSlots : CacheSlots;
+    const u64 keys = storage->address + sizeof(SharcHeader);
+    const SharcHeader header{keys, keys + 8ull * slots, keys + 24ull * slots,
+                             slots, frame.frame, camera, clear ? camera : sharc.camera};
+    cmd.updateBuffer(storage->buffer, 0, sizeof(header), &header);
+    if (clear) {
+        cmd.fillBuffer(storage->buffer, sizeof(header), VK_WHOLE_SIZE, 0u);
+    }
+    sharc.camera = camera;
+    sharc.frame = frame.frame;
+    sharc.bounces = bounces;
+    return true;
+}
+#endif
+
 struct RtBounce::CutoutState {
     Rt::CutoutPlan plan;
     std::unique_ptr<RtBuffer> masks;
@@ -679,9 +803,10 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     const auto build = [&](std::span<const vk::DescriptorSetLayoutBinding> bindings,
                            u32 push_size, std::span<const u32> code,
                            vk::UniqueDescriptorSetLayout& layout, vk::UniquePipelineLayout& pl,
-                           vk::UniquePipeline& out) {
+                           vk::UniquePipeline& out, bool push_descriptors = true) {
         layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .flags = push_descriptors ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                                      : vk::DescriptorSetLayoutCreateFlags{},
             .bindingCount = u32(bindings.size()),
             .pBindings = bindings.data(),
         }));
@@ -870,6 +995,24 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     // game's fog table as binding 42 (NoteFogTable).
     std::vector<vk::DescriptorSetLayoutBinding> water_bindings = mirror_bindings;
     water_bindings.push_back(Binding(42, Type::eStorageBuffer));
+    // The late layouts can exceed the device's push descriptor limit. Count every
+    // binding in each layout because allocation reserves space even for unused bindings.
+    const auto late_pool_sizes = [](
+        [[maybe_unused]] std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+        std::vector<vk::DescriptorPoolSize> sizes;
+#ifndef BB_PT_PUBLIC
+        for (const auto& binding : bindings) {
+            const auto size = std::ranges::find(sizes, binding.descriptorType,
+                                                &vk::DescriptorPoolSize::type);
+            if (size == sizes.end()) {
+                sizes.push_back({binding.descriptorType, binding.descriptorCount});
+            } else {
+                size->descriptorCount += binding.descriptorCount;
+            }
+        }
+#endif
+        return sizes;
+    };
     // The water surface alone takes Ray Reconstruction's diffuse albedo guide as binding 76.
     std::vector<vk::DescriptorSetLayoutBinding> water_surface_bindings = water_bindings;
     water_surface_bindings.push_back(Binding(76, Type::eStorageImage));
@@ -882,8 +1025,10 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 #ifndef BB_PT_PUBLIC
     water_surface_bindings.push_back(Binding(85, Type::eSampledImage));
 #endif
+    water_surface_pool_sizes = late_pool_sizes(water_surface_bindings);
     build(water_surface_bindings, sizeof(PassPush), RT_BOUNCE_WATER_SURFACE_COMP,
-          water_surface_layout, water_surface_pipeline_layout, water_surface_pipeline);
+          water_surface_layout, water_surface_pipeline_layout, water_surface_pipeline,
+          water_surface_pool_sizes.empty());
     // Volumetric fog: the water pass's inputs plus
     //   43, 44, 51  the mist light volume: its header, its light, the sprites' presence
     //   47, 48, 54  the froxels: last frame's, this frame's, the integrated columns
@@ -907,24 +1052,26 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
                               80u, 81u, 82u}) {
         fog_bindings.push_back(Binding(binding, Type::eStorageBuffer));
     }
+    fog_pool_sizes = late_pool_sizes(fog_bindings);
+    const bool push_fog_descriptors = fog_pool_sizes.empty();
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_SHAPE_COMP, fog_shape_layout,
-          fog_shape_pipeline_layout, fog_shape_pipeline);
+          fog_shape_pipeline_layout, fog_shape_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_VOLUME_COMP, fog_volume_layout,
-          fog_volume_pipeline_layout, fog_volume_pipeline);
+          fog_volume_pipeline_layout, fog_volume_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_INTEGRATE_COMP, fog_integrate_layout,
-          fog_integrate_pipeline_layout, fog_integrate_pipeline);
+          fog_integrate_pipeline_layout, fog_integrate_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_TILES_COMP, fog_tiles_layout,
-          fog_tiles_pipeline_layout, fog_tiles_pipeline);
+          fog_tiles_pipeline_layout, fog_tiles_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_SHADE_COMP, fog_shade_layout,
-          fog_shade_pipeline_layout, fog_shade_pipeline);
+          fog_shade_pipeline_layout, fog_shade_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_FLOW_COMP, fog_flow_layout,
-          fog_flow_pipeline_layout, fog_flow_pipeline);
+          fog_flow_pipeline_layout, fog_flow_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_AIR_COMP, fog_air_layout,
-          fog_air_pipeline_layout, fog_air_pipeline);
+          fog_air_pipeline_layout, fog_air_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_BEAMS_COMP, fog_beams_layout,
-          fog_beams_pipeline_layout, fog_beams_pipeline);
+          fog_beams_pipeline_layout, fog_beams_pipeline, push_fog_descriptors);
     build(fog_bindings, sizeof(PassPush), RT_BOUNCE_FOG_APPLY_COMP, fog_apply_layout,
-          fog_apply_pipeline_layout, fog_apply_pipeline);
+          fog_apply_pipeline_layout, fog_apply_pipeline, push_fog_descriptors);
     const std::array albedo_debug_bindings = {
         Binding(0, Type::eStorageBuffer),  Binding(1, Type::eSampledImage),
         Binding(2, Type::eSampledImage),   Binding(3, Type::eAccelerationStructureKHR),
@@ -957,7 +1104,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     path_bindings.push_back(Binding(40, Type::eStorageBuffer));
     // The list of close hits that TRACE PATH fills for PATH_CLOSE.
     path_bindings.push_back(Binding(74, Type::eStorageBuffer));
-    // BB_RT_PATH_SPAN: the trace pass's timeline (PATH_SPAN only).
+    // Scratch for the selected trace variant (timeline, bounce guides, masks or SHaRC header).
     path_bindings.push_back(Binding(75, Type::eStorageBuffer));
     path_bindings.push_back(Binding(79, Type::eSampledImage));
 #ifdef BB_NRD
@@ -1399,6 +1546,21 @@ void RtBounce::RetireNrd() {
 void RtBounce::OnFrameStart() {
 #ifndef BB_PT_PUBLIC
     sampling_used = BbSettings::LightSampling::Standard;
+#ifdef BB_SHARC
+    sharc.active = false;
+    sharc.problem = nullptr;
+    const auto& lighting = BbSettings::Get();
+    const bool enabled = lighting.rt_debug_sharc && lighting.rt_path && lighting.rt_shadows &&
+                         lighting.rt_path_denoiser == 1 &&
+                         lighting.rt_light_sampling == BbSettings::LightSampling::Standard;
+    if ((!enabled || lighting.rt_debug_sharc_shared) && sharc.storage) {
+        // Release only after all queued queries have finished. Keep the pipelines for toggling.
+        scheduler.DeferOperation([storage = std::move(sharc.storage)] {});
+    }
+    if (!enabled) {
+        sharc.failed = sharc.shared_failed = false;
+    }
+#endif
 #endif
 #ifdef BB_NRD
     nrd_ran = false;
@@ -3480,7 +3642,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     // Only a successful dispatch can supply history to the next frame. The first frame
     // since the previous Record is normal, and additional frames mean one was skipped.
     const bool missed_frame = frames_without_record > 1;
-    const bool final_history_available = reflect_final_history_valid && !missed_frame;
+    bool final_history_available = reflect_final_history_valid && !missed_frame;
     reflect_final_history_valid = false;
     if (!options.stable_reflections) {
         reflect_final_failed_bytes = 0;
@@ -5780,7 +5942,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         const u32 replaced = static_cast<const u32*>(stats->mapped)[76];
         std::array<u32, 4> work{};
         std::memcpy(work.data(), static_cast<const u32*>(stats->mapped) + 180, sizeof(work));
-        if (BbPtLog::Detailed() && cache_stats_frame != 0 && frames > 0) {
+        if (BbPtLog::Detailed() && cache_stats_frame != 0 && frames > 0
+#ifdef BB_SHARC
+            && !sharc.shared
+#endif
+        ) {
             const double live = counts > 0 ? double(d[8]) / counts : 0.0;
             // The pass's work: entries updated a frame, and per update its bounce rays, its
             // shadow rays (the lamps' and the sun's, at the entry and at the bounces' hits) and
@@ -6221,6 +6387,63 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before_update});
+#ifndef BB_PT_PUBLIC
+    const bool sampling_supported =
+        !path_timing_pipeline && !path_span_pipeline && !path_variant_pipeline &&
+        options.path_view != PathViewCost && !hang_probe && !(frame.test & PathTestNoBounce);
+    const bool valid_camera = view.valid && frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
+                              frame.proj[3] < 0.0f;
+#endif
+#ifdef BB_SHARC
+    // Pick the backend once before any cache work. In shared mode binding 16 holds a
+    // different layout until the whole allocation is cleared on return to the original.
+    // The cursor position stays valid after leaving the menu. It selects a compatible
+    // trace variant and must never disable or clear the lighting cache.
+    const bool request_shared = settings.rt_debug_sharc_shared;
+    const bool request_early_sharc = request_shared && settings.rt_debug_sharc_early;
+    const bool use_sharc = [&] {
+        if (!settings.rt_debug_sharc || !path || !options.path_raw ||
+            sampling != LightSampling::Standard) {
+            return false;
+        }
+        if (!sampling_supported || path_test || path_close_check) {
+            sharc.problem = "Turn off path timing, cost view or diagnostic traces.";
+        } else if (!valid_camera) {
+            sharc.problem = "Waiting for the scene camera.";
+        } else if (!(frame.flags & FlagCache)) {
+            sharc.problem = "Radiance cache storage is unavailable.";
+        } else if (frame.flags & FlagCacheHold) {
+            sharc.problem = "Waiting for the scene to fade in.";
+        } else if (settings.rt_debug_solid_moon) {
+            sharc.problem = "Turn off Check solid blockers first for moon shadows.";
+        } else if (settings.rt_debug_cutout_mask) {
+            sharc.problem = "Turn off Skip transparent foliage regions.";
+        } else if (!PrepareSharc(cmdbuf, frame, cache_clear || missed_frame || !camera_fits,
+                                 request_shared, probing)) {
+            sharc.problem = "SHaRC GPU initialization failed. See the run log.";
+        } else {
+            return true;
+        }
+        return false;
+    }();
+    const bool shared_cache = use_sharc && request_shared;
+    if (shared_cache != sharc.shared) {
+        cache_clear = true;
+        reflect_history_valid = final_history_available = false;
+        fog_history_valid = fog_air_ran = false;
+        frame.flags &= ~(FlagScreen | FlagReflectScreen);
+        // The original live-entry counters do not measure SHaRC. Discard mixed intervals.
+        cache_stats_frame = 0;
+        cache_lifetime = CacheLifetime;
+        cache_live_word = static_cast<const u32*>(stats->mapped)[8];
+        cache_live_frame = frame.frame;
+        std::printf("RT SHaRC: %s\n", shared_cache ? "using shared lighting cache"
+                                                  : "restoring original lighting cache");
+    }
+    sharc.shared = shared_cache;
+#else
+    constexpr bool shared_cache = false;
+#endif
     // The lights' shapes follow all MaxLights slots (`lamp_shape` after `lights[]`).
     cmdbuf.updateBuffer(frame_buffer->buffer, 0, FrameShapes + 48 * count, &frame);
     // Albedo learned per mesh: a new area's entries start over.
@@ -6233,7 +6456,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         cmdbuf.fillBuffer(reflect_counts->buffer, 0, VK_WHOLE_SIZE, 0);
         reflect_counts_cleared = true;
     }
-    if (cache_clear) {
+    if (cache_clear && !shared_cache) {
         cmdbuf.fillBuffer(cache_keys->buffer, 0, VK_WHOLE_SIZE, 0);
         cmdbuf.fillBuffer(cache_entries->buffer, 0, VK_WHOLE_SIZE, 0);
     }
@@ -6427,7 +6650,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
 
     // Radiance cache: drop unused entries, update the others (before the trace reads them).
-    if (frame.flags & FlagCache) {
+    if ((frame.flags & FlagCache) && !shared_cache) {
         const RtProfileScope stage{"RT bounce: cache"};
         auto tlas_write = vk::WriteDescriptorSet{
             .pNext = &tlas_info,
@@ -6499,11 +6722,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         const auto path_out = buffer_info(path_history[path_history_index ^ 1]);
         const std::array filter_info = {buffer_info(path_filter[0]), buffer_info(path_filter[1])};
 #ifndef BB_PT_PUBLIC
-        const bool sampling_supported =
-            !path_timing_pipeline && !path_span_pipeline && !path_variant_pipeline &&
-            options.path_view != PathViewCost && !hang_probe && !(frame.test & PathTestNoBounce);
-        const bool valid_camera = view.valid && frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
-                                  frame.proj[3] < 0.0f;
         const bool half = (frame.flags & FlagHalfBounce) != 0;
         const bool rr_history_fits =
             rr_history_valid && camera_fits && camera_light_fits && !fresh_start && !missed_frame &&
@@ -6724,6 +6942,22 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             }
             // The menu's probe cursor and the hang probe: the trace pass with its probes (the
             // shipped one has none), built when first needed.
+#ifdef BB_SHARC
+            if (use_sharc) {
+                const auto& passes = shared_cache ? sharc.all : sharc.diffuse;
+                guided_trace = *passes.query[probing].pipeline;
+                if (request_early_sharc) {
+                    // Keep the prepared shared cache and baseline query if the experiment fails.
+                    auto& early = sharc.early_query[probing];
+                    const auto code = probing
+                                          ? std::span<const u32>{RT_SHARC_SHARED_EARLY_PROBE_COMP}
+                                          : std::span<const u32>{RT_SHARC_SHARED_EARLY_COMP};
+                    if (const auto pipeline = early.Get(device, *path_pipeline_layout, code)) {
+                        guided_trace = pipeline;
+                    }
+                }
+            }
+#endif
             const bool probe_pass = probing || hang_probe;
             if (probe_pass && !path_probe_pipeline && !guided_trace) {
                 const auto module = CompileSPV(RT_BOUNCE_PATH_PROBE_COMP, device);
@@ -6759,6 +6993,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 // Only the plain RR trace can lend binding 75 to masks. Guided sampling,
                 // diagnostics and probes keep their existing pipelines and buffers.
                 const bool plain_rr = options.path_raw && sampling == LightSampling::Standard &&
+#ifdef BB_SHARC
+                                      !use_sharc &&
+#endif
                                       sampling_supported && !guided_trace && !probe_pass &&
                                       !path_test && (frame.flags & FlagAlphaTest);
                 const bool solid_moon = plain_rr && settings.rt_debug_solid_moon.load() &&
@@ -6778,6 +7015,39 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     guided_trace = solid_moon_trace.Get(device, *path_pipeline_layout,
                                                         RT_BOUNCE_PATH_SOLID_MOON_COMP);
                 }
+#ifdef BB_SHARC
+                if (use_sharc) {
+                    const auto& passes = shared_cache ? sharc.all : sharc.diffuse;
+                    if (!shared_cache) {
+                        span_or_guide = vk::DescriptorBufferInfo{sharc.storage->buffer, 0,
+                                                                 sizeof(SharcHeader)};
+                    }
+                    {
+                        const RtProfileScope update{"RT SHaRC: update"};
+                        const bool sparse = !options.extra_indirect && frame.params[2] > 1.0f;
+                        const u32 tile = sparse ? 10u : 5u;
+                        dispatch(*passes.update.pipeline, *path_pipeline_layout, writes,
+                                 {.step = {0, sparse ? 1 : 0}}, (width + tile - 1) / tile,
+                                 (height + 4) / 5);
+                        if (shared_cache) {
+                            // One 8x8 group per 64 requests, with a bounds check on the GPU.
+                            static_assert(SharcRequests % 64 == 0);
+                            dispatch(*passes.update.pipeline, *path_pipeline_layout, writes,
+                                     {.step = {1, 0}}, SharcRequests / 8, 8);
+                        }
+                    }
+                    {
+                        const RtProfileScope resolve{"RT SHaRC: resolve"};
+                        static_assert(CacheSlots % 256 == 0 && SharedSlots % 256 == 0);
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *passes.resolve.pipeline);
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+                                                    *path_pipeline_layout, 0, writes);
+                        cmdbuf.dispatch((shared_cache ? SharedSlots : CacheSlots) / 256, 1, 1);
+                        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+                    }
+                    sharc.active = true;
+                }
+#endif
 #endif
                 const RtProfileScope dispatch_stage{"RT path: trace dispatch"};
                 const vk::Pipeline selected =
@@ -6840,7 +7110,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
                 };
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &close_listed});
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *path_close_pipeline);
+                auto close_pass = *path_close_pipeline;
+#ifdef BB_SHARC
+                if (shared_cache) {
+                    close_pass = *sharc.close.pipeline;
+                }
+#endif
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, close_pass);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *path_pipeline_layout,
                                             0, writes);
                 cmdbuf.pushConstants(*path_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
@@ -7409,6 +7685,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         auto reflect_hit_info = buffer_info(reflect_hit);
         auto cell_trace = *reflect_pipeline;
         auto cell_composite = *reflect_final_pipeline;
+#ifdef BB_SHARC
+        if (shared_cache) {
+            cell_trace = *sharc.cell.pipeline;
+            cell_composite = *sharc.composite.pipeline;
+        }
+#endif
 #ifdef BB_NRD
         const bool guided_reflections =
             nrd_ran && BbSettings::Get().rt_debug_nrd_reflections &&
@@ -7655,6 +7937,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 late.tlas = tlas;
                 late.reflect_bounces = options.reflect_bounces;
                 late.valid = true;
+#ifdef BB_SHARC
+                late.shared_cache = shared_cache;
+#endif
                 late.eye = {frame.inv_view[3], frame.inv_view[7], frame.inv_view[11]};
                 // (the view looks along its +z)
                 late.look = {frame.inv_view[2], frame.inv_view[10]};
@@ -7733,7 +8018,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 std::vector<vk::WriteDescriptorSet> mirror_writes(writes.begin(), writes.end());
                 mirror_writes.push_back(
                     image_write(41, vk::DescriptorType::eStorageImage, mirror_info));
-                dispatch(*mirror_pipeline, *mirror_pipeline_layout, mirror_writes,
+                auto mirror_pass = *mirror_pipeline;
+#ifdef BB_SHARC
+                if (shared_cache) {
+                    mirror_pass = *sharc.mirror.pipeline;
+                }
+#endif
+                dispatch(mirror_pass, *mirror_pipeline_layout, mirror_writes,
                          {.reflect_bounces = s32(std::clamp(options.reflect_bounces, 1u, 4u)),
                           .water_plane_y = target.plane_y,
                           .mirror_opaque = (target.undrawn ? 1 : 0) | (MirrorDebug() ? 2 : 0)},
@@ -9976,9 +10267,15 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
     }
 #endif
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *water_surface_pipeline);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *water_surface_pipeline_layout,
-                                0, pass.writes);
+    auto surface_pass = *water_surface_pipeline;
+#ifdef BB_SHARC
+    if (late.shared_cache) {
+        surface_pass = *sharc.water.pipeline;
+    }
+#endif
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, surface_pass);
+    BindLateDescriptors(pass, cmdbuf, *water_surface_pipeline_layout, *water_surface_layout,
+                        water_surface_pool_sizes);
     const PassPush push{.reflect_bounces = s32(std::clamp(late.reflect_bounces, 1u, 4u)),
                         .mirror_opaque = water_view,
                         .water_reflectivity = RtTuning::WaterReflectivity,
@@ -10081,8 +10378,41 @@ void RtBounce::BindLateBuffer(LatePass& pass, u32 binding,
                            .pBufferInfo = &pass.buffer_infos.back()});
 }
 
+void RtBounce::BindLateDescriptors(LatePass& pass, vk::CommandBuffer cmdbuf,
+                                   vk::PipelineLayout pipeline_layout,
+                                   vk::DescriptorSetLayout set_layout,
+                                   std::span<const vk::DescriptorPoolSize> pool_sizes) {
+    if (pool_sizes.empty()) {
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout, 0,
+                                    pass.writes);
+        return;
+    }
+    if (pass.descriptor_pool) {
+        return;
+    }
+    const auto device = instance.GetDevice();
+    pass.descriptor_pool = Check(device.createDescriptorPoolUnique({
+        .maxSets = 1,
+        .poolSizeCount = u32(pool_sizes.size()),
+        .pPoolSizes = pool_sizes.data(),
+    }));
+    const auto set = Check(device.allocateDescriptorSets({
+        .descriptorPool = *pass.descriptor_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &set_layout,
+    })).front();
+    for (auto& write : pass.writes) {
+        write.dstSet = set;
+    }
+    device.updateDescriptorSets(pass.writes, {});
+    cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, set, {});
+}
+
 void RtBounce::EndLatePass(LatePass& pass) {
-    scheduler.DeferOperation([device = instance.GetDevice(), views = std::move(pass.views)] {
+    // Keep the descriptor set and its views alive until the GPU finishes this pass.
+    scheduler.DeferOperation([device = instance.GetDevice(), views = std::move(pass.views),
+                              pool = std::move(pass.descriptor_pool)]() mutable {
+        pool.reset();
         for (const auto view : views) {
             device.destroyImageView(view);
         }
@@ -10714,9 +11044,13 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
     };
+    // Fog pipelines share compatible layouts, so the descriptor set stays bound across dispatches.
+    const auto bind_descriptors = [&](vk::PipelineLayout layout) {
+        BindLateDescriptors(pass, cmdbuf, layout, *fog_apply_layout, fog_pool_sizes);
+    };
     const auto run = [&](vk::Pipeline pipeline, vk::PipelineLayout layout, u32 x, u32 y) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, pass.writes);
+        bind_descriptors(layout);
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
         cmdbuf.dispatch((x + 7) / 8, (y + 7) / 8, 1);
     };
@@ -10729,8 +11063,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_mist_time = time;
         mist_push.step = {FogShapeStepMist, s32(std::lround(mist_seconds * 1000.0f))};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fog_shape_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fog_shape_pipeline_layout,
-                                    0, pass.writes);
+        bind_descriptors(*fog_shape_pipeline_layout);
         cmdbuf.pushConstants(*fog_shape_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(mist_push), &mist_push);
         cmdbuf.dispatch((FogMistCells + 7) / 8, (FogMistCells + 7) / 8, 1);
@@ -10789,8 +11122,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_flow_stirred = std::max(fog_flow_stirred, take(StatsFlowStirred));
         ++fog_flow_frames;
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fog_flow_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fog_flow_pipeline_layout,
-                                    0, pass.writes);
+        bind_descriptors(*fog_flow_pipeline_layout);
         PassPush flow_push = push;
         const auto step = [&](s32 flow_stage, s32 iteration) {
             flow_push.step = {flow_stage, iteration};
@@ -10854,9 +11186,14 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                 st[StatsFogAir + k] - std::exchange(fog_air_read[k], st[StatsFogAir + k]);
         }
         ++fog_air_frames;
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fog_air_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fog_air_pipeline_layout,
-                                    0, pass.writes);
+        auto air_pass = *fog_air_pipeline;
+#ifdef BB_SHARC
+        if (late.shared_cache) {
+            air_pass = *sharc.air.pipeline;
+        }
+#endif
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, air_pass);
+        bind_descriptors(*fog_air_pipeline_layout);
         PassPush air_push = push;
         const auto stage_push = [&](s32 air_stage) {
             air_push.step = {air_stage, 0};
@@ -10886,8 +11223,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         // froxels below. Slots past the lights in use return at once.
         const RtProfileScope stage{"RT fog: beam maps"};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fog_beams_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fog_beams_pipeline_layout,
-                                    0, pass.writes);
+        bind_descriptors(*fog_beams_pipeline_layout);
         cmdbuf.pushConstants(*fog_beams_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(push), &push);
         cmdbuf.dispatch((FogBeamMapSize + 7) / 8, (FogBeamMapSize + 7) / 8, MaxWindowLights);

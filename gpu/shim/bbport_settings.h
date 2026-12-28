@@ -940,6 +940,16 @@ struct Values {
     std::atomic<bool> rt_debug_solid_moon{false};
     // Compare early rejection of transparent regions on cached leaf cards for this session.
     std::atomic<bool> rt_debug_cutout_mask{false};
+#ifdef BB_SHARC
+    // Keep session requests separate from which SHaRC mode the last frame used.
+    std::atomic<bool> rt_debug_sharc{false};
+    std::atomic<bool> rt_debug_sharc_shared{false};
+    std::atomic<bool> rt_debug_sharc_early{false};
+    std::atomic<bool> rt_active_sharc{false};
+    std::atomic<bool> rt_active_sharc_shared{false};
+    // Report renderer standby reasons as string literals with static lifetime.
+    std::atomic<const char*> rt_sharc_problem{nullptr};
+#endif
     // Compare directional and uniform sky lighting during the current session.
     std::atomic<bool> rt_debug_directional_sky{[] {
         const char* value = std::getenv("BB_PT_DIRECTIONAL_SKY");

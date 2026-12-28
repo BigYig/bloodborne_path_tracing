@@ -1285,8 +1285,16 @@ void PtQualityControls(BbSettings::Values& s) {
     Hint("Limits how many times indirect light can bounce between surfaces.");
     ImGui::BeginDisabled(s.rt_bounce_count <= 1);
     Checkbox("Extra indirect light samples##pt", s.rt_extra_indirect);
-    Hint("Samples bounced light twice per cache update to reduce grain in shaded areas. "
-         "Requires at least two light bounces.");
+#ifdef BB_SHARC
+    if (s.rt_active_sharc) {
+        Hint("Doubles the number of screen samples that update SHaRC to reduce grain in shaded "
+             "areas. Requires at least two light bounces.");
+    } else
+#endif
+    {
+        Hint("Samples bounced light twice per cache update to reduce grain in shaded areas. "
+             "Requires at least two light bounces.");
+    }
     ImGui::EndDisabled();
     Checkbox("Exact close bounces##pt", s.rt_close_bounces);
     Hint("Traces extra shadow rays for nearby hits to keep tight corners and creases shaded.");
@@ -3949,6 +3957,59 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Checks solid blockers before testing leaf cutouts. Requires DLSS Ray Reconstruction, "
              "Standard light sampling, and Light through leaves. Pixel probes use the regular "
              "trace. Applies for this session.");
+#ifdef BB_SHARC
+        bool sharc = s.rt_debug_sharc;
+        if (ImGui::Checkbox("SHaRC diffuse cache", &sharc)) {
+            LogToggle("SHaRC diffuse cache", sharc);
+            s.rt_debug_sharc = sharc;
+        }
+        Hint("Caches ordinary diffuse bounces for this session. Diffuse-only mode uses "
+             "80 MiB of additional GPU memory. "
+             "Requires active DLSS Ray Reconstruction and Standard light sampling. "
+             "Stands by during timing and while either the solid moon blocker or "
+             "transparent foliage region test is enabled.");
+        if (sharc) {
+            ImGui::Indent();
+            bool sharc_shared = s.rt_debug_sharc_shared;
+            if (ImGui::Checkbox("Use SHaRC for all lighting", &sharc_shared)) {
+                LogToggle("Use SHaRC for all lighting", sharc_shared);
+                s.rt_debug_sharc_shared = sharc_shared;
+            }
+            Hint("Extends SHaRC to close hits, reflections, fog, and water for this session. "
+                 "Pauses updates to the original cache and reuses its GPU memory.");
+            if (sharc_shared) {
+                ImGui::Indent();
+                bool sharc_early = s.rt_debug_sharc_early;
+                if (ImGui::Checkbox("Early SHaRC lookup", &sharc_early)) {
+                    LogToggle("Early SHaRC lookup", sharc_early);
+                    s.rt_debug_sharc_early = sharc_early;
+                }
+                Hint("Tests whether the shared cache can skip diffuse material work where safe. "
+                     "Applies for this session.");
+                ImGui::Unindent();
+            }
+            ImGui::Unindent();
+
+            const bool pt_active = PathTracingActive(s);
+            if (pt_active && s.rt_active_sharc.load()) {
+                ImGui::TextDisabled("%s", s.rt_active_sharc_shared.load()
+                                              ? "SHaRC active (shared)"
+                                              : "SHaRC active (diffuse only)");
+            } else {
+                ImGui::TextDisabled("SHaRC on standby");
+                const char* reason = s.rt_sharc_problem.load();
+                if (!pt_active) {
+                    reason = "Path tracing must be active.";
+                } else if (s.rt_active_denoiser.load() !=
+                           BbSettings::ActiveDenoiser::RayReconstruction) {
+                    reason = "DLSS Ray Reconstruction must be active.";
+                } else if (s.rt_light_sampling.load() != BbSettings::LightSampling::Standard) {
+                    reason = "Select Standard light sampling.";
+                }
+                ImGui::TextWrapped("%s", reason ? reason : "Waiting for a path-traced frame.");
+            }
+        }
+#endif
         bool directional_sky = s.rt_debug_directional_sky;
         if (ImGui::Checkbox("Use directional sky lighting", &directional_sky)) {
             LogToggle("Use directional sky lighting", directional_sky);

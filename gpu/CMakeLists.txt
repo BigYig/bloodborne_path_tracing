@@ -33,6 +33,30 @@ if(WIN32 AND BB_PT_BUILD STREQUAL "dev" AND EXISTS "${BB_NRD_SDK}/Include/NRD.h"
     message(STATUS "NRD-SH enabled")
 endif()
 
+# SHaRC is a shader-only SDK and can be used without NRD.
+set(BB_SHARC_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../out/sharc-sdk" CACHE PATH
+    "SHaRC SDK containing the include directory")
+set(BB_SHARC OFF)
+if(BB_PT_BUILD STREQUAL "dev")
+    set(BB_SHARC ON)
+    set(SHARC_INCLUDE "${BB_SHARC_SDK}/include")
+    set(SHARC_HEADERS "")
+    foreach(header IN ITEMS HashGridCommon.h HashGridTypes.h SharcCommon.h
+            SharcGlslHelpers.h SharcTypes.h)
+        set(input "${SHARC_INCLUDE}/${header}")
+        if(NOT EXISTS "${input}" OR IS_DIRECTORY "${input}")
+            set(BB_SHARC OFF)
+        endif()
+        list(APPEND SHARC_HEADERS "${input}")
+    endforeach()
+    if(BB_SHARC)
+        add_compile_definitions(BB_SHARC=1)
+        message(STATUS "SHaRC enabled")
+    else()
+        message(STATUS "SHaRC SDK missing or incomplete, using existing lighting cache")
+    endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -132,6 +156,7 @@ set(SHADER_HEADERS "")
 # Files the host shaders include (*.glsl, and the *.h shared with C++ such as
 # rt_bounce_flags.h): a change rebuilds them all.
 file(GLOB HOST_SHADER_INCLUDES CONFIGURE_DEPENDS ${SHADER_SRC}/*.glsl ${SHADER_SRC}/*.h)
+list(REMOVE_ITEM HOST_SHADER_INCLUDES "${SHADER_SRC}/rt_sharc.glsl")
 function(add_host_shader FILENAME SHADER_NAME)
     set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
     string(TOUPPER ${SHADER_NAME} SYMBOL)
@@ -142,11 +167,21 @@ function(add_host_shader FILENAME SHADER_NAME)
         list(APPEND DEFINES INDIRECT_LIGHTING=1)
     endif()
     list(TRANSFORM DEFINES PREPEND "-D")
+    set(INCLUDE_ARGS "")
+    set(EXTRA_INCLUDES "")
+    if(SHADER_NAME STREQUAL "rt_bounce_sharc_update_comp" OR
+       SHADER_NAME STREQUAL "rt_bounce_path_sharc_comp" OR
+       SHADER_NAME STREQUAL "rt_bounce_path_sharc_probe_comp" OR
+       SHADER_NAME STREQUAL "rt_sharc_resolve_comp" OR
+       SHADER_NAME MATCHES "^rt_sharc_shared_")
+        set(INCLUDE_ARGS "-I${SHARC_INCLUDE}")
+        set(EXTRA_INCLUDES "${SHADER_SRC}/rt_sharc.glsl" ${SHARC_HEADERS})
+    endif()
     add_custom_command(OUTPUT ${OUT}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
-        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o ${OUT} --vn ${SYMBOL} ${DEFINES} ${SHADER_SRC}/${FILENAME}
+        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o ${OUT} --vn ${SYMBOL} ${DEFINES} ${INCLUDE_ARGS} ${SHADER_SRC}/${FILENAME}
         COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
-        DEPENDS ${SHADER_SRC}/${FILENAME} ${HOST_SHADER_INCLUDES} VERBATIM)
+        DEPENDS ${SHADER_SRC}/${FILENAME} ${HOST_SHADER_INCLUDES} ${EXTRA_INCLUDES} VERBATIM)
     set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
 endfunction()
 add_host_shader(color_to_ms_depth.frag color_to_ms_depth_frag)
@@ -262,6 +297,43 @@ if (BB_PT_BUILD STREQUAL "dev")
     # Both denoisers use the same first-hit reservoirs. Only NRD consumes the selected guide.
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1 RESTIR_GI=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1 RESTIR_GI=1)
+endif()
+if(BB_SHARC)
+    # The sparse cache updates and queries share the developer Standard path.
+    add_host_shader(rt_bounce.comp rt_bounce_sharc_update_comp
+        TRACE=1 PATH=1 NO_PROBES=1 BB_SHARC_UPDATE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_sharc_comp
+        TRACE=1 PATH=1 NO_PROBES=1 BB_SHARC_QUERY=1)
+    # Retain sky-escape probes when the path queries SHaRC.
+    add_host_shader(rt_bounce.comp rt_bounce_path_sharc_probe_comp
+        TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 BB_SHARC_QUERY=1)
+    add_host_shader(rt_sharc_resolve.comp rt_sharc_resolve_comp)
+
+    # Build the shared cache variants for the extended lighting comparison.
+    add_host_shader(rt_bounce.comp rt_sharc_shared_update_comp
+        TRACE=1 PATH=1 NO_PROBES=1 BB_SHARC_UPDATE=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_sharc_resolve.comp rt_sharc_shared_resolve_comp BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_path_comp
+        TRACE=1 PATH=1 NO_PROBES=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_path_probe_comp
+        TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    # Compare the early lookup using the same shared cache and probe modes.
+    add_host_shader(rt_bounce.comp rt_sharc_shared_early_comp
+        TRACE=1 PATH=1 NO_PROBES=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1 BB_SHARC_EARLY=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_early_probe_comp
+        TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1 BB_SHARC_EARLY=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_close_comp
+        TRACE=1 PATH=1 PATH_CLOSE=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_reflect_comp
+        REFLECT=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_final_comp
+        REFLECT_FINAL=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_mirror_comp
+        REFLECT_FINAL=1 MIRROR=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_water_comp
+        REFLECT_FINAL=1 WATER_SURFACE=1 WATER_PRECISE_COLOR=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
+    add_host_shader(rt_bounce.comp rt_sharc_shared_air_comp
+        REFLECT_FINAL=1 FOG_VOLUME=1 FOG_AIR=1 BB_SHARC_QUERY=1 BB_SHARC_SHARED=1)
 endif()
 if(BB_NRD)
     # NRD needs a first-hit guide for all sampling modes.

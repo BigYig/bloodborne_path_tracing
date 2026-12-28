@@ -157,6 +157,10 @@ public:
     [[nodiscard]] bool RayReconstructionEvaluated() const {
         return rr_evaluated;
     }
+#ifdef BB_SHARC
+    // A change of diffuse cache should not leave the previous comparison in RR's history.
+    void ResetRayReconstructionHistory() { reset = true; }
+#endif
     /// This frame's guides (RtRrGuides, alive until the upscale). With guides DLSS runs as Ray
     /// Reconstruction, with null as Super Resolution. Cleared after each upscale.
     void SetRayReconstructionGuides(const Dlss::Guides* guides) {

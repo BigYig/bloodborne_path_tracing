@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt_sharc.glsl"
+
+// Resolve once per slot, including those the sparse rays missed, so unused entries expire.
+layout(local_size_x = 256) in;
+void main() {
+    const SharcResolveParameters resolve =
+        SharcResolveParameters(sharcFrame.previous.xyz, 32u, 0u, 90u, sharcFrame.frameIndex);
+#ifdef BB_SHARC_SHARED
+    // Consume requests once. The barrier before tracing makes the empty list visible.
+    const uint slot = gl_GlobalInvocationID.x;
+    if (slot == 0u) {
+        SharcRequests requests = BbRequests();
+        requests.count = 0u;
+    }
+    SharcParameters grid = BbSharcParameters();
+    if (slot >= grid.hashGridData.capacity ||
+        grid.hashGridData.hashEntriesBuffer.data[slot] == HASH_GRID_INVALID_HASH_KEY) {
+        return;
+    }
+    SharcParameters lights = BbDirectGrid(grid);
+    SharcResolveEntry(slot, grid, resolve);
+    if (grid.hashGridData.hashEntriesBuffer.data[slot] == HASH_GRID_INVALID_HASH_KEY) {
+        // The first resolve evicted this key. Clear both records before reusing the slot.
+        lights.accumulationBuffer.data[slot] = SharcZeroAccumulationData();
+        lights.resolvedBuffer.data[slot] = SharcZeroPackedData();
+    } else {
+        SharcResolveEntry(slot, lights, resolve);
+    }
+#else
+    SharcResolveEntry(gl_GlobalInvocationID.x, BbSharcParameters(), resolve);
+#endif
+}

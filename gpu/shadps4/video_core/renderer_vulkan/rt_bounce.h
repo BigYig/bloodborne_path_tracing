@@ -660,6 +660,11 @@ public:
                 const Options& options);
 #ifndef BB_PT_PUBLIC
     [[nodiscard]] BbSettings::LightSampling SamplingUsed() const { return sampling_used; }
+#ifdef BB_SHARC
+    [[nodiscard]] bool SharcUsed() const { return sharc.active; }
+    [[nodiscard]] const char* SharcProblem() const { return sharc.problem; }
+    [[nodiscard]] bool SharedSharcUsed() const { return sharc.active && sharc.shared; }
+#endif
 #endif
 #ifdef BB_NRD
     [[nodiscard]] bool NrdRan() const { return nrd_ran; }
@@ -1776,6 +1781,9 @@ private:
     /// images by id; their views are made again because Record's are freed with its tick.
     struct LateBindings {
         bool valid = false;
+#ifdef BB_SHARC
+        bool shared_cache = false; ///< Use the pipelines matching this frame's binding 16.
+#endif
         std::array<float, 3> eye{}; ///< the camera (world space)
         std::array<float, 2> look{}; ///< view direction along x and z (RtMistLevels::Watch)
         std::array<s32, 2> probe{-1, -1}; ///< the probed pixel (-1: none)
@@ -1795,8 +1803,8 @@ private:
     } late;
     /// A pass after Record built on `late` (ShadeWaterSurface, ApplyFog): its descriptor
     /// writes and the data they point at. BeginLatePass fills it with Record's kept bindings;
-    /// the pass adds its own images and buffers and pushes `writes`, then EndLatePass defers
-    /// destroying the views to the end of the frame. Must not be moved once begun: the writes
+    /// the pass adds its own images and buffers, then binds them before dispatching.
+    /// EndLatePass defers destroying views and descriptors. Must not be moved once begun: writes
     /// point into its vectors (reserved up front) and at `tlas_info`.
     struct LatePass {
         std::vector<vk::ImageView> views;
@@ -1804,7 +1812,10 @@ private:
         std::vector<vk::DescriptorBufferInfo> buffer_infos;
         std::vector<vk::WriteDescriptorSet> writes;
         vk::WriteDescriptorSetAccelerationStructureKHR tlas_info{};
+        vk::UniqueDescriptorPool descriptor_pool;
     };
+    std::vector<vk::DescriptorPoolSize> water_surface_pool_sizes;
+    std::vector<vk::DescriptorPoolSize> fog_pool_sizes;
     /// Binds Record's buffers, array samplers and frame images (binding 1 the depth, 7, 17-19,
     /// 23), the G-buffer albedo copy as binding 2 (when it exists) and the TLAS as binding 3.
     /// Reserves room for `extra_images` BindLateImage and `extra_buffers` BindLateBuffer calls.
@@ -1814,6 +1825,10 @@ private:
     void BindLateImage(LatePass& pass, u32 binding, VideoCore::ImageId id, vk::Format format,
                        vk::ImageAspectFlags aspect, bool storage);
     void BindLateBuffer(LatePass& pass, u32 binding, const vk::DescriptorBufferInfo& info);
+    void BindLateDescriptors(LatePass& pass, vk::CommandBuffer cmdbuf,
+                             vk::PipelineLayout pipeline_layout,
+                             vk::DescriptorSetLayout set_layout,
+                             std::span<const vk::DescriptorPoolSize> pool_sizes);
     void EndLatePass(LatePass& pass);
     /// The G-buffer albedo as Record saw it, copied for ShadeWaterSurface. The game reuses
     /// the albedo target's memory for later passes, so by the water draws it holds another
@@ -2094,6 +2109,38 @@ private:
     std::array<SamplingPass, 2> restir_trace;
     SamplingPass rr_history_pass;
     SamplingPass solid_moon_trace;
+#ifdef BB_SHARC
+    // Match the std430 header at binding 75 (diffuse) or 16 (shared). All arrays align to 16 bytes.
+    struct SharcHeader {
+        u64 keys, accumulation, resolved;
+        u32 capacity, frame;
+        std::array<float, 4> camera, previous;
+    };
+    static_assert(sizeof(SharcHeader) == 64 && offsetof(SharcHeader, camera) == 32);
+    // Two 32-byte signals share one key per slot. The remaining space holds requests
+    // from the previous frame. Neither layout can be read until its first clear.
+    static constexpr u32 SharedSlots = 1u << 20;
+    static constexpr u32 SharcRequests = 16384;
+    static_assert(sizeof(SharcHeader) + 72ull * SharedSlots + 16 + 16ull * SharcRequests <=
+                  40ull * CacheSlots);
+    struct SharcPasses {
+        SamplingPass update, resolve;
+        std::array<SamplingPass, 2> query; ///< Plain and cursor-probe traces share the same grid.
+    };
+    struct {
+        SharcPasses diffuse, all;
+        // An unavailable early query leaves the corresponding shared trace in place.
+        std::array<SamplingPass, 2> early_query;
+        SamplingPass close, cell, composite, mirror, water, air;
+        std::unique_ptr<RtBuffer> storage;
+        std::array<float, 4> camera{};
+        u32 frame{}, bounces{};
+        bool active{}, shared{}, failed{}, shared_failed{};
+        const char* problem{};
+    } sharc;
+    bool PrepareSharc(vk::CommandBuffer cmd, const FrameData& frame, bool clear, bool shared,
+                      bool probing);
+#endif
     struct CutoutState;
     std::unique_ptr<CutoutState> cutouts;
     bool PrepareCutouts(vk::CommandBuffer cmd, const Options& options,

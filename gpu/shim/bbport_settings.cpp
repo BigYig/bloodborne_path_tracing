@@ -525,6 +525,14 @@ void Load() {
     v.rt_active_light_sampling = LightSampling::Standard;
     v.rt_restir_sky_gain = 1.0f;
     v.ResetIndirectLighting();
+#ifdef BB_SHARC
+    v.rt_debug_sharc = false;
+    v.rt_debug_sharc_shared = false;
+    v.rt_debug_sharc_early = false;
+    v.rt_active_sharc = false;
+    v.rt_active_sharc_shared = false;
+    v.rt_sharc_problem = nullptr;
+#endif
 #endif
 #ifdef BB_NRD
     v.rt_nrd_reflections_active = false;
