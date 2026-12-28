@@ -65,7 +65,11 @@ def check(root, msys2_root=None):
                    b'Disable player light##pt', b'Disable fill lights##pt', b'RT foliage',
                    b'Light through leaves##pt', b'Solid leaves for bounced light##pt',
                    b"Keep game's own fog##pt", b'rt_keep_game_fog=', b'Eye adaptation##pt',
-                   b'Exposure compensation##pt', b'Depth-aware local exposure', b'Glare##pt'):
+                   b'Exposure compensation##pt', b'Depth-aware local exposure', b'Glare##pt',
+                   b'Light sampling', b'Probabilistic', b'Stabilize rough reflections',
+                   b'Foliage classification', b'Fog physics area', b'Fewer nearby fog layers',
+                   b'Update offscreen fog lighting less often', b'Parallel fog filter',
+                   b'Post-processing', b'Hold for Original'):
         if marker not in probe:
             raise ValueError(f'Missing PT settings in bb-probe.exe ({marker!r})')
     for marker in (b'High-resolution fog##pt', b'Exposure meter', b'Compare classic exposure',
@@ -73,6 +77,8 @@ def check(root, msys2_root=None):
         if marker in probe:
             raise ValueError(f'Obsolete PT option in bb-probe.exe ({marker!r})')
     for marker in (b'World Editor', b'Water surface view', b'BB_CAPTURE_TRIGGER', b'BB_VIEW_LOG',
+                   b'Experimental light sampling', b'Stronger Realism contrast',
+                   b'SHaRC', b'NRD-SH', b'ReSTIR GI',
                    b'Show local exposure gain map', b'Far haze density##pt',
                    b'BB_BENCH_EYE_LIMIT_FILE', b'BB_ROM_WATER_DIAG', b'RomWaterCapture', b'BB_RT_HANG_PROBE'):
         if marker in probe:

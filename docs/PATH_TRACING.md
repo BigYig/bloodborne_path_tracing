@@ -10,6 +10,19 @@ Choose a PT preset in the launcher under **Picture & performance**. Low, Med, Hi
 trade image quality for GPU cost. Choose **Custom** in the in-game menu (**Insert**, or **L3 + R3**)
 to adjust bounce count, reflection rays, fog quality and foliage separately.
 
+- **Path tracing** offers Standard and Probabilistic light sampling. With DLSS Ray
+  Reconstruction and reflections enabled, Probabilistic shares rays between indirect light
+  and rough reflections. Select Standard if you notice grain in motion. Leave **Stabilize
+  rough reflections** off if bright points flicker while moving.
+- Under **Custom**, **Foliage classification** defaults to Automatic. **Marks only** limits
+  static foliage to marked meshes and can miss plants in areas with incomplete marks.
+- The **Volumetric fog** tab contains fog quality and physics. Its optimization settings
+  apply across presets. The physics area spans 16 to 32 metres around the camera. Smaller
+  areas shorten the reach of wakes while preserving the same detail nearby. You can also
+  update settled offscreen lighting less often, reduce nearby layers or filter in parallel.
+- **Post-processing** includes sharpening and color presets. Choose **Original** for the
+  default colors, press **Hold for Original** to preview them or use **Split grade** to
+  compare both looks side by side.
 - **PT Water** traces water reflection and refraction. It requires RT reflections and some water
   surfaces take effect after a restart. When disabled, the game’s water rendering remains the
   fallback.
