@@ -2573,6 +2573,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                        BbSettings::FogQualityCount - 1)),
                              .reactive_mist = reactive_mist,
                              .physics = settings.rt_fog_physics.load(std::memory_order_relaxed),
+#ifndef BB_PT_PUBLIC
+                             .local_flow = settings.rt_debug_local_fog_flow.load(
+                                 std::memory_order_relaxed),
+                             .slow_offscreen_light = settings.rt_debug_slow_offscreen_fog_light.load(
+                                 std::memory_order_relaxed),
+                             .parallel_filter = settings.rt_debug_parallel_fog_filter.load(
+                                 std::memory_order_relaxed),
+#endif
                              .density = rt_fog[BbSettings::FogLook::Density],
                              .puff_density =
                                  reactive_mist ? rt_fog[BbSettings::FogLook::PuffDensity] : 0.0f,

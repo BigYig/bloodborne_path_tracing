@@ -913,6 +913,11 @@ struct Values {
     /// Debug, not saved: the picture shows the reflections alone.
     std::atomic<bool> rt_reflect_only{false};
 #ifndef BB_PT_PUBLIC
+    // Compare a smaller horizontal airflow grid in the current session.
+    std::atomic<bool> rt_debug_local_fog_flow{false};
+    std::atomic<bool> rt_debug_slow_offscreen_fog_light{false};
+    // Compare filtering all fog depth layers in parallel for the current session.
+    std::atomic<bool> rt_debug_parallel_fog_filter{false};
     // Compare stable rough reflection samples in the current session.
     std::atomic<bool> rt_debug_stable_reflections{false};
     // Compare the diffuse bounce's floor search during the current session.

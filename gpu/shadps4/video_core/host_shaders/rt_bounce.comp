@@ -302,6 +302,7 @@ layout(push_constant) uniform Push {
 layout(push_constant) uniform Push {
     ivec2 step;     // BLUR: (1, 0) horizontal, (0, 1) vertical
                     // CACHE_UPDATE: step.x is the number of bounce rays per entry
+                    // FOG_INTEGRATE: step.x 0 = combined, 1 = filter, 2 = integrate
     int spacing;    // BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter rough reflections.
     int no_history; // TEMPORAL and REFLECT_FINAL: 1 = start over, 4 = object motion valid.
                     // SKY: 1 = a new map. Adaptive and ReSTIR GI: 1 = ignore previous samples.
@@ -8471,7 +8472,11 @@ const float FogLightFloor = 1e-6; ///< 1/m
 // The froxels as FOG_INTEGRATE smooths them (a tent over the slice's 3 x 3), kept for the
 // next frame's relit smoke: the raw ones hold one jittered sample a frame each, which shows
 // on the smoke as tile-sized squares of noise.
+#if defined(FOG_INTEGRATE) && defined(FOG_PARALLEL_FILTER)
+layout(binding = 60, std430) buffer FogLight {
+#else
 layout(binding = 60, std430) writeonly buffer FogLight {
+#endif
     vec4 fog_light[];
 };
 const float FogSkyDepth = 1e9;
@@ -8568,7 +8573,8 @@ layout(binding = 50, std430) readonly buffer FogParams {
     ivec4 fog_air_before;  // xyz its first cell at the last run, w 1 = that run's cells hold
     uvec4 fog_air_cells;   // xyz its cells, w the most rays a cell averages
     vec4 fog_air_step;     // x a cell's size (m); a cell takes a ray every y frames in view,
-                           // every z frames out of it
+                           // every z frames out of it, or every w for stable offscreen cells
+                           // when the adaptive schedule is enabled (w = 0 otherwise)
     vec4 fog_beams;        // x 1 = window lights reach the froxels through their beam maps
                            // (fog_beam_map; BeamMapLight), y a map's columns a side, z the
                            // fine dust that only the window lights' beams light (1/m)
@@ -9885,6 +9891,14 @@ bool AirHeld(ivec3 c) {
            all(lessThan(was, ivec3(fog_air_cells.xyz)));
 }
 
+#if defined(FOG_AIR_ADAPTIVE)
+// Keep sampling cells near the transition between usable and occluded fog lighting.
+bool AirStable(vec3 rays) {
+    return !NonFinite(rays) && rays.x >= 32.0 && rays.y >= 0.0 && rays.y <= 1.0 &&
+           (rays.y <= 0.12 || rays.y >= 0.30);
+}
+#endif
+
 // The scan: the grid's cell `local` takes a ray this frame - its turn (every fog_air_step.y-th
 // frame in view, every z-th out of it, the cells in turn), or it is new to the grid (it
 // starts at once: the fog reads it this frame).
@@ -9897,7 +9911,17 @@ bool AirDue(ivec3 local) {
     const bool shown = AirShown((vec3(c) + 0.5) * fog_air_step.x);
     const uint every = max(uint(shown ? fog_air_step.y : fog_air_step.z), 1u);
     const ivec3 slot = c - n * ivec3(floor(vec3(c) / vec3(n)));
+#if defined(FOG_AIR_ADAPTIVE)
+    const uint phase = uint(slot.x + slot.y * 3 + slot.z * 5) + frame;
+    const bool due = phase % every == 0u;
+    const uint slow = uint(fog_air_step.w);
+    if (due && !shown && slow > every && phase % slow != 0u) {
+        return !AirStable(fog_air_state[2u * AirIndex(c) + 1u].xyz);
+    }
+    return due;
+#else
     return (uint(slot.x + slot.y * 3 + slot.z * 5) + frame) % every == 0u;
+#endif
 }
 
 // A ray of the grid's cell `local`, from a point in the cell, in a direction of a sequence
@@ -9933,7 +9957,16 @@ void AirRay(ivec3 local, inout uvec4 counts, inout uvec3 more) {
     const vec3 j = vec3(seed & 0x3ffu, (seed >> 10u) & 0x3ffu, (seed >> 20u) & 0x3ffu) *
                        (1.0 / 1024.0) - 0.5;
     const vec3 origin = centre + j * (0.5 * size_m);
+#if defined(FOG_AIR_ADAPTIVE)
+    const bool shown = AirShown(centre);
+    float most = max(float(fog_air_cells.w), 1.0);
+    // Reduce the history window in proportion to the update rate to preserve response time.
+    if (!shown && fog_air_step.w > fog_air_step.z && AirStable(rays.xyz)) {
+        most = min(most, max(32.0, most * fog_air_step.z / fog_air_step.w));
+    }
+#else
     const float most = max(float(fog_air_cells.w), 1.0);
+#endif
     const bool use_sky = (flags & FlagSky) != 0u;
     float t;
     vec3 hit_normal, got = surfaces.rgb, there;
@@ -9964,7 +9997,11 @@ void AirRay(ivec3 local, inout uvec4 counts, inout uvec3 more) {
     rays.z = mod(rays.z + 1.0, 1024.0);
     // Sure once a few rays are in; not at all with a quarter and more of them from inside.
     light.w = (1.0 - smoothstep(0.12, 0.3, rays.y)) * min(rays.x / 8.0, 1.0);
+#if defined(FOG_AIR_ADAPTIVE)
+    if (shown) {
+#else
     if (AirShown(centre)) {
+#endif
         ++more.y;
         more.z += light.w < 0.5 && rays.x >= 8.0 ? 1u : 0u;
     }
@@ -11665,13 +11702,28 @@ void main() {
     if (t.x >= int(fog_grid.x) || t.y >= int(fog_grid.y)) {
         return;
     }
+#if defined(FOG_PARALLEL_FILTER)
+    // Filter each froxel in parallel before accumulating the column in depth order.
+    if (step.x == 1) {
+        if (gl_GlobalInvocationID.z < fog_grid.z) {
+            const int slice = int(gl_GlobalInvocationID.z);
+            fog_light[FroxelIndex(ivec3(t, slice))] = SmoothFroxel(t, slice);
+        }
+        return;
+    }
+    const bool prefiltered = step.x == 2;
+#endif
     // Metres along the tile's centre ray per metre of depth.
     const float per_depth = length(ViewDirection((vec2(t) + 0.5) * float(fog_grid.w)));
     vec3 scatter = vec3(0.0);
     float transmittance = 1.0;
     for (uint k = 0u; k < fog_grid.z; ++k) {
         const uint index = FroxelIndex(ivec3(t, int(k)));
+#if defined(FOG_PARALLEL_FILTER)
+        const vec4 f = prefiltered ? fog_light[index] : SmoothFroxel(t, int(k));
+#else
         const vec4 f = SmoothFroxel(t, int(k));
+#endif
         const float segment = (SliceDepth(float(k) + 1.0) - SliceDepth(float(k))) * per_depth;
         const float extinction = max(f.w, 0.0);
         const float through = exp(-extinction * segment);
@@ -11679,7 +11731,13 @@ void main() {
                    (extinction > 1e-5 ? (1.0 - through) / extinction : segment);
         transmittance *= through;
         fog_integrated[index] = vec4(scatter, transmittance);
+#if defined(FOG_PARALLEL_FILTER)
+        if (!prefiltered) {
+            fog_light[index] = f;
+        }
+#else
         fog_light[index] = f;
+#endif
         if (fog_strands.y > 0.5) {
             froxel_marks[index] = 0u; // FOG_VOLUME has read them; the next frame starts clear
         }

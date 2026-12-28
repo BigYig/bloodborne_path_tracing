@@ -426,6 +426,9 @@ int main() {
     assert(text.find("Show hidden meshes") == std::string::npos);
     assert(text.find("The game's sprites and overlays") == std::string::npos);
     assert(text.find("Stabilize rough reflections") == std::string::npos);
+    assert(text.find("Smaller fog physics area") == std::string::npos);
+    assert(text.find("Update offscreen fog lighting less often") == std::string::npos);
+    assert(text.find("Parallel fog filter") == std::string::npos);
 #else
     assert(text.find("Show local exposure gain map") == std::string::npos);
     assert(text.find("Path tracing view") == std::string::npos);
@@ -527,6 +530,9 @@ int main() {
     s.rt_debug_diffuse_picture = saved_picture;
     constexpr const char* gain_map = "Show local exposure gain map";
     constexpr const char* stabilize = "Stabilize rough reflections";
+    constexpr const char* local_fog_flow = "Smaller fog physics area";
+    constexpr const char* slow_fog_light = "Update offscreen fog lighting less often";
+    constexpr const char* parallel_fog_filter = "Parallel fog filter";
     constexpr const char* path_view = "Path tracing view";
     constexpr const char* rt_geometry = "Show RT geometry";
     constexpr const char* baked_light = "Hide the game's baked light";
@@ -534,6 +540,9 @@ int main() {
     constexpr const char* measure_baked = "Measure the game's baked light (log)";
     assert(text.find(gain_map) != std::string::npos);
     assert(text.find(stabilize) != std::string::npos);
+    assert(text.find(local_fog_flow) != std::string::npos);
+    assert(text.find(slow_fog_light) != std::string::npos);
+    assert(text.find(parallel_fog_filter) != std::string::npos);
     assert(text.find(rt_geometry) != std::string::npos);
     assert(text.find(baked_light) != std::string::npos);
     assert(text.find(baked_reflections) != std::string::npos);
@@ -552,6 +561,48 @@ int main() {
     assert(s.rt_debug_stable_reflections);
     activate(stabilize);
     assert(!s.rt_debug_stable_reflections);
+    const bool saved_fog = s.rt_fog;
+    const bool saved_fog_physics = s.rt_fog_physics;
+    const bool saved_reactive_mist = s.rt_reactive_mist;
+    s.rt_fog = s.rt_fog_physics = true;
+    s.rt_reactive_mist = false;
+    assert(!s.rt_debug_local_fog_flow);
+    for (auto* setting : {&s.rt_fog, &s.rt_reflect, &s.rt_fog_physics}) {
+        *setting = false;
+        activate(local_fog_flow);
+        assert(!s.rt_debug_local_fog_flow);
+        *setting = true;
+    }
+    activate(local_fog_flow);
+    assert(s.rt_debug_local_fog_flow);
+    activate(local_fog_flow);
+    assert(!s.rt_debug_local_fog_flow);
+    s.rt_fog_physics = false;
+    assert(!s.rt_debug_slow_offscreen_fog_light);
+    assert(!s.rt_debug_parallel_fog_filter);
+    for (auto* setting : {&s.rt_fog, &s.rt_reflect}) {
+        *setting = false;
+        activate(slow_fog_light);
+        activate(parallel_fog_filter);
+        assert(!s.rt_debug_slow_offscreen_fog_light);
+        assert(!s.rt_debug_parallel_fog_filter);
+        *setting = true;
+    }
+    for (const auto denoiser : {ActiveDenoiser::BuiltIn, ActiveDenoiser::RayReconstruction}) {
+        s.rt_active_denoiser = denoiser;
+        activate(slow_fog_light);
+        assert(s.rt_debug_slow_offscreen_fog_light);
+        activate(slow_fog_light);
+        assert(!s.rt_debug_slow_offscreen_fog_light);
+        activate(parallel_fog_filter);
+        assert(s.rt_debug_parallel_fog_filter);
+        activate(parallel_fog_filter);
+        assert(!s.rt_debug_parallel_fog_filter);
+    }
+    s.rt_active_denoiser = active_denoiser;
+    s.rt_fog = saved_fog;
+    s.rt_fog_physics = saved_fog_physics;
+    s.rt_reactive_mist = saved_reactive_mist;
     assert(tab("World Editor").find("Mesh marks") != std::string::npos);
     s.rt_sun_action = 0;
     BbOverlay::sun_marking = true;
@@ -743,9 +794,13 @@ int main() {
     const bool stable_before = s.rt_debug_stable_reflections;
     s.rt_path_restart = false;
     activate(stabilize);
+    activate(local_fog_flow);
+    activate(slow_fog_light);
     activate(gain_map);
     activate("Restart lighting");
     assert(s.rt_debug_stable_reflections == stable_before);
+    assert(!s.rt_debug_local_fog_flow);
+    assert(!s.rt_debug_slow_offscreen_fog_light);
     assert(!s.rt_debug_local_exposure_map && !s.rt_path_restart && s.rt_path_view == 0);
     const auto toggle_scene_debug = [&] {
         for (const char* label : {rt_geometry, baked_light, baked_reflections, measure_baked}) {

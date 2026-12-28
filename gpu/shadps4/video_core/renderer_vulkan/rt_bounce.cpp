@@ -353,8 +353,14 @@ constexpr u64 FogBeamMapBytes =
 /// iteration count is even so the result ends in the half the last stage reads.
 constexpr std::array<u32, 3> FogFlowCells{128, 32, 128};
 constexpr float FogFlowCellSize = 0.25f;
-constexpr std::array<s32, 3> FogFlowCellsBelow{64, 22, 64};
+constexpr s32 FogFlowCellsBelow = 22;
 constexpr u64 FogFlowCellCount = u64(FogFlowCells[0]) * FogFlowCells[1] * FogFlowCells[2];
+#ifndef BB_PT_PUBLIC
+constexpr std::array<u32, 3> FogLocalFlowCells{80, FogFlowCells[1], 80};
+static_assert(FogLocalFlowCells[0] <= FogFlowCells[0] &&
+              FogLocalFlowCells[2] <= FogFlowCells[2]);
+static_assert(FogLocalFlowCells[0] % 2 == 0 && FogLocalFlowCells[2] % 2 == 0);
+#endif
 constexpr s32 FogFlowIterations = 12;
 static_assert(FogFlowIterations % 2 == 0);
 /// The flow's stages (PassPush::step[0]; FlowStage* in rt_bounce.comp).
@@ -3681,6 +3687,14 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         gun_muzzles.clear();
         projectile_tracks.clear();
     }
+#ifndef BB_PT_PUBLIC
+    // The two grid sizes have different buffer offsets and leave different density in the froxels.
+    // Invalidate both histories before any early return or fog lighting reads the old density.
+    if (options.fog.PhysicsActive() && fog_options.local_flow != options.fog.local_flow) {
+        fog_flow_ran = false;
+        fog_history_valid = false;
+    }
+#endif
     // Cleared here and set again once FlagPathSpec is decided below.
     path_owns_lighting = false;
     // A fresh start (docs/RT_SHADOWS.md, "Frozen bright light after a load"): about 30 frames
@@ -3725,7 +3739,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     // join the lamps seen earlier in this area, and all of those are traced.
     FrameData frame{};
     u32 count = 0;
-    if (options.cache_generation != known_generation) {
+    const bool new_area = options.cache_generation != known_generation;
+    if (new_area) {
         known_generation = options.cache_generation;
         if (!known_lamps.empty() && life_lines < LifeLines) {
             ++life_lines;
@@ -6484,6 +6499,14 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     sharc.shared = shared_cache;
 #else
     constexpr bool shared_cache = false;
+#endif
+#ifndef BB_PT_PUBLIC
+    // Offscreen cells can stay untouched for many frames. Restart their lighting after a
+    // scene or cache change so that they cannot retain samples from the old lighting.
+    if (options.fog.slow_offscreen_light &&
+        (fresh_start || cache_clear || new_area || options.fog.area != fog_options.area)) {
+        fog_air_ran = false;
+    }
 #endif
     // The lights' shapes follow all MaxLights slots (`lamp_shape` after `lights[]`).
     cmdbuf.updateBuffer(frame_buffer->buffer, 0, FrameShapes + 48 * count, &frame);
@@ -10712,6 +10735,13 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     if (!fog_flow_pressure) {
         flow = 0.0f;
     }
+    const auto& flow_cells =
+#ifndef BB_PT_PUBLIC
+        flow > 0.0f && fog.local_flow ? FogLocalFlowCells :
+#endif
+        FogFlowCells;
+    const std::array<s32, 3> flow_cells_below{
+        s32(flow_cells[0] / 2), FogFlowCellsBelow, s32(flow_cells[2] / 2)};
     // Fog a moving body swept away fills back in over this many seconds (by e).
     const float flow_refill = std::clamp(fog.flow_refill, 0.5f, 60.0f);
     const std::array<float, 3> grid_eye{
@@ -10723,9 +10753,9 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         bool overlaps = true; // the last run's grid and this one's
         for (size_t axis = 0; axis < 3; ++axis) {
             flow_first[axis] =
-                s32(std::floor(grid_eye[axis] / FogFlowCellSize)) - FogFlowCellsBelow[axis];
+                s32(std::floor(grid_eye[axis] / FogFlowCellSize)) - flow_cells_below[axis];
             flow_shift[axis] = flow_first[axis] - fog_flow_first[axis];
-            overlaps = overlaps && std::abs(flow_shift[axis]) < s32(FogFlowCells[axis]);
+            overlaps = overlaps && std::abs(flow_shift[axis]) < s32(flow_cells[axis]);
         }
         // Last frame's half is still valid when the flow ran on the previous frame, a moment
         // ago and close by: not across a pause, a load or a camera jump.
@@ -10766,6 +10796,11 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     }
     const bool air = RtTuning::FogAirLight && fog_air_pipeline && fog_air && fog_air_state &&
                      fog_air_due;
+#ifndef BB_PT_PUBLIC
+    const float offscreen_air_interval = fog.slow_offscreen_light ? 16.0f : 0.0f;
+#else
+    constexpr float offscreen_air_interval = 0.0f;
+#endif
     std::array<s32, 4> air_first{}, air_before{};
     if (air) {
         bool overlaps = fog_air_ran && time - fog_air_time < FogAirForgetAfter;
@@ -10868,7 +10903,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         {flow, FogFlowCellSize, flow_seconds, float(flow_half)},
         flow_first,
         flow_shift,
-        {FogFlowCells[0], FogFlowCells[1], FogFlowCells[2],
+        {flow_cells[0], flow_cells[1], flow_cells[2],
          RtTuning::FogWallsStopWind ? 1u : 0u},
         {fog_drift_wind[0], 0.0f, fog_drift_wind[1], 0.0f},
         {std::clamp(RtTuning::FogFlowPart, 0.0f, 1.0f), flow_refill,
@@ -10887,7 +10922,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         air_first,
         air_before,
         {FogAirCells[0], FogAirCells[1], FogAirCells[2], FogAirRays},
-        {FogAirCellSize, float(FogAirEveryShown), float(FogAirEveryElse), 0.0f},
+        {FogAirCellSize, float(FogAirEveryShown), float(FogAirEveryElse), offscreen_air_interval},
         {beam_maps ? 1.0f : 0.0f, float(FogBeamMapSize), std::max(fog.beam_dust, 0.0f), 0.0f},
         {},
         {}};
@@ -11201,8 +11236,8 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
             flow_push.step = {flow_stage, iteration};
             cmdbuf.pushConstants(*fog_flow_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                                  sizeof(flow_push), &flow_push);
-            cmdbuf.dispatch((FogFlowCells[0] + 7) / 8,
-                            (FogFlowCells[1] * FogFlowCells[2] + 7) / 8, 1);
+            cmdbuf.dispatch((flow_cells[0] + 7) / 8,
+                            (flow_cells[1] * flow_cells[2] + 7) / 8, 1);
             cmdbuf.pipelineBarrier2(
                 {.memoryBarrierCount = 1, .pMemoryBarriers = &compute_to_compute});
         };
@@ -11254,11 +11289,27 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         // ambient light: the scan lists the cells due, then a lane per listed cell.
         const RtProfileScope stage{"RT fog: air's light"};
         auto* st = static_cast<u32*>(stats->mapped); // a few frames late; running counts
-        for (u32 k = 0; k < FogAirWords; ++k) {
-            fog_air_sums[k] +=
-                st[StatsFogAir + k] - std::exchange(fog_air_read[k], st[StatsFogAir + k]);
+#ifndef BB_PT_PUBLIC
+        if (fog.slow_offscreen_light != fog_air_stats_slow_offscreen) {
+            fog_air_stats_slow_offscreen = fog.slow_offscreen_light;
+            fog_air_sums = {};
+            fog_air_frames = 0;
+            // Let in-flight GPU counters settle before logging the new cadence.
+            fog_air_stats_skip = 8;
         }
-        ++fog_air_frames;
+        const bool count_air = fog_air_stats_skip == 0;
+        fog_air_stats_skip -= !count_air;
+#else
+        constexpr bool count_air = true;
+#endif
+        for (u32 k = 0; k < FogAirWords; ++k) {
+            const u32 delta =
+                st[StatsFogAir + k] - std::exchange(fog_air_read[k], st[StatsFogAir + k]);
+            if (count_air) {
+                fog_air_sums[k] += delta;
+            }
+        }
+        fog_air_frames += count_air;
         auto air_pass = *fog_air_pipeline;
 #ifdef BB_SHARC
         if (late.shared_cache) {
@@ -11311,7 +11362,28 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     }
     {
         const RtProfileScope stage{"RT fog: integrate"};
-        run(*fog_integrate_pipeline, *fog_integrate_pipeline_layout, grid[0], grid[1]);
+#ifndef BB_PT_PUBLIC
+        if (fog.parallel_filter) {
+            // Filter each depth layer in parallel, then read that light to integrate each column.
+            const auto layout = *fog_integrate_pipeline_layout;
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fog_integrate_pipeline);
+            bind_descriptors(layout);
+            PassPush integrate_push = push;
+            integrate_push.step[0] = 1;
+            cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                 sizeof(integrate_push), &integrate_push);
+            cmdbuf.dispatch((grid[0] + 7) / 8, (grid[1] + 7) / 8, grid[2]);
+            cmdbuf.pipelineBarrier2(
+                {.memoryBarrierCount = 1, .pMemoryBarriers = &compute_to_compute});
+            integrate_push.step[0] = 2;
+            cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                 sizeof(integrate_push), &integrate_push);
+            cmdbuf.dispatch((grid[0] + 7) / 8, (grid[1] + 7) / 8, 1);
+        } else
+#endif
+        {
+            run(*fog_integrate_pipeline, *fog_integrate_pipeline_layout, grid[0], grid[1]);
+        }
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &compute_to_compute});
     }
     {
@@ -11401,7 +11473,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                             "%.2f m, the ground mist pushed aside by bodies up to %.2f m\n",
                             flow, RtTuning::FogFlowPart, flow_refill,
                             RtTuning::FogWallsStopWind ? "stopped by" : "through",
-                            FogFlowCells[0], FogFlowCells[1], FogFlowCells[2],
+                            flow_cells[0], flow_cells[1], flow_cells[2],
                             FogFlowCellSize,
                             double(fog_flow_moving) / frames,
                             double(fog_flow_still) * FogFlowSolidEvery / frames, fog_flow_fastest,

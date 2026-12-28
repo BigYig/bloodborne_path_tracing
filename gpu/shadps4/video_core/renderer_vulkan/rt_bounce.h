@@ -492,6 +492,11 @@ public:
             u32 quality = 4; ///< controls tile size and depth slice count
             bool reactive_mist = true; ///< marked mist can feed and be replaced by fog
             bool physics = true; ///< moving objects and impacts can disturb the fog
+#ifndef BB_PT_PUBLIC
+            bool local_flow = false; ///< use a narrower airflow grid at the same cell spacing
+            bool slow_offscreen_light = false;
+            bool parallel_filter = false;
+#endif
             [[nodiscard]] bool PhysicsActive() const {
                 return on && physics && RtTuning::FogFlow > 0.0f;
             }
@@ -1709,6 +1714,10 @@ private:
     std::array<u32, FogAirWords> fog_air_read{};
     std::array<u64, FogAirWords> fog_air_sums{};
     u32 fog_air_frames = 0;
+#ifndef BB_PT_PUBLIC
+    bool fog_air_stats_slow_offscreen = false;
+    u32 fog_air_stats_skip = 0;
+#endif
     /// The window lights' beam maps (FOG_BEAMS; docs/RT_SHADOWS.md, "Beam maps"): per window
     /// light slot a square of columns across its box, seen along the beam. A column holds where
     /// it meets the window's glass and where the light beyond lands (m along the beam), or -1

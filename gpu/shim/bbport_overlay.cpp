@@ -4039,6 +4039,32 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Uses the sky map for diffuse bounces and sky lighting in fog. Switch off to use "
              "uniform sky lighting for those effects. Reflections still use their sky map. "
              "Applies for this session.");
+        ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect || !s.rt_fog_physics);
+        bool local_fog_flow = s.rt_debug_local_fog_flow;
+        if (ImGui::Checkbox("Smaller fog physics area", &local_fog_flow)) {
+            LogToggle("Smaller fog physics area", local_fog_flow);
+            s.rt_debug_local_fog_flow = local_fog_flow;
+        }
+        Hint("Reduces the width and depth of moving air around the camera from 32 to 20 metres. "
+             "Nearby fog still reacts to movement and gunfire, and fog farther away is still lit. "
+             "Applies for this session.");
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect);
+        bool slow_offscreen_fog_light = s.rt_debug_slow_offscreen_fog_light;
+        if (ImGui::Checkbox("Update offscreen fog lighting less often", &slow_offscreen_fog_light)) {
+            LogToggle("Update offscreen fog lighting less often", slow_offscreen_fog_light);
+            s.rt_debug_slow_offscreen_fog_light = slow_offscreen_fog_light;
+        }
+        Hint("Updates established offscreen ambient lighting cells every 16 frames instead of 4. "
+             "Nearby cells and cells in view keep their usual update rate. Applies for this session.");
+        bool parallel_fog_filter = s.rt_debug_parallel_fog_filter;
+        if (ImGui::Checkbox("Parallel fog filter", &parallel_fog_filter)) {
+            LogToggle("Parallel fog filter", parallel_fog_filter);
+            s.rt_debug_parallel_fog_filter = parallel_fog_filter;
+        }
+        Hint("Filters fog depth layers in parallel before integrating the fog. "
+             "Applies for this session.");
+        ImGui::EndDisabled();
 #endif
         {
             static const char* views[] = {"All light", "Direct light only",

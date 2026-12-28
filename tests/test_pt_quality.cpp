@@ -97,6 +97,12 @@ int main() {
            "quality preserves explicit Standard and the default half rate");
     Expect(!v.rt_debug_stable_reflections, "rough reflection stabilization defaults off");
     v.rt_debug_stable_reflections = true;
+    Expect(!v.rt_debug_local_fog_flow, "smaller fog physics area defaults off");
+    v.rt_debug_local_fog_flow = true;
+    Expect(!v.rt_debug_slow_offscreen_fog_light, "slower offscreen fog lighting defaults off");
+    v.rt_debug_slow_offscreen_fog_light = true;
+    Expect(!v.rt_debug_parallel_fog_filter, "parallel fog filter defaults off");
+    v.rt_debug_parallel_fog_filter = true;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
     v.rt_light_sampling = LightSampling::RestirGi;
     v.rt_active_light_sampling = LightSampling::R2;
@@ -131,12 +137,21 @@ int main() {
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
     Expect(v.rt_debug_stable_reflections, "quality preserves the rough reflection comparison");
+    Expect(v.rt_debug_local_fog_flow, "quality preserves the smaller fog physics comparison");
+    Expect(v.rt_debug_slow_offscreen_fog_light, "quality preserves the offscreen fog comparison");
+    Expect(v.rt_debug_parallel_fog_filter, "quality preserves the parallel fog filter comparison");
     Save();
     {
         std::ifstream file(path);
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
         Expect(ini.find("stable_reflections") == std::string::npos,
                "rough reflection stabilization is session-only");
+        Expect(ini.find("local_fog_flow") == std::string::npos,
+               "smaller fog physics area is session-only");
+        Expect(ini.find("slow_offscreen_fog_light") == std::string::npos,
+               "slower offscreen fog lighting is session-only");
+        Expect(ini.find("parallel_fog_filter") == std::string::npos,
+               "parallel fog filter is session-only");
         Expect(ini.find("light_sampling") == std::string::npos, "light sampling is session-only");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
         for (const char* key : {"rt_debug_indirect_strength", "rt_debug_bounce_brightness",
@@ -156,6 +171,9 @@ int main() {
                v.rt_active_light_sampling == LightSampling::Standard,
            "a new session clears light sampling selection and status");
     Expect(!v.rt_debug_stable_reflections, "a new session resets rough reflection stabilization");
+    Expect(!v.rt_debug_local_fog_flow, "a new session resets the fog physics area");
+    Expect(!v.rt_debug_slow_offscreen_fog_light, "a new session resets offscreen fog lighting");
+    Expect(!v.rt_debug_parallel_fog_filter, "a new session resets the parallel fog filter");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif
