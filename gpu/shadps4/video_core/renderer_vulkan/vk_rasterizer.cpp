@@ -2578,6 +2578,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                  std::memory_order_relaxed),
                              .slow_offscreen_light = settings.rt_debug_slow_offscreen_fog_light.load(
                                  std::memory_order_relaxed),
+                             .pair_near_layers = settings.rt_debug_pair_near_fog_layers.load(
+                                 std::memory_order_relaxed),
                              .parallel_filter = settings.rt_debug_parallel_fog_filter.load(
                                  std::memory_order_relaxed),
                              .gpu_counters = settings.rt_debug_gpu_fog_counters.load(

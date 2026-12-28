@@ -1999,6 +1999,14 @@ void RtAccel::BuildTlas() {
     }
     auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(instances->mapped) +
                 size_t(slot) * MaxInstances;
+    // A combined lamp ray sees every triangle as a candidate. Tag the instances that
+    // actually have opacity data so it never indexes the alpha table for opaque geometry.
+#ifndef BB_PT_PUBLIC
+    constexpr u32 RasterAlpha = 8; // rt_bounce.comp LampCoreBlocked
+    static_assert((RasterAlpha & (Rt::RasterCullBack | Rt::RasterFrontCw | RasterMerged)) == 0);
+#else
+    constexpr u32 RasterAlpha = 0;
+#endif
     u32 count = 0;
     // The merged cells first (one instance each; their members have no instance of their own).
     for (const auto& cell : cells) {
@@ -2015,7 +2023,8 @@ void RtAccel::BuildTlas() {
         instance_data.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
                               (cell.foliage ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
                                             : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
-        instance_data.instanceShaderBindingTableRecordOffset = RasterMerged;
+        instance_data.instanceShaderBindingTableRecordOffset =
+            RasterMerged | (cell.foliage ? RasterAlpha : 0u);
         instance_data.accelerationStructureReference = cell.address;
     }
     // BB_RT_NO_DYNAMIC leaves the animated meshes out of the TLAS: bit 0 the opaque ones, bit 1
@@ -2085,7 +2094,8 @@ void RtAccel::BuildTlas() {
                                            : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
         // Ray queries use no shader binding table: its record offset carries the game's raster
         // state (Rt::Entry::raster) to the rays (rt_bounce.comp HiddenLayer).
-        instance_data.instanceShaderBindingTableRecordOffset = entry.raster;
+        instance_data.instanceShaderBindingTableRecordOffset =
+            entry.raster | (entry.alpha ? RasterAlpha : 0u);
         instance_data.accelerationStructureReference = blas[i].address;
     }
     if (dynamic_live && !(no_dynamic & 1) && count < MaxInstances) {
@@ -2123,6 +2133,7 @@ void RtAccel::BuildTlas() {
         // Alpha table row 1 + custom + geometry index (rt_bounce.comp).
         instance_data.instanceCustomIndex = dynamic_alpha_custom;
         instance_data.mask = MaskDynamicAlpha;
+        instance_data.instanceShaderBindingTableRecordOffset = RasterAlpha;
         instance_data.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
                               VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
         instance_data.accelerationStructureReference = dynamic_alpha_address;

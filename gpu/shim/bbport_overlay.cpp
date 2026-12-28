@@ -2689,6 +2689,7 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
             const bool foliage_kind =
                 (Vulkan::RtMeshMarks::Kinds[kind].bit &
                  (Vulkan::RtMeshMarks::Foliage | Vulkan::RtMeshMarks::NotFoliage)) != 0;
+            const bool manual_foliage = s.rt_debug_manual_static_foliage;
             // The picked mesh's lines (one to three) sit in a space of fixed height, so the
             // controls below stay put as meshes come and go under the cursor.
             const float picked_top = ImGui::GetCursorPosY();
@@ -2714,19 +2715,23 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                     ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "  active marks: %s",
                                        marked.c_str());
                 }
-                if (foliage_kind && !s.rt_probe_entry_kind && bits == 0) {
+                if (foliage_kind && !manual_foliage && !s.rt_probe_entry_kind && bits == 0) {
                     ImGui::TextDisabled("  automatic foliage: %d of %d samples look like foliage",
                                         int(s.rt_probe_entry_votes),
                                         int(s.rt_probe_entry_samples));
                 }
                 // The leaf shape rule (RtGeometryCache::LeafShapeRule); a mark overrides it.
-                if (foliage_kind && s.rt_probe_entry_kind && s.rt_probe_entry_shape != 0) {
+                if (foliage_kind && !manual_foliage && s.rt_probe_entry_kind &&
+                    s.rt_probe_entry_shape != 0) {
                     ImGui::TextDisabled("  automatic: %s (typical triangle %.2f m^2)",
                                         s.rt_probe_entry_shape == 2
                                             ? "a sheet of big triangles, not a leaf"
                                             : "leaf-like",
                                         float(s.rt_probe_entry_triangle));
                 }
+            }
+            if (foliage_kind && manual_foliage) {
+                ImGui::TextDisabled("Manual static foliage: choose Foliage and Every copy of its model.");
             }
             if (const float left = picked_top + ImGui::GetTextLineHeightWithSpacing() * 3.0f -
                                    ImGui::GetCursorPosY();
@@ -2929,8 +2934,8 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
             Hint("Marks meshes for special handling the game's data does not give. Right-click a "
                  "mesh in the scene (outside this menu) to pick it, choose the kind under Mark "
                  "and the scope, then Add mark or Add area override.\n"
-                 "Foliage: leaves modelled as solid meshes (such as big ivy), which are not "
-                 "found automatically; light then passes through them like other leaves. Not "
+                 "Foliage: lets light pass through meshes such as ivy as it does through "
+                 "other leaves. Not "
                  "foliage: takes a wrongly treated mesh out. Glass: a see-through pane. Mirror: "
                  "it reflects. Not glass: never either. Water: a water surface (Path-traced "
                  "water reflects and refracts it). Tinted window: keeps its drawn look, lets "
@@ -3955,6 +3960,21 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         Hint("Lets newly drawn static cutouts retry when this frame's capture space is full. "
              "Applies for this session.");
+        constexpr const char* foliage_modes[] = {"Automatic", "Manual static foliage"};
+        const int foliage_mode = s.rt_debug_manual_static_foliage ? 1 : 0;
+        if (ImGui::BeginCombo("Foliage classification", foliage_modes[foliage_mode])) {
+            for (int mode = 0; mode < 2; ++mode) {
+                if (ImGui::Selectable(foliage_modes[mode], mode == foliage_mode) &&
+                    mode != foliage_mode) {
+                    std::printf("Menu: Foliage classification -> %s\n", foliage_modes[mode]);
+                    s.rt_debug_manual_static_foliage = mode == 1;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        Hint("In Manual static foliage, only static meshes marked Foliage get leaf lighting. "
+             "Cutout holes and moving tree rules still apply. To mark a model, go to World Editor, "
+             "then Mesh marks, choose Foliage and Every copy of its model. Applies for this session.");
         bool merge_foliage = s.rt_debug_merge_foliage;
         if (ImGui::Checkbox("Merge settled foliage", &merge_foliage)) {
             LogToggle("Merge settled foliage", merge_foliage);
@@ -3978,6 +3998,16 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Checks solid blockers before testing leaf cutouts. Requires DLSS Ray Reconstruction, "
              "Standard light sampling, and Light through leaves. Pixel probes use the regular "
              "trace. Applies for this session.");
+        ImGui::BeginDisabled(!s.rt_lamp_core_characters);
+        bool combined_lamp_core = s.rt_debug_combined_lamp_core;
+        if (ImGui::Checkbox("Combine lamp shadow checks", &combined_lamp_core)) {
+            LogToggle("Combine lamp shadow checks", combined_lamp_core);
+            s.rt_debug_combined_lamp_core = combined_lamp_core;
+        }
+        Hint("Uses one query to test scenery and characters together near each lamp. "
+             "Cutout holes and character facing still apply. Requires Characters shadow nearby "
+             "lamps. Applies for this session.");
+        ImGui::EndDisabled();
 #ifdef BB_SHARC
         bool sharc = s.rt_debug_sharc;
         if (ImGui::Checkbox("SHaRC diffuse cache", &sharc)) {
@@ -4057,6 +4087,13 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         Hint("Updates established offscreen ambient lighting cells every 16 frames instead of 4. "
              "Nearby cells and cells in view keep their usual update rate. Applies for this session.");
+        bool pair_near_fog_layers = s.rt_debug_pair_near_fog_layers;
+        if (ImGui::Checkbox("Fewer nearby fog layers", &pair_near_fog_layers)) {
+            LogToggle("Fewer nearby fog layers", pair_near_fog_layers);
+            s.rt_debug_pair_near_fog_layers = pair_near_fog_layers;
+        }
+        Hint("Shares one sample between two adjacent fog layers within 4 m of the camera. "
+             "Distant layers keep their own samples. Applies for this session.");
         bool parallel_fog_filter = s.rt_debug_parallel_fog_filter;
         if (ImGui::Checkbox("Parallel fog filter", &parallel_fog_filter)) {
             LogToggle("Parallel fog filter", parallel_fog_filter);
@@ -4072,6 +4109,14 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Accumulates fog diagnostics on the GPU and reads them back periodically. "
              "Turn off for comparison. Fog quality is the same in both modes.");
         ImGui::EndDisabled();
+        bool gpu_scene_light = s.rt_debug_gpu_scene_light;
+        if (ImGui::Checkbox("GPU-local scene-light counters", &gpu_scene_light)) {
+            LogToggle("GPU-local scene-light counters", gpu_scene_light);
+            s.rt_debug_gpu_scene_light = gpu_scene_light;
+        }
+        Hint("Sums scene-light samples on the GPU and reads back the light sum and sample count "
+             "each frame for smoke, mist, and fog fallback. Keeps the same sampling rate. "
+             "Applies for this session.");
 #endif
         {
             static const char* views[] = {"All light", "Direct light only",

@@ -294,7 +294,7 @@ struct PassPush {
     s32 mirror_opaque = 0;         ///< MIRROR flags: 1 = the game's view was not drawn (alpha 1),
                                    ///< 2 = BB_RT_MIRROR_DEBUG, magenta where the pass writes.
                                    ///< WATER_SURFACE: the diagnostic view (rt_water_debug)
-    s32 particle_grid = 0;         ///< FINAL PATH: 1 = fill smoke and mist's light (binding 43)
+    s32 particle_grid = 0;         ///< Fill smoke and mist's light. 2 collects totals on the GPU.
     /// REFLECT: rays per cell by gloss tier (BbSettings::ReflectRaysByTier).
     s32 reflect_rays_glossy = 4, reflect_rays_mid = 2, reflect_rays_rough = 1;
     s32 path_view = 0;             ///< FINAL PATH: the debug view (Options::path_view)
@@ -438,6 +438,22 @@ static_assert(FogGridFor(1920, 1080, 2).size == std::array<u32, 3>{120, 68, 64})
 static_assert(FogGridFor(1920, 1080, 3).size == std::array<u32, 3>{120, 68, 128});
 static_assert(FogGridFor(1920, 1080, 4).size == std::array<u32, 3>{160, 90, 128});
 static_assert(FogGridFor(3840, 2160, 4).size == std::array<u32, 3>{160, 90, 128});
+
+#ifndef BB_PT_PUBLIC
+u32 FogNearLayerPairs(u32 layers, float distance) {
+    if (layers < 2 || !std::isfinite(distance)) {
+        return 0;
+    }
+    constexpr double PairReach = 4.0, PairThickness = 0.35;
+    const double far_depth = std::max(distance, FogNear * 4.0f);
+    const double log_pair_ratio = 2.0 * std::log(far_depth / FogNear) / layers;
+    // A pair ending at depth z is z * (1 - exp(-log_pair_ratio)) thick. Limit the end
+    // depth by both the thickness and the reach, then round down to a whole pair.
+    const double last_depth = std::min(PairReach, PairThickness / -std::expm1(-log_pair_ratio));
+    const double pairs = std::log(last_depth / FogNear) / log_pair_ratio;
+    return u32(std::clamp(pairs, 0.0, double(layers / 2)));
+}
+#endif
 
 /// FogParams in rt_bounce.comp (binding 50).
 struct FogParams {
@@ -899,6 +915,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     const std::array particle_volume_bindings = {
         Binding(43, Type::eStorageBuffer), Binding(44, Type::eStorageBuffer),
         Binding(45, Type::eStorageBuffer), Binding(46, Type::eStorageBuffer),
+#ifndef BB_PT_PUBLIC
+        Binding(10, Type::eStorageBuffer), Binding(49, Type::eStorageBuffer),
+#endif
         Binding(51, Type::eStorageBuffer), Binding(52, Type::eStorageBuffer),
         Binding(53, Type::eStorageBuffer),
     };
@@ -1280,6 +1299,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
         Binding(7, Type::eStorageImage),  Binding(10, Type::eStorageBuffer),
         Binding(23, Type::eStorageImage), Binding(38, Type::eStorageBuffer),
         Binding(43, Type::eStorageBuffer), Binding(46, Type::eStorageBuffer),
+#ifndef BB_PT_PUBLIC
+        Binding(49, Type::eStorageBuffer),
+#endif
     };
     build(path_final_bindings, sizeof(PassPush), RT_BOUNCE_PATH_FINAL_COMP, path_final_layout,
           path_final_pipeline_layout, path_final_pipeline);
@@ -3694,6 +3716,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         projectile_tracks.clear();
     }
 #ifndef BB_PT_PUBLIC
+    // Paired samples share lighting and lamp visibility across layers. Drop their history
+    // before any early return or particle lighting can reuse it at a different depth.
+    if (options.fog.pair_near_layers != fog_options.pair_near_layers ||
+        (options.fog.pair_near_layers &&
+         (options.fog.distance != fog_options.distance || options.fog.quality != fog_options.quality))) {
+        fog_history_valid = false;
+    }
     // The two grid sizes have different buffer offsets and leave different density in the froxels.
     // Invalidate both histories before any early return or fog lighting reads the old density.
     if (options.fog.PhysicsActive() && fog_options.local_flow != options.fog.local_flow) {
@@ -5656,6 +5685,19 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     path_camera_classes = camera_classes;
 #ifndef BB_PT_PUBLIC
     const auto& settings = BbSettings::Get();
+    const bool gpu_scene_light = settings.rt_debug_gpu_scene_light.load();
+    const bool manual_foliage = path && settings.rt_debug_manual_static_foliage.load();
+    if (manual_static_foliage != manual_foliage) {
+        // Leaf transmission changes both direct shadows and cached light. Drop the old
+        // lighting on a mode change while preserving exposure and mist movement.
+        manual_static_foliage = manual_foliage;
+        cache_filled = scene_valid = false;
+        path_history_valid = rr_history_valid = restir_history_valid = false;
+        reflect_history_valid = final_history_available = false;
+        fog_history_valid = fog_air_ran = false;
+        std::printf("RT path: static foliage classification %s\n",
+                    manual_foliage ? "manual" : "automatic");
+    }
     const IndirectLighting gains{
         .strength = std::clamp(settings.rt_debug_indirect_strength.load(), 0.0f, 3.0f),
         .brightness = std::clamp(settings.rt_debug_bounce_brightness.load(), 1.0f, 4.0f),
@@ -5734,6 +5776,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     if (sample_r2) {
         frame.test |= PathTestR2;
+    }
+    if (manual_static_foliage) {
+        frame.test |= PathManualStaticFoliage;
     }
 #endif
 #ifdef BB_NRD
@@ -6309,6 +6354,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     if (options.core_characters) {
         frame.flags |= FlagCoreCharacters; // characters facing a lamp block in its core
+#ifndef BB_PT_PUBLIC
+        if (path && settings.rt_debug_combined_lamp_core.load()) {
+            frame.test |= PathCombinedLampCore;
+        }
+#endif
     }
     if (RtTuning::LampLists) {
         frame.flags |= FlagLampLists; // lamp loops visit the lamps in reach
@@ -7668,6 +7718,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             const auto header_info = volume_info(0, HeaderBytes);
             const auto samples_info = volume_info(SamplesOffset, VolumeHalfBytes);
+#ifndef BB_PT_PUBLIC
+            const auto scene_light_info =
+                volume_info(SceneLightCountersOffset, SceneLightCountersBytes);
+            const s32 particle_grid_mode = particles ? (gpu_scene_light ? 2 : 1) : 0;
+#else
+            const s32 particle_grid_mode = particles ? 1 : 0;
+#endif
             const std::array writes = {
                 buffer_write(0, frame_info),
                 image_write(1, vk::DescriptorType::eSampledImage, depth_info),
@@ -7680,12 +7737,15 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 buffer_write(38, path_spec_info),
                 buffer_write(43, header_info),
                 buffer_write(46, samples_info),
+#ifndef BB_PT_PUBLIC
+                buffer_write(49, scene_light_info),
+#endif
             };
             // The path cost view passes as 0: the PATH_COST trace already wrote the cost as
             // the light.
             dispatch(*path_final_pipeline, *path_final_pipeline_layout, writes,
                      {.no_history = options.path_raw ? 1 : 0,
-                      .particle_grid = particles ? 1 : 0,
+                      .particle_grid = particle_grid_mode,
                       .path_view = options.path_view == PathViewCost
                                        ? 0
                                        : s32(std::min(options.path_view, 4u))},
@@ -7711,12 +7771,20 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     buffer_write(44, before_info),
                     buffer_write(45, after_info),
                     buffer_write(46, samples_info),
+#ifndef BB_PT_PUBLIC
+                    buffer_write(10, stats_info),
+                    buffer_write(49, scene_light_info),
+#endif
                     buffer_write(51, presence_before_info),
                     buffer_write(52, presence_after_info),
                     buffer_write(53, presence_samples_info),
                 };
+                PassPush volume_push{};
+#ifndef BB_PT_PUBLIC
+                volume_push.particle_grid = particle_grid_mode;
+#endif
                 dispatch(*particle_volume_pipeline, *particle_volume_pipeline_layout,
-                         volume_writes, {}, VolumeCells[0] * VolumeCells[1], VolumeCells[2]);
+                         volume_writes, volume_push, VolumeCells[0] * VolumeCells[1], VolumeCells[2]);
                 ++particle_resolves; // FOG_SHAPE's history: one resolve between its runs
                 // The particle draws read the volume in their fragment shaders.
                 const vk::MemoryBarrier2 volume_written{
@@ -10769,6 +10837,13 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const FogGrid froxel_grid = FogGridFor(recorded_width, recorded_height, fog.quality);
     const u32 tile = froxel_grid.tile;
     const std::array<u32, 3>& grid = froxel_grid.size;
+    const float far_depth = std::max(fog.distance, FogNear * 4.0f);
+    u32 near_layer_pairs = 0;
+#ifndef BB_PT_PUBLIC
+    if (fog.pair_near_layers) {
+        near_layer_pairs = FogNearLayerPairs(grid[2], fog.distance);
+    }
+#endif
     const u64 froxels = u64(grid[0]) * grid[1] * grid[2];
     if (grid != fog_grid || !fog_froxels[0] || !fog_froxels[1] || !fog_ages[0] || !fog_ages[1] ||
         !fog_integrated || !fog_tiles || !fog_params || !fog_light) {
@@ -10997,7 +11072,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         {std::clamp(fog.colour[0], 0.0f, 1.0f), std::clamp(fog.colour[1], 0.0f, 1.0f),
          std::clamp(fog.colour[2], 0.0f, 1.0f), std::clamp(fog.window_beam, 0.25f, 32.0f)},
         {grid[0], grid[1], grid[2], tile},
-        {FogNear, std::max(fog.distance, FogNear * 4.0f), fog_history_valid ? 1.0f : 0.0f,
+        {FogNear, far_depth, fog_history_valid ? 1.0f : 0.0f,
          float(std::min(fog.view, 5u))},
         {volume ? 1.0f : 0.0f, std::max(particle_mean, 0.0f),
          float(std::min(RtTuning::FogLampRays, 4u)), float(std::min(fog.source, 2u))},
@@ -11025,7 +11100,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         {self_shadow, FogShadeCellSize, fog.light_held ? 1.0f : 0.0f,
          float(RtTuning::FogSettleMoving)},
         shade_first,
-        {FogShadeCells[0], FogShadeCells[1], FogShadeCells[2], 0u},
+        {FogShadeCells[0], FogShadeCells[1], FogShadeCells[2], near_layer_pairs},
         {flow, FogFlowCellSize, flow_seconds, float(flow_half)},
         flow_first,
         flow_shift,
@@ -11494,9 +11569,9 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     }
     {
         const RtProfileScope stage{"RT fog: froxels"};
-        // (Two froxels an invocation, side by side.)
+        // Each invocation shades two columns. A near pair uses one row for both layers.
         run(*fog_volume_pipeline, *fog_volume_pipeline_layout, (grid[0] + 1) / 2,
-            grid[1] * grid[2]);
+            grid[1] * (grid[2] - near_layer_pairs));
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &compute_to_compute});
     }
     {
@@ -11539,6 +11614,19 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &done});
 #ifndef BB_PT_PUBLIC
     EndFogCounters(cmdbuf);
+    const float pair_distance = std::isfinite(far_depth) ? far_depth : 0.0f;
+    if (fog.pair_near_layers != fog_pairing_logged ||
+        (fog.pair_near_layers && (near_layer_pairs != fog_logged_pairs ||
+                                 grid[2] != fog_logged_layers ||
+                                 pair_distance != fog_logged_pair_distance))) {
+        std::printf("RT fog: near layer pairing %s, %u pairs, %u shaded layers of %u (%.2f m far)\n",
+                    fog.pair_near_layers ? "on" : "off", near_layer_pairs,
+                    grid[2] - near_layer_pairs, grid[2], far_depth);
+        fog_pairing_logged = fog.pair_near_layers;
+        fog_logged_pairs = near_layer_pairs;
+        fog_logged_layers = grid[2];
+        fog_logged_pair_distance = pair_distance;
+    }
 #endif
     EndLatePass(pass);
     fog_half = written;

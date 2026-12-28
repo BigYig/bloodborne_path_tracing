@@ -33,7 +33,7 @@ struct RtFoliage::PushConstants {
     u32 probe; ///< x | y << 16 (~0: none)
     u32 pick;  ///< 1: the probe picks the nearest mesh on the ray, cut-outs solid
     u32 highlight = ~0u;      ///< HIGHLIGHT: the picked mesh
-    u32 stage = 0;            ///< HIGHLIGHT: 0 the mesh's pixels, 1 the line round them
+    u32 stage = 0;            ///< Highlight: 0 mesh pixels, 1 outline. Voting: 0 automatic, 1 manual.
     std::array<s32, 4> box{}; ///< HIGHLIGHT: the pixels to test, first and last
 };
 
@@ -281,6 +281,9 @@ bool RtFoliage::Record(const Images& images, const CameraMotion::View& view,
         .jitter = view.jitter,
         .probe = probe[0] >= 0 && probe[1] >= 0 ? u32(probe[0]) | (u32(probe[1]) << 16) : ~0u,
         .pick = options.pick_target == 1 ? 1u : 0u,
+#ifndef BB_PT_PUBLIC
+        .stage = BbSettings::Get().rt_debug_manual_static_foliage.load() ? 1u : 0u,
+#endif
     };
     reported_probe = probe;
     last_view = view;
@@ -576,14 +579,17 @@ void RtFoliage::Report(const std::array<u32, StatsWords>& s) {
     }
     const auto& e = entries[entry];
     const u32 samples = s[ProbeAt + 1], foliage = s[ProbeAt + 2] & 0xffffffu;
+    const char* decision = "no samples";
+    if (samples != 0) {
+        decision = samples >= 32 && 2 * foliage >= samples ? "foliage" : "not foliage";
+    }
     std::printf("RT foliage: probe (%d, %d) entry %u vs %08x ps %08x, %u tris, %s, box (%.1f %.1f "
                 "%.1f)-(%.1f %.1f %.1f): foliage votes %u of %u (%s), %u layers behind here; met in "
                 "front of the game's surface %u times lately\n",
                 reported_probe[0], reported_probe[1], entry, u32(e.key.shader),
                 u32(e.pixel_shader), e.indices / 3, e.alpha_tested ? "alpha-tested" : "opaque",
                 e.min[0], e.min[1], e.min[2], e.max[0], e.max[1], e.max[2], foliage, samples,
-                samples >= 32 && 2 * foliage >= samples ? "foliage" : "not foliage",
-                s[ProbeAt + 2] >> 24, probe_phantoms);
+                decision, s[ProbeAt + 2] >> 24, probe_phantoms);
 }
 
 } // namespace Vulkan

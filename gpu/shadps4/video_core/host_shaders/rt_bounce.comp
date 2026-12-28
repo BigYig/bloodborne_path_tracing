@@ -325,7 +325,7 @@ layout(push_constant) uniform Push {
                          // writes. WATER_SURFACE: the diagnostic view (rt_water_debug): 0
                          // shaded, 1 the reflection alone, 2 the bottom alone, 3 the normal,
                          // 4 Fresnel and transmission, 5 shaded without the water's own colour
-    int particle_grid;   // FINAL PATH: 1 = fill smoke and mist's light grid (binding 43)
+    int particle_grid;   // Fill smoke and mist's light grid. 2 collects totals on the GPU.
     // REFLECT: rays per cell by gloss tier (ReflectRays), derived from the Reflection rays
     // slider by RtBounce (BbSettings::ReflectRaysByTier).
     int reflect_rays_glossy;
@@ -852,6 +852,12 @@ float DepthAt(ivec2 pixel) {
 
 #if (defined(FINAL) && defined(PATH)) || defined(PARTICLE_VOLUME) || defined(FOG_VOLUME) || \
     defined(FOG_SHAPE)
+#ifdef SCENE_LIGHT_COUNTERS
+layout(binding = 49, std430) buffer SceneLightCounters {
+    uint scene_light_count;
+    uint scene_light_sum;
+};
+#endif
 // The light volume of smoke and mist (Shader::ParticleLight; docs/RT_SHADOWS.md, "Smoke and
 // mist lit by path tracing"): 1 m cells around the camera. A world cell lives in the slot of
 // its coordinates modulo the volume's size, so cells stay put while the window follows the
@@ -1881,18 +1887,38 @@ bool LampCoreBlocked(vec3 origin, vec3 direction, float t_min, float t_max) {
     ++work_shadow_rays;
 #endif
     const bool alpha_test = (flags & FlagAlphaTest) != 0u;
+#ifdef COMBINED_LAMP_CORE
+    const uint RasterAlpha = 8u; // RtAccel::BuildTlas tags instances with opacity data.
+    const bool characters = (flags & FlagCoreCharacters) != 0u;
+    const bool try_combined = characters && (test & PathCombinedLampCore) != 0u;
+    const uint passes = try_combined ? 3u : (characters ? 2u : 1u);
+#else
     const uint passes = (flags & FlagCoreCharacters) != 0u ? 2u : 1u;
+#endif
     bool blocked = false;
     [[dont_unroll]] for (uint pass = 0u; pass < passes && !blocked; ++pass) {
-        // 0: the scene from the surface; 1: the characters from the lamp back to the surface.
+        // The split checks trace the scene from the surface and characters from the lamp.
+#ifdef COMBINED_LAMP_CORE
+        const bool combined = try_combined && pass == 0u;
+        const bool from_lamp = pass == (try_combined ? 2u : 1u);
+#else
         const bool from_lamp = pass == 1u;
+#endif
         rayQueryEXT query;
         rayQueryInitializeEXT(
             query, tlas,
             gl_RayFlagsTerminateOnFirstHitEXT |
-                (from_lamp    ? gl_RayFlagsNoOpaqueEXT
+                (
+#ifdef COMBINED_LAMP_CORE
+                 combined     ? gl_RayFlagsNoOpaqueEXT :
+#endif
+                 from_lamp    ? gl_RayFlagsNoOpaqueEXT
                  : alpha_test ? gl_RayFlagsCullBackFacingTrianglesEXT
                               : gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsOpaqueEXT),
+#ifdef COMBINED_LAMP_CORE
+            combined ? MaskOpaque | MaskDynamic |
+                           (alpha_test ? MaskAlphaTested | MaskDynamicAlpha : 0u) :
+#endif
             from_lamp ? MaskDynamic | (alpha_test ? MaskDynamicAlpha : 0u)
                       : MaskOpaque | (alpha_test ? MaskAlphaTested : 0u),
             from_lamp ? origin + direction * t_max : origin, from_lamp ? 0.0 : t_min,
@@ -1908,6 +1934,22 @@ bool LampCoreBlocked(vec3 origin, vec3 direction, float t_min, float t_max) {
                 gl_RayQueryCandidateIntersectionTriangleEXT) {
                 continue;
             }
+#ifdef COMBINED_LAMP_CORE
+            if (combined) {
+                const uint raster =
+                    uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, false));
+                const bool alpha = alpha_test && (raster & RasterAlpha) != 0u;
+                const bool character =
+                    uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) >= 0xfffffeu;
+                // The forward ray meets the blocking side of an opaque character as an RT
+                // front face, reversing the face test used when tracing from the lamp.
+                if (alpha ? AlphaPasses(query)
+                          : !character || rayQueryGetIntersectionFrontFaceEXT(query, false)) {
+                    rayQueryConfirmIntersectionEXT(query);
+                }
+                continue;
+            }
+#endif
             // The opaque characters' instances (SurfaceDynamic, SurfaceHeld) have no alpha.
             const bool opaque_character =
                 from_lamp &&
@@ -1921,6 +1963,12 @@ bool LampCoreBlocked(vec3 origin, vec3 direction, float t_min, float t_max) {
         }
         blocked = rayQueryGetIntersectionTypeEXT(query, true) !=
                   gl_RayQueryCommittedIntersectionNoneEXT;
+#ifdef COMBINED_LAMP_CORE
+        // If the combined pass reached the candidate limit, retry the two split checks.
+        if (combined && candidates <= MaxCandidates) {
+            break;
+        }
+#endif
     }
     Hang(8u, 1u);
     return blocked;
@@ -1974,6 +2022,11 @@ bool FirstHit(vec3 from, vec3 direction, float t_max, out float t, out vec3 hit_
     return false;
 }
 
+#if defined(MANUAL_STATIC_FOLIAGE) && defined(PATH) && defined(TRACE)
+// The solid-leaf shortcut needs the same mesh marks as the transmission test below.
+uint EntryMarks(uint entry);
+#endif
+
 bool FirstHitSegment(vec3 from, vec3 direction, float t_min, float t_max, bool layers,
                      out float t, out vec3 hit_normal, out bool layer) {
     layer = false;
@@ -2011,9 +2064,16 @@ bool FirstHitSegment(vec3 from, vec3 direction, float t_min, float t_max, bool l
         }
         if (rayQueryGetIntersectionTypeEXT(query, false) ==
             gl_RayQueryCandidateIntersectionTriangleEXT) {
-            const bool solid =
-                solid_foliage &&
-                uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) < EntryCount;
+            bool solid = solid_foliage &&
+                         uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) < EntryCount;
+#if defined(MANUAL_STATIC_FOLIAGE) && defined(PATH) && defined(TRACE)
+            if (solid && (test & PathManualStaticFoliage) != 0u) {
+                // Only marked leaves can skip the opacity test. Resolve each mesh in a group.
+                const uint marks = EntryMarks(HitEntry(query, false));
+                solid = (marks & (MarkFoliage | MarkNotFoliage | MarkWindow | MarkCloth)) ==
+                        MarkFoliage;
+            }
+#endif
             if (solid || AlphaPasses(query)) {
                 rayQueryConfirmIntersectionEXT(query);
             }
@@ -2473,6 +2533,12 @@ bool OpaqueFoliageEntry(uint entry) {
     if ((marks & (MarkFoliage | MarkNotFoliage)) != 0u) {
         return (marks & MarkNotFoliage) == 0u;
     }
+#ifdef MANUAL_STATIC_FOLIAGE
+    // Explicit marks and cloth still apply when static foliage votes are disabled.
+    if ((test & PathManualStaticFoliage) != 0u) {
+        return false;
+    }
+#endif
     const uint64_t at = uint64_t(leaf_buffers.x) | (uint64_t(leaf_buffers.y) << 32);
     if (at == uint64_t(0)) {
         return false;
@@ -2494,6 +2560,12 @@ bool AlphaLeaf(uint custom, uint geometry) {
         if ((marks & MarkNotFoliage) != 0u) {
             return false;
         }
+#ifdef MANUAL_STATIC_FOLIAGE
+        // Static cutouts then need a foliage mark. Animated leaves still use SurfaceLeaf.
+        if ((test & PathManualStaticFoliage) != 0u) {
+            return (marks & MarkFoliage) != 0u;
+        }
+#endif
         return (marks & MarkFoliage) != 0u || (marks & MarkSheet) == 0u;
     }
     const uint part = custom + geometry;
@@ -11260,13 +11332,32 @@ void FogProbeCount(ivec3 c, float z_near, float z_far, float density, vec3 air, 
               uint(clamp(dot(windows_open, w), 0.0, 200.0) * FogProbeLight));
 }
 
+#if defined(FOG_NEAR_PAIRS)
+// Keep both slices on the original grid for integration and particle lighting.
+void StoreFroxelPair(uint index, bool paired, bool shade_pair, vec4 value, float age) {
+    fog_froxels[index] = value;
+    fog_age[index] = age;
+    if (paired) {
+        const uint second = index + fog_grid.x * fog_grid.y;
+        fog_froxels[second] = shade_pair ? value : vec4(0.0);
+        fog_age[second] = shade_pair ? age : 0.0;
+    }
+}
+#endif
+
 // The froxel `c` (main runs two per invocation).
 void Froxel(const ivec3 c) {
     const uint index = FroxelIndex(c);
     uint shade_seed = index * 9781u + frame * 26699u; // FogShadow's jitter
     const vec3 camera = vec3(inv_view[0].w, inv_view[1].w, inv_view[2].w);
     const float tile = float(fog_grid.w);
+#if defined(FOG_NEAR_PAIRS)
+    const bool paired = uint(c.z) < 2u * fog_shade_cells.w;
+    const ivec3 turn_cell = ivec3(c.xy, paired ? c.z / 2 : c.z);
+    const float z_near = SliceDepth(float(c.z)), z_next = SliceDepth(float(c.z) + 1.0);
+#else
     const float z_near = SliceDepth(float(c.z)), z_far = SliceDepth(float(c.z) + 1.0);
+#endif
     // Nothing to light in a froxel wholly behind what the scene shows, in its own tile and in
     // the eight round it, since FOG_INTEGRATE's tent and FOG_APPLY's bilinear read a tile's
     // column for its neighbours' pixels too. (A column cut at an object's depth would thin the
@@ -11279,10 +11370,19 @@ void Froxel(const ivec3 c) {
         }
     }
     if (z_near > deepest * 1.02 + 0.5) {
+#if defined(FOG_NEAR_PAIRS)
+        StoreFroxelPair(index, paired, false, vec4(0.0), 0.0);
+#else
         fog_froxels[index] = vec4(0.0);
         fog_age[index] = 0.0; // nothing held: when the camera uncovers it, it starts afresh
+#endif
         return;
     }
+#if defined(FOG_NEAR_PAIRS)
+    // Use the first slice alone if the second would be hidden by the scene.
+    const bool shade_pair = paired && z_next <= deepest * 1.02 + 0.5;
+    const float z_far = shade_pair ? SliceDepth(float(c.z) + 2.0) : z_next;
+#endif
     // Last frame's froxels, reprojected: the froxel's centre into the previous view and grid.
     // A froxel the history holds nothing for (behind the scene last frame, off the grid) takes
     // this frame's sample whole; one holding n frames' samples takes 1/(n+1) of the new one,
@@ -11344,10 +11444,19 @@ void Froxel(const ivec3 c) {
     if (fog_settling.w > 0.5 && has_history && cadence_settle >= RestSettle && int(fog_d.w) != 5) {
         settle = max(0.5 * settle, 2.0);
         light_settle = max(0.5 * light_settle, 2.0);
+#if defined(FOG_NEAR_PAIRS)
+        if (held >= RestAfter && !FroxelsTurn(turn_cell)) {
+#else
         if (held >= RestAfter && !FroxelsTurn(c)) {
+#endif
             const bool lost = NonFinite(history.rgb) || NonFinite(vec3(history.w));
+#if defined(FOG_NEAR_PAIRS)
+            StoreFroxelPair(index, paired, shade_pair, lost ? vec4(0.0) : history,
+                            lost ? 0.0 : min(held, max(settle, light_settle)));
+#else
             fog_froxels[index] = lost ? vec4(0.0) : history;
             fog_age[index] = lost ? 0.0 : min(held, max(settle, light_settle));
+#endif
             return;
         }
     }
@@ -11359,13 +11468,23 @@ void Froxel(const ivec3 c) {
     const vec2 pixel = (vec2(c.xy) + j.xy) * tile;
     const float z = mix(z_near, z_far, j.z);
     const vec3 world = ToWorld(ViewDirection(pixel) * z);
+#if defined(FOG_NEAR_PAIRS)
+    const float cell_depth = FroxelDepth(distance(world, camera)) * (shade_pair ? 2.0 : 1.0);
+    float density = FogDensity(world, camera, cell_depth) * RangeFade(z);
+#else
     float density =
         FogDensity(world, camera, FroxelDepth(distance(world, camera))) * RangeFade(z);
+#endif
     // Relit smoke here or next to it (its fragments read the eight froxels round them):
     // lit even with no fog, at a density that shows nothing.
     if (density < FogLightFloor && fog_strands.y > 0.5) {
         bool marked = false;
+#if defined(FOG_NEAR_PAIRS)
+        const int neighbours = shade_pair ? 36 : 27;
+        for (int k = 0; k < neighbours && !marked; ++k) {
+#else
         for (int k = 0; k < 27 && !marked; ++k) {
+#endif
             const ivec3 n = clamp(c + ivec3(k % 3, (k / 3) % 3, k / 9) - 1, ivec3(0),
                                   ivec3(fog_grid.xyz) - 1);
             marked = froxel_marks[FroxelIndex(n)] != 0u;
@@ -11586,8 +11705,12 @@ void Froxel(const ivec3 c) {
         }
     }
     const bool bad = NonFinite(result.rgb) || NonFinite(vec3(result.w));
+#if defined(FOG_NEAR_PAIRS)
+    StoreFroxelPair(index, paired, shade_pair, bad ? vec4(0.0) : result, bad ? 0.0 : age);
+#else
     fog_froxels[index] = bad ? vec4(0.0) : result;
     fog_age[index] = bad ? 0.0 : age;
+#endif
 }
 
 // Each invocation handles two froxels side by side, the one whose turn it is first
@@ -11596,11 +11719,25 @@ void Froxel(const ivec3 c) {
 // resting saves little.
 void main() {
     const uvec2 g = gl_GlobalInvocationID.xy;
+#if defined(FOG_NEAR_PAIRS)
+    const uint pairs = fog_shade_cells.w;
+    const uint layers = fog_grid.z - pairs;
+    if (g.x >= (fog_grid.x + 1u) / 2u || g.y >= fog_grid.y * layers) {
+#else
     if (g.x >= (fog_grid.x + 1u) / 2u || g.y >= fog_grid.y * fog_grid.z) {
+#endif
         return;
     }
+#if defined(FOG_NEAR_PAIRS)
+    // Each of the first work layers covers two adjacent slices. The rest cover one.
+    const uint layer = g.y / fog_grid.y;
+    const ivec3 c = ivec3(2 * g.x, g.y % fog_grid.y, layer + min(layer, pairs));
+    const ivec3 turn_cell = ivec3(c.xy, layer < pairs ? int(layer) : c.z);
+    const int first = FroxelsTurn(turn_cell) ? c.x : c.x + 1;
+#else
     const ivec3 c = ivec3(2 * g.x, g.y % fog_grid.y, g.y / fog_grid.y);
     const int first = FroxelsTurn(c) ? c.x : c.x + 1;
+#endif
     [[dont_unroll]] for (int k = 0; k < 2; ++k) {
         const int x = k == 0 ? first : 2 * c.x + 1 - first;
         if (x < int(fog_grid.x)) {
@@ -13429,9 +13566,8 @@ layout(binding = 38, std430) readonly buffer RawSpec {
 layout(binding = 10, std430) buffer Stats {
     uint stats[247];
 };
-// stats[89-90]: a 16th of the smoke and mist light samples and their luminance times 64, the
-// scene's mean light (RtBounce uses it for the particle shaders' factor outside the volume and
-// logs it).
+// stats[89-90]: the count and luminance sum (scaled by 64) of a 16th of the light volume's
+// samples. RtBounce feeds the mean back each frame for AirLight's fog fallback and logs it.
 
 // NaN guards (as TRACE's): `v`, or 0 when it is not finite, counted at `site`.
 vec3 Finite(vec3 v, uint site) {
@@ -13546,6 +13682,14 @@ void main() {
     atomicAdd(volume_samples[index].z, q.z);
     atomicAdd(volume_samples[index].w, 1u);
     if ((((pixel.x >> 2) + (pixel.y >> 2)) & 15) == 0) {
+#ifdef SCENE_LIGHT_COUNTERS
+        if (particle_grid == 2) {
+            atomicAdd(scene_light_count, 1u);
+            atomicAdd(scene_light_sum,
+                      uint(min(dot(light, vec3(0.299, 0.587, 0.114)), 64.0) * 64.0));
+            return;
+        }
+#endif
         atomicAdd(stats[89], 1u);
         atomicAdd(stats[90], uint(min(dot(light, vec3(0.299, 0.587, 0.114)), 64.0) * 64.0));
     }
@@ -13886,6 +14030,11 @@ layout(binding = 52, std430) writeonly buffer PresenceAfter {
 layout(binding = 53, std430) buffer PresenceSamples {
     uvec4 presence_samples[];
 };
+#ifdef SCENE_LIGHT_COUNTERS
+layout(binding = 10, std430) buffer Stats {
+    uint stats[247];
+};
+#endif
 const float PresenceGain = 30.0; ///< a mean fragment alpha of 0.033 gives full presence (the
                                  ///< puffs' fragments carry 0.02-0.09)
 
@@ -13898,6 +14047,19 @@ bool HeldBefore(ivec3 c) {
 void main() {
     const ivec3 n = ivec3(volume_dims.xyz);
     const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+#ifdef SCENE_LIGHT_COUNTERS
+    // Publish the frame's mean light inputs while preserving any totals the CPU has yet to read.
+    if (particle_grid == 2 && all(equal(g, ivec2(0)))) {
+        const uint count = scene_light_count;
+        const uint sum = scene_light_sum;
+        scene_light_count = 0u;
+        scene_light_sum = 0u;
+        if (count != 0u) {
+            atomicAdd(stats[89], count);
+            atomicAdd(stats[90], sum);
+        }
+    }
+#endif
     if (g.x >= n.x * n.y || g.y >= n.z) {
         return;
     }

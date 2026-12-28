@@ -495,6 +495,7 @@ public:
 #ifndef BB_PT_PUBLIC
             bool local_flow = false; ///< use a narrower airflow grid at the same cell spacing
             bool slow_offscreen_light = false;
+            bool pair_near_layers = false;
             bool parallel_filter = false;
             bool gpu_counters = true; ///< batch fog diagnostics in device memory
 #endif
@@ -870,7 +871,14 @@ private:
     // keeps a large sprite from teaching the mist map once per covered pixel.
     static constexpr u64 HintCellsOffset = FroxelMarksOffset + FroxelMarksBytes;
     static constexpr u64 HintCellsBytes = VolumeCount / 32 * sizeof(u32);
+#ifndef BB_PT_PUBLIC
+    // Keep the mean light count and sum after the existing volume and hint fields.
+    static constexpr u64 SceneLightCountersOffset = HintCellsOffset + HintCellsBytes;
+    static constexpr u64 SceneLightCountersBytes = 2 * sizeof(u32);
+    static constexpr u64 ParticleGridBytes = SceneLightCountersOffset + SceneLightCountersBytes;
+#else
     static constexpr u64 ParticleGridBytes = HintCellsOffset + HintCellsBytes;
+#endif
     std::unique_ptr<RtBuffer> hint_readback;
     bool hint_cells_written = false;
     bool hint_read_pending = false;
@@ -1782,6 +1790,11 @@ private:
     std::array<u32, 3> fog_grid{}; ///< the froxel grid the buffers hold (tiles x, y, slices)
     u32 fog_half = 0;              ///< the half the last frame wrote
     bool fog_history_valid = false; ///< last frame's half holds this grid
+#ifndef BB_PT_PUBLIC
+    bool fog_pairing_logged = false;
+    u32 fog_logged_pairs = 0, fog_logged_layers = 0;
+    float fog_logged_pair_distance = 0.0f;
+#endif
     bool fog_applied_frame = false; ///< ApplyFog ran this frame (at the scene copy, after the
                                     ///< sprites, so they read fog_ran_last_frame)
     bool fog_ran_last_frame = false; ///< hide_sprites hides the sprites only when set
@@ -2118,6 +2131,8 @@ private:
     /// BB_RT_CLOSE_QUEUE=2: listed paths also continue in place, and PATH_CLOSE compares the two.
     bool path_close_check = false;
 #ifndef BB_PT_PUBLIC
+    bool manual_static_foliage = false; ///< Last classification used for lighting history.
+
     // Keep the last applied gains so reuse never mixes two lighting comparisons.
     struct IndirectLighting {
         float strength = RtTuning::BounceStrength;

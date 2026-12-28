@@ -101,10 +101,18 @@ int main() {
     v.rt_debug_local_fog_flow = true;
     Expect(!v.rt_debug_slow_offscreen_fog_light, "slower offscreen fog lighting defaults off");
     v.rt_debug_slow_offscreen_fog_light = true;
+    Expect(!v.rt_debug_pair_near_fog_layers, "fewer nearby fog layers defaults off");
+    v.rt_debug_pair_near_fog_layers = true;
     Expect(!v.rt_debug_parallel_fog_filter, "parallel fog filter defaults off");
     v.rt_debug_parallel_fog_filter = true;
     Expect(v.rt_debug_gpu_fog_counters, "GPU-local fog counters default on");
     v.rt_debug_gpu_fog_counters = false;
+    Expect(v.rt_debug_gpu_scene_light, "GPU-local scene-light counters default on");
+    v.rt_debug_gpu_scene_light = false;
+    Expect(!v.rt_debug_manual_static_foliage, "static foliage classification defaults to Automatic");
+    v.rt_debug_manual_static_foliage = true;
+    Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
+    v.rt_debug_combined_lamp_core = true;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
     v.rt_light_sampling = LightSampling::RestirGi;
     v.rt_active_light_sampling = LightSampling::R2;
@@ -141,8 +149,12 @@ int main() {
     Expect(v.rt_debug_stable_reflections, "quality preserves the rough reflection comparison");
     Expect(v.rt_debug_local_fog_flow, "quality preserves the smaller fog physics comparison");
     Expect(v.rt_debug_slow_offscreen_fog_light, "quality preserves the offscreen fog comparison");
+    Expect(v.rt_debug_pair_near_fog_layers, "quality preserves the nearby fog layer comparison");
     Expect(v.rt_debug_parallel_fog_filter, "quality preserves the parallel fog filter comparison");
     Expect(!v.rt_debug_gpu_fog_counters, "quality preserves the GPU-local fog counters comparison");
+    Expect(!v.rt_debug_gpu_scene_light, "quality preserves the GPU-local scene-light comparison");
+    Expect(v.rt_debug_manual_static_foliage, "quality preserves manual static foliage classification");
+    Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
     Save();
     {
         std::ifstream file(path);
@@ -153,10 +165,18 @@ int main() {
                "smaller fog physics area is session-only");
         Expect(ini.find("slow_offscreen_fog_light") == std::string::npos,
                "slower offscreen fog lighting is session-only");
+        Expect(ini.find("pair_near_fog_layers") == std::string::npos,
+               "fewer nearby fog layers is session-only");
         Expect(ini.find("parallel_fog_filter") == std::string::npos,
                "parallel fog filter is session-only");
         Expect(ini.find("gpu_fog_counters") == std::string::npos,
                "GPU-local fog counters are session-only");
+        Expect(ini.find("gpu_scene_light") == std::string::npos,
+               "GPU-local scene-light counters are session-only");
+        Expect(ini.find("manual_static_foliage") == std::string::npos,
+               "static foliage classification is session-only");
+        Expect(ini.find("combined_lamp_core") == std::string::npos,
+               "combined lamp shadow checks are session-only");
         Expect(ini.find("light_sampling") == std::string::npos, "light sampling is session-only");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
         for (const char* key : {"rt_debug_indirect_strength", "rt_debug_bounce_brightness",
@@ -178,8 +198,12 @@ int main() {
     Expect(!v.rt_debug_stable_reflections, "a new session resets rough reflection stabilization");
     Expect(!v.rt_debug_local_fog_flow, "a new session resets the fog physics area");
     Expect(!v.rt_debug_slow_offscreen_fog_light, "a new session resets offscreen fog lighting");
+    Expect(!v.rt_debug_pair_near_fog_layers, "a new session resets the nearby fog layer comparison");
     Expect(!v.rt_debug_parallel_fog_filter, "a new session resets the parallel fog filter");
     Expect(v.rt_debug_gpu_fog_counters, "a new session enables GPU-local fog counters again");
+    Expect(v.rt_debug_gpu_scene_light, "a new session enables GPU-local scene-light counters again");
+    Expect(!v.rt_debug_manual_static_foliage, "a new session restores automatic static foliage");
+    Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif

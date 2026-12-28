@@ -60,7 +60,7 @@ layout(push_constant) uniform Push {
     uint probe;       // the probed pixel, x | y << 16 (~0: none)
     uint pick;        // 1: the probe picks the nearest mesh on the ray, cut-outs solid
     uint highlight;   // HIGHLIGHT: the picked mesh
-    uint stage;       // HIGHLIGHT: 0 the mesh's pixels, 1 the outline around them
+    uint stage;       // HIGHLIGHT: 0 mesh pixels, 1 outline. Voting: 0 automatic, 1 manual.
     ivec4 box;        // HIGHLIGHT: the pixels to test, first and last
 };
 
@@ -307,10 +307,16 @@ void main() {
     const float distance = length(view_pos);
     uint layers = 0u;
     uvec2 votes = uvec2(0u);
-    const uint entry = VoteFoliage(camera, world, distance, texelFetch(albedo_tex, pixel, 0).rgb,
-                                   layers, votes);
-    if (entry != ~0u && votes.x == 2u * FoliageMinSamples) {
-        atomicAdd(stats[2u * votes.y >= votes.x ? 1u : 2u], 1u);
+    // Manual classification leaves the automatic votes available for switching back.
+#ifdef MANUAL_STATIC_FOLIAGE
+    if (stage == 0u)
+#endif
+    {
+        const uint entry = VoteFoliage(camera, world, distance, texelFetch(albedo_tex, pixel, 0).rgb,
+                                       layers, votes);
+        if (entry != ~0u && votes.x == 2u * FoliageMinSamples) {
+            atomicAdd(stats[2u * votes.y >= votes.x ? 1u : 2u], 1u);
+        }
     }
     // A static mesh the ray meets in front of what the game shows here is not in the game's
     // scene. Typically it is a far LOD wrapped around the detailed piece that replaced it, and

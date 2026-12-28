@@ -916,10 +916,16 @@ struct Values {
     // Compare a smaller horizontal airflow grid in the current session.
     std::atomic<bool> rt_debug_local_fog_flow{false};
     std::atomic<bool> rt_debug_slow_offscreen_fog_light{false};
+    // Compare sharing a sample between adjoining nearby fog layers this session.
+    std::atomic<bool> rt_debug_pair_near_fog_layers{false};
     // Compare filtering all fog depth layers in parallel for the current session.
     std::atomic<bool> rt_debug_parallel_fog_filter{false};
     // Compare collecting fog diagnostics in GPU-local memory for the current session.
     std::atomic<bool> rt_debug_gpu_fog_counters{true};
+    // Compare collecting the scene's mean light level in GPU-local memory for this session.
+    std::atomic<bool> rt_debug_gpu_scene_light{true};
+    // Use mesh marks to classify static foliage for this session.
+    std::atomic<bool> rt_debug_manual_static_foliage{false};
     // Compare stable rough reflection samples in the current session.
     std::atomic<bool> rt_debug_stable_reflections{false};
     // Compare the diffuse bounce's floor search during the current session.
@@ -946,6 +952,8 @@ struct Values {
     }()};
     // Compare checking solid moon shadow blockers before evaluating light through leaves.
     std::atomic<bool> rt_debug_solid_moon{false};
+    // Compare checking scenery and character blockers with one query near lamps.
+    std::atomic<bool> rt_debug_combined_lamp_core{false};
     // Compare early rejection of transparent regions on cached leaf cards for this session.
     std::atomic<bool> rt_debug_cutout_mask{false};
 #ifdef BB_SHARC
