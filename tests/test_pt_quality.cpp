@@ -150,6 +150,71 @@ int main() {
     Load();
     Expect(v.rt_path_denoiser == 1, "an unknown value retains legacy clamping");
 
+#ifndef BB_PT_PUBLIC
+    // Creative choices survive quality changes without turning an old file into Custom.
+    std::ofstream(path) << "post_style=realism\npost_tone=filmic\npost_strength_realism=73\n"
+                          "post_strength_gothic=32\npost_strength_cinematic=101\n"
+                          "post_strength_moonlit=-1\npost_compare=1\npost_sharpness=35\n";
+    Load();
+    Check(High, high);
+    Expect(v.post.style == 1 && v.post.tone == 3 && !v.post.compare &&
+               v.post.strength[1] == 73 && v.post.strength[2] == 32 &&
+               v.post.strength[3] == 100 && v.post.strength[4] == 0,
+           "post-processing settings and bounds");
+    Expect(!SceneGrade(v, true).Active(), "stock lighting stays ungraded");
+    v.rt_path = v.rt_shadows = true;
+    const auto grade = SceneGrade(v, true);
+    v.upscaler = UpscalerDlss;
+    v.sharpen = true;
+    Expect(PostSharpness(v, true) == 0.0f, "never apply a second sharpening stage");
+    v.sharpen = false;
+    Expect(PostSharpness(v, true) == 0.35f && PostSharpness(v, false) == 0.0f,
+           "only sharpen traced backgrounds before the HUD");
+    Expect(!SceneGrade(v, false).Active() && grade.grade[0] == 0.73f &&
+               grade.grade[1] == 1.04f && grade.grade[2] == 0.32f &&
+               grade.grade[3] == 0.96f, "tone overrides only the curve on traced frames");
+    // The comparison changes just the curve, only with Realism's own tone response.
+    Expect(!v.post.strong_realism, "stronger Realism defaults off");
+    v.post.strong_realism = true;
+    Expect(SceneGrade(v, true).flags == 0, "explicit tone overrides the comparison");
+    v.post.tone = 0;
+    Expect(SceneGrade(v, true).flags == PostGrade::StrongRealism, "Realism contrast comparison");
+    v.post.split = true;
+    Expect(SceneGrade(v, true).flags == (PostGrade::Split | PostGrade::StrongRealism),
+           "Realism and split comparisons work together");
+    v.post.compare = true;
+    Expect(SceneGrade(v, true).flags == 0 && !SceneGrade(v, true).Active(),
+           "Hold for Original bypasses both comparisons");
+    v.post.compare = false;
+    v.post.style = 2;
+    Expect(SceneGrade(v, true).flags == PostGrade::Split, "other presets retain their own curves");
+    v.post.tone = 3;
+    v.rt_path_view = 2;
+    Expect(!SceneGrade(v, true).Active() && PostSharpness(v, true) == 0.0f,
+           "diagnostic views bypass grading and late sharpening");
+    v.rt_path_view = 0;
+    v.post.style = 4;
+    Expect(!SceneGrade(v, true).Active(), "zero strength skips grading");
+    v.post.style = 2;
+    SelectPtQuality(Low);
+    v.post.compare = true;
+    Expect(!SceneGrade(v, true).Active() && PostSharpness(v, true) == 0.35f,
+           "comparison restores original colours without changing sharpening");
+    Save();
+    v.post.style = 0;
+    Load();
+    Check(Low, low);
+    Expect(!v.post.strong_realism && !v.post.split, "preview flags never persist");
+    Expect(v.post.style == 2 && v.post.tone == 3 && !v.post.compare && v.post.sharpness == 35 &&
+               v.post.strength[1] == 73 && SceneGrade(v, true).grade[0] == 0.32f,
+           "comparison never persists and every style keeps its strength");
+    std::ofstream(path) << "post_style=unknown\npost_tone=99\npost_strength_realism=20bad\n";
+    Load();
+    Expect(!SceneGrade(v, true).Active() && !v.post.style && !v.post.tone &&
+               v.post.strength[1] == 100 && v.post.sharpness == 0,
+           "invalid grade falls back to Original and missing sharpness resets to zero");
+#endif
+
     // A legacy INI keeps its prior settings. Named profiles change only the quality fields.
     std::ofstream(path) << "rt_path=1\nrt_shadows=1\nrt_water=0\nrt_reflect=0\n"
                           "rt_path_denoiser=1\nupscaler=dlss\npreset=2\n"

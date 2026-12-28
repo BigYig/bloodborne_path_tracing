@@ -27,6 +27,10 @@
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
 #include "video_core/host_shaders/taa_sharpen_direct_comp.h"
 #include "video_core/host_shaders/taa_sharpen_fused_comp.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/host_shaders/taa_sharpen_post_comp.h"
+#include "video_core/renderer_vulkan/vk_post_sharpen.h"
+#endif
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
@@ -298,6 +302,17 @@ void TemporalUpscaler::BeginOutputPhase() {
 
 bool TemporalUpscaler::OnFrameStart() {
     rr_evaluated = false;
+#ifndef BB_PT_PUBLIC
+    BbSettings::Get().post.sharpened = post_sharpened;
+    post_sharpened = false;
+    post_strength = 0.0f;
+    sharpen_at_start = BbSettings::Get().sharpen;
+    if (post_copy && (sharpen_at_start || !BbSettings::Get().post.sharpness ||
+                      !BbSettings::Get().rt_path)) {
+        // The preceding frame can still be using the neighborhood copy.
+        scheduler.DeferOperation([image = std::move(post_copy), view = std::move(post_copy_view)] {});
+    }
+#endif
     // bbport: BB_PRESET_FILE=<file> holding a preset number, read about once a second: switches
     // the preset like the menu does (scripted tests of live preset changes).
     static const char* preset_file = std::getenv("BB_PRESET_FILE");
@@ -683,6 +698,9 @@ void TemporalUpscaler::CreatePipelines() {
     taa_sharpen_ldr_pipeline = compute(TAA_SHARPEN_LDR_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_direct_pipeline = compute(TAA_SHARPEN_DIRECT_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_fused_pipeline = compute(TAA_SHARPEN_FUSED_COMP, *taa_sharpen_pipeline_layout);
+#ifndef BB_PT_PUBLIC
+    post_sharpen_pipeline = compute(TAA_SHARPEN_POST_COMP, *taa_sharpen_pipeline_layout);
+#endif
     {
         std::array<vk::DescriptorSetLayoutBinding, 7> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
@@ -1573,7 +1591,78 @@ bool Rgba8(vk::Format format) {
 }
 } // namespace
 
+#ifndef BB_PT_PUBLIC
+void TemporalUpscaler::SharpenBeforeUi(VideoCore::ImageId native) {
+    // Run once, after a successful reconstruction and before frame generation takes its
+    // HUD-free copy. Reject frames that might already have upscaler sharpening.
+    if (post_strength <= 0.0f || post_sharpened || sharpen_at_start || !dispatched_last_frame ||
+        !post_sharpen_pipeline || BbSettings::Get().sharpen || !BbSettings::Get().rt_path) {
+        return;
+    }
+    const auto format = vk::Format::eR8G8B8A8Unorm;
+    const auto device = instance.GetDevice();
+    vk::Image target;
+    vk::ImageView output;
+    vk::Extent2D size{ui_width, ui_height};
+    if (native) {
+        // At native 1080p the first HUD draw uses the game's image directly.
+        auto& image = texture_cache.GetImage(native);
+        const auto usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
+        if (native != ldr_target || image.info.pixel_format != format ||
+            (image.usage_flags & usage) != usage || image.backing->num_samples != 1 ||
+            FrameCapture::IsDisplayBuffer(image.info.guest_address)) {
+            return;
+        }
+        size = vk::Extent2D{image.info.size.width, image.info.size.height};
+        if (size.width != target_width || size.height != target_height) return;
+        scheduler.EndRendering();
+        runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                        vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+        runtime.FlushBarriers();
+        target = image.GetImage();
+        output = CachedView(image, format, vk::ImageAspectFlagBits::eColor);
+    } else {
+        if (!ui_phase || !ui_image || !ui_width || !ui_height ||
+            (ui_format != format && ui_format != vk::Format::eR8G8B8A8Srgb)) return;
+        // Read and write encoded bytes through a UNORM view, even on a mutable sRGB image.
+        scheduler.EndRendering();
+        target = vk::Image(ui_image);
+        if (!ui_storage_view) {
+            ui_storage_view = Check(device.createImageViewUnique({
+                .image = target, .viewType = vk::ImageViewType::e2D, .format = format,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+        }
+        output = *ui_storage_view;
+    }
+    const vk::Extent3D extent{size.width, size.height, 1};
+    if (!post_copy || post_copy.image_ci.extent != extent) {
+        if (post_copy) {
+            scheduler.DeferOperation([image = std::move(post_copy), view = std::move(post_copy_view)] {});
+        }
+        post_copy = VideoCore::UniqueImage(device, instance.GetAllocator());
+        if (!post_copy.TryCreate({
+                .imageType = vk::ImageType::e2D, .format = format, .extent = extent,
+                .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst,
+                .initialLayout = vk::ImageLayout::eUndefined})) {
+            return;
+        }
+        post_copy_view = Check(device.createImageViewUnique({
+            .image = vk::Image(post_copy), .viewType = vk::ImageViewType::e2D, .format = format,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+    }
+    RecordPostSharpen(scheduler.CommandBuffer(), *post_sharpen_pipeline, *taa_sharpen_pipeline_layout,
+                      target, output, vk::Image(post_copy), *post_copy_view, size, post_strength,
+                      VULKAN_HPP_DEFAULT_DISPATCHER);
+    post_sharpened = true;
+}
+#endif
+
 void TemporalUpscaler::CaptureHudless(VideoCore::ImageId color) {
+#ifndef BB_PT_PUBLIC
+    if (color) SharpenBeforeUi(color);
+#endif
     if (!frame_generator || !frame_generator->Wanted() || !HudlessWanted() || !color) {
         return;
     }
@@ -1591,6 +1680,9 @@ void TemporalUpscaler::CaptureHudless(VideoCore::ImageId color) {
 }
 
 void TemporalUpscaler::CaptureHudlessUi() {
+#ifndef BB_PT_PUBLIC
+    SharpenBeforeUi();
+#endif
     if (!ui_phase || !ui_image || !frame_generator || !frame_generator->Wanted() ||
         !HudlessWanted() || !Rgba8(ui_format)) {
         return;

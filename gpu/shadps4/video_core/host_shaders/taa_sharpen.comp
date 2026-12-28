@@ -5,7 +5,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
-#ifdef DIRECT_HALF_INPUT
+#ifdef POST_SHARPEN
+layout(binding = 0, rgba8) uniform readonly image2D resolved_img;
+#elif defined(DIRECT_HALF_INPUT)
 layout(binding = 0, rgba16f) uniform readonly image2D resolved_img;
 #else
 layout(binding = 0, rgba32f) uniform readonly image2D resolved_img;
@@ -43,9 +45,18 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(result_img)))) return;
     float amount = clamp(strength, 0.0, 2.0);
+#ifdef POST_SHARPEN
+    // This pass sharpens a copy of the scene before the HUD draws over it.
+    // Preserve coverage by passing the original alpha through unchanged.
+    vec4 source = imageLoad(resolved_img, p);
+    vec3 center = source.rgb;
+#define OUTPUT_ALPHA source.a
+#else
     vec3 center = loadColor(p);
+#define OUTPUT_ALPHA 1
+#endif
     if (amount == 0.0) {
-        STORE_RESULT(p, vec4(center, 1));
+        STORE_RESULT(p, vec4(center, OUTPUT_ALPHA));
         return;
     }
     // RCAS limits assume normalized color. A shared local scale also handles HDR input.
@@ -56,12 +67,12 @@ void main() {
     vec3 low = min(center, min(min(left, right), min(top, bottom)));
     // RCAS's approximate reciprocal can shift constant color, especially in HDR.
     if (all(lessThanEqual(peak-low, vec3(1e-6*color_scale)))) {
-        STORE_RESULT(p, vec4(center, 1));
+        STORE_RESULT(p, vec4(center, OUTPUT_ALPHA));
         return;
     }
     uvec4 constants = uvec4(floatBitsToUint(exp2(-2.0*(1.0-min(amount, 1.0)))), 0, 0, 0);
     vec3 sharpened;
     FsrRcasF(sharpened.r, sharpened.g, sharpened.b, uvec2(p), constants);
     STORE_RESULT(p, vec4(clamp(mix(center, sharpened*color_scale, amount),
-                                      vec3(0), vec3(color_scale)), 1));
+                                      vec3(0), vec3(color_scale)), OUTPUT_ALPHA));
 }

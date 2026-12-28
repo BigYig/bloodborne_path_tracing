@@ -197,13 +197,21 @@ struct ExposurePush {
     float glare;  ///< share of the picture the levels replace
     float levels; ///< levels summed in the largest
     float expose; ///< 1 = multiply by the eye adaptation's exposure
-    std::array<s32, 4> control; ///< meter, reset, reserved, local
+    std::array<s32, 4> control; ///< meter, reset, grade preview flags, local
     std::array<float, 4> limits; ///< key, least gain, largest gain, bias in stops
     std::array<float, 4> response; ///< brightening and dimming shares, recovery, knee
     std::array<float, 4> scene_info; ///< render width, height and camera jitter in render pixels
     std::array<float, 4> local_options; ///< strength, gain map, and output pixel for the probe
+#ifndef BB_PT_PUBLIC
+    std::array<float, 4> grade{}, tint{};
+#endif
 };
+#ifdef BB_PT_PUBLIC
 static_assert(sizeof(ExposurePush) == 96);
+#else
+static_assert(offsetof(ExposurePush, grade) == 96 && offsetof(ExposurePush, tint) == 112 &&
+              sizeof(ExposurePush) == 128);
+#endif
 constexpr u32 ExposureHistogramBytes = 256 * sizeof(u32);
 constexpr u32 ExposureLocalTile = 32;
 constexpr u32 ExposureLocalBins = 32;
@@ -10645,7 +10653,8 @@ bool RtBounce::ReserveGlare(u32 width, u32 height) {
     return true;
 }
 
-bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare) {
+bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare,
+                             const BbSettings::PostGrade& grade) {
     ++eye_applies;
     if (problem || !picture_id || !apply_pipeline) {
         return false;
@@ -10663,7 +10672,7 @@ bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare) {
     }
     const bool meter = automatic && fresh;
     const bool expose = meter || (automatic && automatic_exposure_active);
-    if (!expose && glare <= 0.0f) {
+    if (!expose && glare <= 0.0f && !grade.Active()) {
         return false;
     }
     const auto picture_at = scene_images.Describe(picture_id);
@@ -10679,7 +10688,10 @@ bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare) {
         }
         return false;
     }
-    if (!ReserveGlare(picture_at.width, picture_at.height)) {
+    // A grade alone runs only the final pass. Its unused image bindings still need valid views.
+    if (grade.Active() && !meter && glare <= 0.0f) {
+        if (glare_levels.empty() && !ReserveGlare(1, 1)) return false;
+    } else if (!ReserveGlare(picture_at.width, picture_at.height)) {
         return false;
     }
     const u32 tiles_x = (picture_at.width + ExposureLocalTile - 1) / ExposureLocalTile;
@@ -10788,7 +10800,7 @@ bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare) {
         return 1.0f - std::exp(-seconds * EyeTimeConstants / time);
     };
     float automatic_limit = std::clamp(settings.rt_gi_eye_max.load(), 1.0f, 16.0f);
-    const ExposurePush exposure{
+    ExposurePush exposure{
         0, glare, float(levels), expose ? 1.0f : 0.0f,
         {int(meter), int(!automatic_exposure_active || elapsed > 0.5f), 0, int(local)},
         {EyeKey, std::clamp(settings.rt_gi_eye_min.load(), 0.25f, 1.0f),
@@ -10802,6 +10814,11 @@ bool RtBounce::ApplyExposure(VideoCore::ImageId picture_id, float glare) {
         {local_strength, local && settings.rt_debug_local_exposure_map.load() ? 1.0f : 0.0f,
          local_probe ? float(local_exposure_probe_pixel[0]) : -1.0f,
          local_probe ? float(local_exposure_probe_pixel[1]) : -1.0f}};
+#ifndef BB_PT_PUBLIC
+    exposure.grade = grade.grade;
+    exposure.tint = grade.tint;
+    exposure.control[2] = grade.flags;
+#endif
     if (meter) {
         // The preceding automatic dispatch can still be reading and updating the same bins.
         const vk::MemoryBarrier2 before_clear{

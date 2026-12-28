@@ -3,6 +3,7 @@
 #include "bbport_pt_log.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -122,7 +123,48 @@ constexpr Readout Readouts[] = {
     {"counter_colors", &Values::counter_colors},
 };
 
+#ifndef BB_PT_PUBLIC
+// Keep the keys independent of menu labels and the quality preset migration for legacy rt_ keys.
+constexpr const char* PostStyles[] = {"original", "realism", "gothic", "cinematic", "moonlit"};
+constexpr const char* PostTones[] = {"preset", "unchanged", "neutral", "filmic", "high_contrast"};
+static_assert(std::size(PostStyles) == std::size(PostStyleNames));
+static_assert(std::size(PostTones) == std::size(PostToneNames));
+
+template <size_t N>
+int PostIndex(const char* const (&names)[N], std::string_view value) {
+    for (size_t i = 1; i < N; ++i) {
+        if (value == names[i]) return int(i);
+    }
+    return 0;
+}
+
+void ReadPost(PostSettings& post, std::string_view key, std::string_view value) {
+    constexpr std::string_view prefix = "post_strength_";
+    if (key == "post_style") {
+        post.style = PostIndex(PostStyles, value);
+    } else if (key == "post_tone") {
+        post.tone = PostIndex(PostTones, value);
+    } else if (key == "post_sharpness" || key.starts_with(prefix)) {
+        const bool sharpen = key == "post_sharpness";
+        const int index = sharpen ? 0 : PostIndex(PostStyles, key.substr(prefix.size()));
+        int percent = 0;
+        const auto end = value.data() + value.size();
+        const auto [pos, error] = std::from_chars(value.data(), end, percent);
+        if ((sharpen || index) && error == std::errc{} && pos == end) {
+            auto& target = sharpen ? post.sharpness : post.strength[index];
+            target = std::clamp(percent, 0, 100);
+        }
+    }
+}
+#endif
+
 void Set(Values& v, const std::string& key, const std::string& value) {
+#ifndef BB_PT_PUBLIC
+    if (key.starts_with("post_")) {
+        ReadPost(v.post, key, value);
+        return;
+    }
+#endif
     const float f = float(std::atof(value.c_str()));
     const int i = std::atoi(value.c_str());
     for (const Readout& readout : Readouts) {
@@ -479,6 +521,16 @@ void Load() {
     v.rt_rr_problem = nullptr;
     v.rt_nrd_problem = nullptr;
     v.rt_keep_game_fog = defaults.rt_keep_game_fog.load();
+#ifndef BB_PT_PUBLIC
+    v.post.style = v.post.tone = 0;
+    v.post.compare = false;
+    v.post.split = false;
+    v.post.strong_realism = false;
+    v.post.graded = false;
+    v.post.sharpness = 0;
+    v.post.sharpened = false;
+    for (auto& strength : v.post.strength) strength = 100;
+#endif
     std::optional<PtQuality> quality;
     bool has_rt_settings = false;
     bool has_custom_values = false;
@@ -965,6 +1017,14 @@ void Save() {
                  int(saved_pt.foliage.rt_foliage_solid), int(saved_pt.rt_half_bounce),
                  int(saved_pt.rt_extra_indirect), int(saved_pt.rt_extra_rough),
                  saved_pt.rt_fog_quality);
+#ifndef BB_PT_PUBLIC
+    std::fprintf(file, "post_sharpness=%d\n", v.post.sharpness.load());
+    std::fprintf(file, "post_style=%s\npost_tone=%s\n",
+                 PostStyles[v.post.style.load()], PostTones[v.post.tone.load()]);
+    for (size_t i = 1; i < std::size(PostStyles); ++i) {
+        std::fprintf(file, "post_strength_%s=%d\n", PostStyles[i], v.post.strength[i].load());
+    }
+#endif
     for (const Readout& readout : Readouts) {
         std::fprintf(file, "%s=%d\n", readout.key, int((v.*readout.member).load()));
     }

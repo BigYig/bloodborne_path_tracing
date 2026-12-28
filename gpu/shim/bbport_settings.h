@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "bbport_post.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -309,6 +311,9 @@ struct Values {
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};
+#ifndef BB_PT_PUBLIC
+    PostSettings post;
+#endif
     std::atomic<bool> jitter{true};
     std::atomic<bool> reactive{false};
     std::atomic<bool> object_motion{true};
@@ -844,7 +849,7 @@ struct Values {
     std::atomic<bool> rt_lamp_markers{false};
     /// Not saved: the picked mesh is tinted and outlined in the scene while the menu is open
     /// (BbMeshHighlight). Off for a clean look at the picture or a screenshot.
-    std::atomic<bool> rt_pick_tint{true};
+    std::atomic<bool> rt_pick_tint{false};
     /// Debug: the menu asks for the game's light list in the log, once.
     std::atomic<bool> rt_lamp_list_log{false};
     /// Bounces per path (1-4): each path continues from its hit, picking up the light there, so
@@ -1070,6 +1075,43 @@ struct Values {
 };
 
 Values& Get();
+// An actual path-traced scene is required. Leave renderer visualizations unmodified.
+#ifndef BB_PT_PUBLIC
+inline bool PostScene(const Values& v, bool traced) {
+    return traced && v.rt_path && v.rt_shadows && v.debug_view == DebugNone &&
+           v.rt_path_view == 0 && v.rt_fog_view == 0 && v.rt_water_debug == 0 &&
+           !v.rt_reflect_only && !v.rt_albedo_debug && !v.rt_glass_show && !v.rt_particle_debug &&
+           !(v.rt_gi_eye && v.rt_eye_local && v.rt_debug_local_exposure_map);
+}
+
+inline float PostSharpness(const Values& v, bool traced) {
+    const int strength = v.post.sharpness.load();
+    if (strength <= 0 || v.sharpen || v.upscaler == UpscalerOff || !PostScene(v, traced)) {
+        return 0.0f;
+    }
+    return float(std::min(strength, 100)) / 100.0f;
+}
+#endif
+
+inline PostGrade SceneGrade(const Values& v, bool traced) {
+#ifndef BB_PT_PUBLIC
+    const int style = v.post.style.load();
+    if (style > 0 && style < int(v.post.strength.size()) && !v.post.compare && PostScene(v, traced)) {
+        const int tone = v.post.tone.load();
+        auto result = MakePostGrade(style, v.post.strength[style], tone);
+        if (result.Active()) {
+            if (v.post.split) result.flags |= PostGrade::Split;
+            // An explicit tone override must still take precedence over the preset curve.
+            if (style == 1 && tone == 0 && v.post.strong_realism) {
+                result.flags |= PostGrade::StrongRealism;
+            }
+        }
+        return result;
+    }
+#endif
+    return {};
+}
+
 /// The next start needs the live HDR scene for Ray Reconstruction (scripts/patches.py).
 bool RrPriority();
 

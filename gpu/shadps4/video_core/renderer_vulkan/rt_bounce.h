@@ -41,6 +41,10 @@
 
 VK_DEFINE_HANDLE(VmaAllocation)
 
+namespace BbSettings {
+struct PostGrade;
+}
+
 namespace VideoCore {
 class TextureCache;
 }
@@ -709,7 +713,8 @@ public:
     /// Before the game's post chain (bloom, tone mapping): lays the glare over the picture it
     /// reads (the scene copy's target) and applies the eye adaptation's exposure. `glare`: the
     /// share of the picture its wide blur replaces (0: none). False when the image does not fit.
-    bool ApplyExposure(VideoCore::ImageId picture, float glare);
+    /// The optional scene grade runs last, leaving the captured lighting and exposure meter intact.
+    bool ApplyExposure(VideoCore::ImageId picture, float glare, const BbSettings::PostGrade& grade);
     /// The contents of rt_bounce.comp's Frame buffer, in its layout.
     struct FrameData {
         std::array<float, 12> inv_view;

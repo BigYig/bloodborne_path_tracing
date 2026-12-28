@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <memory>
 
+#ifndef BB_PT_PUBLIC
+#include "bbport_post.h"
+#endif
 #include "video_core/host_shaders/rt_exposure_comp.h"
 #include "video_core/renderer_vulkan/rt_buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -17,13 +20,21 @@ namespace {
 struct Params {
     s32 mode = 0;
     float glare = 0, levels = 1, expose = 1;
-    std::array<s32, 4> control{1, 1, 0, 0}; // meter, reset, reserved, local
+    std::array<s32, 4> control{1, 1, 0, 0}; // meter, reset, grade flags, local
     std::array<float, 4> limits{0.03f, 0.25f, 16.0f, 0.0f};
     std::array<float, 4> response{0.25f, 0.5f, 0.0f, 0.5f};
     std::array<float, 4> scene_info{};
     std::array<float, 4> local_options{1.0f, 0.0f, -1.0f, -1.0f};
+#ifndef BB_PT_PUBLIC
+    std::array<float, 4> grade{};
+    std::array<float, 4> tint{};
+#endif
 };
+#ifdef BB_PT_PUBLIC
 static_assert(sizeof(Params) == 96);
+#else
+static_assert(sizeof(Params) == 128);
+#endif
 
 // Test inputs use nonnegative normal binary16 values and zero.
 u16 Half(float value) {
@@ -218,7 +229,8 @@ int main() {
     *state = {0.1f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     enum class Scene { Uniform, SplitDepth, SameDepth, SkyBright, SkyDark };
     const auto run = [&](float luminance, Params params = {}, u32 bright_tiles = 0,
-                         bool read_bright_tile = false, Scene geometry = Scene::Uniform) {
+                         bool read_bright_tile = false, Scene geometry = Scene::Uniform,
+                         std::array<float, 3> channels = {1.0f, 1.0f, 1.0f}) {
         params.scene_info = {float(scene_size), float(scene_size), 0.25f, -0.25f};
         const s32 sample_x = geometry == Scene::Uniform ? (read_bright_tile ? 1 : size - 1)
                                                         : (read_bright_tile ? 1 : boundary + 4);
@@ -250,8 +262,8 @@ int main() {
                 const u32 tile = (y / 4) * (size / 4) + x / 4;
                 const float input = geometry != Scene::Uniform && x < boundary ? 0.03f
                                     : tile < bright_tiles ? 4.0f : luminance;
-                const u16 channel = Half(input);
-                pixels[y * size + x] = {channel, channel, channel, Half(0.375f)};
+                pixels[y * size + x] = {Half(input * channels[0]), Half(input * channels[1]),
+                                        Half(input * channels[2]), Half(0.375f)};
             }
         }
         const auto cmd = scheduler.CommandBuffer();
@@ -278,9 +290,14 @@ int main() {
             cmd.dispatch(groups, groups, 1, d);
             barrier(cmd, all, memory, all, memory);
         };
-        dispatch(0, size / 32);
-        dispatch(4, 1);
-        if (params.control[3] != 0) {
+        // As in ApplyExposure, a grade alone must work without a meter or glare pyramid.
+        if (params.control[0] != 0 || params.glare > 0.0f) {
+            dispatch(0, size / 32);
+        }
+        if (params.control[0] != 0) {
+            dispatch(4, 1);
+        }
+        if (params.control[0] != 0 && params.control[3] != 0) {
             dispatch(5, tiles);
         }
         dispatch(3, size / 8);
@@ -464,6 +481,196 @@ int main() {
 
     const auto restarted = run(0.03f);
     check("re-enabling starts from a fresh measurement", restarted.state[5], key.state[5], 0.0f);
+
+#ifndef BB_PT_PUBLIC
+    const auto grade_params = [](Params params, int style, int strength, int tone) {
+        const auto grade = BbSettings::MakePostGrade(style, strength, tone);
+        params.grade = grade.grade;
+        params.tint = grade.tint;
+        return params;
+    };
+    const auto check_rgb = [&](const char* label, const Result& actual, const Result& expected) {
+        check(label, actual.red, expected.red, 0.0f);
+        check(label, actual.green, expected.green, 0.0f);
+        check(label, actual.blue, expected.blue, 0.0f);
+    };
+    const auto luminance = [](const Result& result) {
+        return 0.2126f * result.red + 0.7152f * result.green + 0.0722f * result.blue;
+    };
+    constexpr std::array torch{1.0f, 0.5f, 0.125f};
+    const auto swatch = [&](float value, Params params) {
+        return run(value, params, 0, false, Scene::Uniform, torch);
+    };
+    const auto base_torch = swatch(0.125f, expired);
+    check_rgb("Original bypasses grading", swatch(0.125f, grade_params(expired, 0, 100, 4)),
+              base_torch);
+    check_rgb("zero grade strength preserves colour",
+              swatch(0.125f, grade_params(expired, 4, 0, 4)), base_torch);
+
+    for (int style = 1; style <= 4; ++style) {
+        const Params full = grade_params(expired, style, 100, 0);
+        const auto full_torch = swatch(0.125f, full);
+        const auto half_torch = swatch(0.125f, grade_params(expired, style, 50, 0));
+        check("half grade blends red in linear light", half_torch.red,
+              std::lerp(base_torch.red, full_torch.red, 0.5f), 0.00013f);
+        check("half grade blends green in linear light", half_torch.green,
+              std::lerp(base_torch.green, full_torch.green, 0.5f), 0.00007f);
+        check("half grade blends blue in linear light", half_torch.blue,
+              std::lerp(base_torch.blue, full_torch.blue, 0.5f), 0.00002f);
+        if (!(full_torch.red > full_torch.green && full_torch.green > full_torch.blue &&
+              full_torch.red / full_torch.blue > 4.0f)) {
+            std::fprintf(stderr, "style %d washed out the warm torch swatch\n", style);
+            passed = false;
+        }
+        check_rgb("black stays black", run(0.0f, full), run(0.0f, expired));
+
+        float previous = 0.0f;
+        for (const float value : {0.001f, 0.03f, 0.12f, 0.48f, 1.92f, 8.0f, 65504.0f}) {
+            const auto graded = run(value, full);
+            const float current = luminance(graded);
+            if (!(current > previous &&
+                  std::max({graded.red, graded.green, graded.blue}) <= 65504.0f)) {
+                std::fprintf(stderr, "style %d has invalid or non-increasing luminance at %g: %g\n",
+                             style, value, current);
+                passed = false;
+            }
+            previous = current;
+        }
+    }
+
+    // Below the highlight shoulder Neutral holds luminance fixed. A gray ramp separates
+    // that override from each look's own contrast and tint without changing the meter.
+    for (int style = 1; style <= 4; ++style) {
+        for (float gray : {0.014f, 0.03f, 0.078f, 0.48f}) {
+            const auto original = run(gray, expired);
+            const auto preset = run(gray, grade_params(expired, style, 100, 0));
+            const auto neutral = run(gray, grade_params(expired, style, 100, 2));
+            if (gray < 0.12f) {
+                check("Neutral preserves luminance below shoulder", luminance(neutral),
+                      luminance(original), gray * 0.001f);
+            }
+            std::printf("Grade %d gray %.3f preset %.6f %.6f %.6f neutral %.6f %.6f %.6f\n",
+                        style, original.red, preset.red, preset.green, preset.blue,
+                        neutral.red, neutral.green, neutral.blue);
+        }
+    }
+
+    constexpr s32 grade_split = BbSettings::PostGrade::Split;
+    constexpr s32 grade_realism_contrast = BbSettings::PostGrade::StrongRealism;
+    const Params realism = grade_params(expired, 1, 100, 0);
+    auto realism_contrast = realism;
+    realism_contrast.control[2] = grade_realism_contrast;
+
+    // Sample the exposure key, shadows, midtones and shoulder through the real grading dispatch.
+    float previous_realism = 0.0f;
+    for (const float gray : {0.0005f, 0.001f, 0.002f, 0.004f, 0.008f, 0.014f,
+                             0.02f, 0.03f, 0.05f, 0.078f, 0.12f, 0.24f, 0.48f,
+                             0.72f, 0.96f, 1.92f, 8.0f, 65504.0f}) {
+        const float original = luminance(run(gray, expired));
+        const float preset = luminance(run(gray, realism));
+        const float experiment = luminance(run(gray, realism_contrast));
+        std::printf("Realism contrast gray %g original %.6g preset %.6g experiment %.6g\n",
+                    gray, original, preset, experiment);
+        if (!(experiment > previous_realism && experiment <= 65504.0f)) {
+            std::fprintf(stderr, "Realism contrast has invalid or non-increasing luminance at %g\n",
+                         gray);
+            passed = false;
+        }
+        previous_realism = experiment;
+        if (gray == 0.0005f || gray == 0.03f) {
+            check("Realism contrast preserves deep shadows and the key", experiment, original,
+                  gray * 0.001f);
+        }
+        if ((gray == 0.014f && !(experiment < preset * 0.90f)) ||
+            (gray == 0.078f && !(experiment > preset * 1.15f))) {
+            std::fprintf(stderr, "Realism contrast did not separate midtones at %g\n", gray);
+            passed = false;
+        }
+    }
+    check_rgb("Realism contrast preserves black", run(0.0f, realism_contrast), run(0.0f, expired));
+
+    const auto preset_lamp = swatch(8.0f, realism);
+    const auto contrast_lamp = swatch(8.0f, realism_contrast);
+    std::printf("Realism contrast warm lamp preset %.6g %.6g %.6g experiment %.6g %.6g %.6g\n",
+                preset_lamp.red, preset_lamp.green, preset_lamp.blue,
+                contrast_lamp.red, contrast_lamp.green, contrast_lamp.blue);
+    if (!(luminance(contrast_lamp) > 1.0f && luminance(contrast_lamp) < luminance(preset_lamp) &&
+          contrast_lamp.red > contrast_lamp.green && contrast_lamp.green > contrast_lamp.blue &&
+          contrast_lamp.red / contrast_lamp.blue > 4.0f)) {
+        std::fputs("Realism contrast should soften bright lamps and retain HDR and warm colour\n",
+                   stderr);
+        passed = false;
+    }
+
+    const auto realism_original = run(0.078f, expired);
+    const auto realism_full = run(0.078f, realism_contrast);
+    auto realism_half = realism_contrast;
+    realism_half.grade[0] = 0.5f;
+    check("Realism contrast respects blend", luminance(run(0.078f, realism_half)),
+          std::lerp(luminance(realism_original), luminance(realism_full), 0.5f), 0.00007f);
+    check_rgb("Realism contrast alone grades the left half",
+              run(0.078f, realism_contrast, 0, true), realism_full);
+    auto realism_split = realism_contrast;
+    realism_split.control[2] |= grade_split;
+    check_rgb("Realism contrast split keeps the original on the left",
+              run(0.078f, realism_split, 0, true), realism_original);
+    check_rgb("Realism contrast split applies the experiment on the right",
+              run(0.078f, realism_split), realism_full);
+
+    const Params moonlit = grade_params(expired, 4, 100, 0);
+    // Use identical inputs on both sides so the split can only come from the grade.
+    for (auto params : {expired, glare, recovery}) {
+        auto split = grade_params(params, 4, 100, 0);
+        const auto original = run(0.014f, params, 0, true);
+        const auto graded = run(0.014f, split);
+        split.control[2] = grade_split;
+        check_rgb("split keeps original on left", run(0.014f, split, 0, true), original);
+        check_rgb("split applies style on right", run(0.014f, split), graded);
+    }
+    check_rgb("grading runs after glare", run(0.125f, grade_params(glare, 4, 100, 0)),
+              run(0.09375f, moonlit));
+    const auto shadow = run(0.00375f, moonlit);
+    if (!(shadow.blue > shadow.red)) {
+        std::fputs("Moonlit did not cool shadows with exposure and glare off\n", stderr);
+        passed = false;
+    }
+    Params neutral_tint = moonlit;
+    neutral_tint.tint = {};
+    const auto untinted = run(0.00375f, neutral_tint);
+    check("zero tint keeps red and green equal", untinted.red, untinted.green, 0.0f);
+    check("zero tint keeps blue and green equal", untinted.blue, untinted.green, 0.0f);
+    check("tint preserves luminance", luminance(shadow), luminance(untinted), 0.000004f);
+
+    const auto filmic = run(8.0f, grade_params(expired, 4, 100, 3));
+    if (!(luminance(filmic) > 1.0f && luminance(filmic) < 8.0f)) {
+        std::fputs("Filmic should soften bright highlights and preserve HDR\n", stderr);
+        passed = false;
+    }
+    const auto neutral_tone = run(0.0075f, grade_params(expired, 4, 100, 2));
+    const auto contrast_tone = run(0.0075f, grade_params(expired, 4, 100, 4));
+    if (!(luminance(contrast_tone) < luminance(neutral_tone))) {
+        std::fputs("High Contrast should deepen values below the exposure key\n", stderr);
+        passed = false;
+    }
+
+    const auto graded_meter = run(0.0075f, grade_params(recovery, 4, 100, 1), 1);
+    for (u32 i = 4; i < graded_meter.state.size(); ++i) {
+        check("grading leaves global meter unchanged", graded_meter.state[i],
+              recovered_shadow.state[i], 0.0f);
+    }
+    const auto graded_recovery = run(recovered_shadow.red, grade_params(expired, 4, 100, 1));
+    check("grading runs after exposure and shadow recovery", graded_meter.red,
+          graded_recovery.red, 0.00002f);
+    local.expose = 1.0f;
+    local.control[0] = 1;
+    const auto graded_map = run(foreground, grade_params(local, 4, 100, 4), 0, false,
+                                Scene::SplitDepth);
+    check_rgb("gain map bypasses grading", graded_map, map);
+    for (u32 i = 0; i < graded_map.diagnostic.size(); ++i) {
+        check("grading preserves the local exposure probe", graded_map.diagnostic[i],
+              map.diagnostic[i], 0.0f);
+    }
+#endif
 
     if (!CheckVk("wait for device idle", device.waitIdle(d))) {
         return 1;

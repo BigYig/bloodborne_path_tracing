@@ -36,11 +36,15 @@ layout(push_constant) uniform Push {
     float glare;  // mode 3: the share of the picture the levels replace
     float levels; // mode 3: levels summed in the largest
     float expose; // mode 3: 1 applies the eye adaptation's exposure
-    ivec4 control; // x: meter; y: reset; z: reserved; w: local
+    ivec4 control; // x: meter; y: reset; z: POST_GRADE flags; w: local
     vec4 limits; // key, minimum gain, maximum gain, compensation in stops
     vec4 response; // dark and light easing, shadow recovery, highlight transition radius
     vec4 scene_info; // render size and jitter in render pixels
     vec4 local_options; // strength, gain map, probe output pixel (negative when inactive)
+#ifdef POST_GRADE
+    vec4 grade; // blend, contrast exponent, highlight shoulder, saturation
+    vec4 tint; // shadow, middle and highlight warmth, warm colour protection
+#endif
 };
 
 const uint MeterBins = 128u;
@@ -64,6 +68,63 @@ vec2 CameraLimits() {
 float ExposureKey() {
     return clamp(FiniteOr(limits.x, CameraKey), 1e-6, 1.0);
 }
+
+#ifdef POST_GRADE
+const int GradeSplit = 1 << 0;
+const int GradeRealismContrast = 1 << 1;
+
+vec3 GradePicture(vec3 picture, float blend) {
+    const vec3 luminance_weights = vec3(0.2126, 0.7152, 0.0722);
+    if (any(isnan(picture)) || any(isinf(picture))) {
+        return vec3(0.0);
+    }
+    const vec3 rgb = max(picture, vec3(0.0));
+    const float luminance = dot(rgb, luminance_weights);
+    if (luminance <= 0.0) {
+        return vec3(0.0);
+    }
+
+    // Work around the exposure key with a bounded contrast adjustment and a smooth shoulder.
+    // Both gains stay finite and preserve increasing brightness through the HDR range.
+    const float stops = log2(max(luminance / ExposureKey(), exp2(-24.0)));
+    const float contrast = clamp(FiniteOr(grade.y, 1.0), 0.96, 1.10);
+    const float bounded_stops = stops * inversesqrt(1.0 + stops * stops / 16.0);
+    const float contrast_gain = exp2((contrast - 1.0) * bounded_stops);
+    const float shoulder = clamp(FiniteOr(grade.z, 0.0), 0.0, 0.32);
+    const float highlight_gain = 1.0 - shoulder * smoothstep(2.0, 6.0, stops);
+
+    // Retain red and amber colour by weakening tint and desaturation where red dominates blue.
+    const float peak = max(rgb.r, max(rgb.g, rgb.b));
+    const float red_over_blue = (rgb.r - rgb.b) / peak;
+    const float green_over_red = (rgb.g - rgb.r) / peak;
+    const float protection = clamp(FiniteOr(tint.w, 0.0), 0.0, 1.0) *
+                             smoothstep(0.15, 0.65, red_over_blue) *
+                             (1.0 - smoothstep(0.05, 0.35, green_over_red));
+    const float saturation = clamp(FiniteOr(grade.w, 1.0), 0.85, 1.0);
+    const vec3 saturated = mix(vec3(luminance), rgb, mix(saturation, 1.0, protection));
+    const float shadow = smoothstep(-4.0, -0.5, stops);
+    const float highlight = smoothstep(0.5, 4.0, stops);
+    const float warmth = mix(mix(FiniteOr(tint.x, 0.0), FiniteOr(tint.y, 0.0), shadow),
+                             FiniteOr(tint.z, 0.0), highlight);
+    const float warmth_gain = clamp(warmth, -0.14, 0.10) * (1.0 - protection);
+    const vec3 tinted = saturated * vec3(1.0 + warmth_gain, 1.0, 1.0 - warmth_gain);
+    const float tint_gain = luminance / dot(tinted, luminance_weights);
+    float gain = tint_gain * contrast_gain * highlight_gain;
+    if ((control.z & GradeRealismContrast) != 0) {
+        // Increase separation near the exposure key while letting deep shadows keep their level.
+        // Roll off bright lamps smoothly without flattening HDR highlights.
+        const float midtones = 0.32 * stops * inversesqrt(1.0 + stops * stops / 2.25) *
+                               smoothstep(-5.0, -1.0, stops);
+        const float highlights = 0.72 * smoothstep(1.45, 4.60, stops);
+        gain = tint_gain * exp2(midtones - highlights);
+    }
+    const vec3 graded = tinted * gain;
+    const vec3 blended = mix(rgb, graded, blend);
+    // Preserve channel ratios if the result exceeds the rgba16f storage range.
+    const float blended_peak = max(blended.r, max(blended.g, blended.b));
+    return blended * (65504.0 / max(65504.0, blended_peak));
+}
+#endif
 
 const int LocalTile = 32, LocalBins = 32;
 const int LocalWeightScale = 256, LocalLogScale = 64;
@@ -383,7 +444,14 @@ void main() {
         }
         const bool neutral = exposure == 1.0;
         const bool local = automatic && control.w != 0;
+#ifdef POST_GRADE
+        // Both halves share exposure and glare. Only the right half receives the grade in a split.
+        const bool original = (control.z & GradeSplit) != 0 && pixel.x < size.x / 2;
+        const float blend = original ? 0.0 : clamp(FiniteOr(grade.x, 0.0), 0.0, 1.0);
+        if (glare <= 0.0 && neutral && !local && blend <= 0.0) {
+#else
         if (glare <= 0.0 && neutral && !local) {
+#endif
             return;
         }
         const vec4 picture = imageLoad(picture_img, pixel);
@@ -414,6 +482,11 @@ void main() {
             const float fade = clamp(1.0 - peak / (RecoveryToKey * ExposureKey()), 0.0, 1.0);
             colour *= 1.0 + strength * fade * fade * fade;
         }
+#ifdef POST_GRADE
+        if (blend > 0.0) {
+            colour = GradePicture(colour, blend);
+        }
+#endif
         imageStore(picture_img, pixel, vec4(colour, picture.a));
     }
 }

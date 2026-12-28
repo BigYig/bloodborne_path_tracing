@@ -54,6 +54,7 @@ int main() {
                           "rt_foliage=0\nrt_leaf_light=0\nrt_foliage_solid=0\n";
     BbSettings::Load();
     auto& s = BbSettings::Get();
+    assert(!s.rt_pick_tint);
     assert(s.rt_path_denoiser == 1);
     s.fsr411_supported = s.fsr4_supported = true;
     for (auto& version : s.fsr41_backend_supported)
@@ -74,8 +75,29 @@ int main() {
     assert(text.find("Selected: FSR 4.1.1 - Vulkan (fsr4vk)") != std::string::npos);
     assert(text.find("Advanced FSR options") == std::string::npos);
     assert(text.find("FSR 4.1 backend") == std::string::npos);
-    ImGuiWindow* window = ImGui::FindWindowByName("###settings");
-    assert(window);
+    ImGuiWindow* settings_window = ImGui::FindWindowByName("###settings");
+    assert(settings_window);
+    ImGuiWindow* window = settings_window;
+    // Exercise the tabs through ImGui's navigation, then target the selected scroll region.
+    const auto tab = [&](const char* name) {
+#ifndef BB_PT_PUBLIC
+        const auto id = ImHashStr(name, 0, settings_window->GetID("Settings tabs"));
+        Frame(id, settings_window);
+        const auto contents = Frame();
+        const auto prefix = std::string(settings_window->Name) + "/" + name + "_";
+        const auto& windows = ImGui::GetCurrentContext()->Windows;
+        const auto child = std::find_if(windows.begin(), windows.end(), [&](ImGuiWindow* w) {
+            return w->Active && std::string(w->Name).starts_with(prefix);
+        });
+        assert(child != windows.end());
+        window = *child;
+        return contents;
+#else
+        (void)name;
+        return Frame();
+#endif
+    };
+    tab("Graphics");
     // Credits should be readable without enabling PT or a particular upscaler.
     const auto credits_id = window->GetID("Credits and licenses");
     Frame(credits_id, window);
@@ -92,13 +114,14 @@ int main() {
     s.rt_shadows = true;
     const int scale = s.preset;
     const int upscaler = s.upscaler;
-    const auto choose_combo = [&](const char* label, const char* name) {
+    const auto choose_combo = [&](const char* label, const char* name, int index = -1) {
         Frame(window->GetID(label), window);
         Frame();
         auto& stack = ImGui::GetCurrentContext()->OpenPopupStack;
         assert(!stack.empty() && stack.back().Window);
         auto* choices = stack.back().Window;
-        Frame(choices->GetID(name), choices);
+        const auto id = index < 0 ? choices->GetID(name) : ImHashStr(name, 0, choices->GetID(index));
+        Frame(id, choices);
         return Frame();
     };
     const auto choose_quality = [&](const char* name) { return choose_combo("PT Quality", name); };
@@ -122,14 +145,23 @@ int main() {
     constexpr const char* eye = "Eye adaptation##pt";
     constexpr const char* local_exposure = "Depth-aware local exposure";
     constexpr const char* glare = "Glare##pt";
-    const auto check_moved_controls = [](const std::string& frame, bool visible) {
-        for (const char* label : {"Disable player light", "RT foliage", "Light through leaves",
-                                  "Solid leaves for bounced light", "Eye adaptation",
-                                  "Exposure compensation", "Shadow recovery", "Highlight transition",
-                                  "Depth-aware local exposure", "Local exposure strength",
-                                  "Brightens up to", "Dims down to", "Glare", "Keep game's own fog"}) {
+    const auto check_exposure_controls = [](const std::string& frame, bool visible) {
+        for (const char* label : {"Eye adaptation", "Exposure compensation", "Shadow recovery",
+                                  "Highlight transition", "Depth-aware local exposure",
+                                  "Local exposure strength", "Brightens up to", "Dims down to", "Glare"}) {
             assert((frame.find(label) != std::string::npos) == visible);
         }
+    };
+    const auto check_moved_controls = [&](const std::string& frame, bool visible) {
+        for (const char* label : {"Disable player light", "RT foliage", "Light through leaves",
+                                  "Solid leaves for bounced light", "Keep game's own fog"}) {
+            assert((frame.find(label) != std::string::npos) == visible);
+        }
+#ifdef BB_PT_PUBLIC
+        check_exposure_controls(frame, visible);
+#else
+        check_exposure_controls(frame, false);
+#endif
         assert(frame.find("Exposure meter") == std::string::npos);
         assert(frame.find("Compare classic exposure") == std::string::npos);
     };
@@ -138,6 +170,7 @@ int main() {
         activate(label);
         assert(ImGui::GetCurrentContext()->OpenPopupStack.empty());
     };
+    tab("Path tracing");
     text = choose_quality("Low");
     assert(s.rt_quality == BbSettings::PtQuality::Low && !s.rt_fog);
     // The preference is available with FSR and independent of the PT sampling preset.
@@ -169,6 +202,7 @@ int main() {
     assert(dof != std::end(BbSettings::Effects));
     auto& dof_saved = s.effects[dof - std::begin(BbSettings::Effects)];
     assert(text.find("Sharp UI") != std::string::npos);
+    text = tab("Graphics");
     assert(text.find("Ray Reconstruction uses live resolution.") != std::string::npos);
     assert(text.find("[ ] Depth of field (DoF)") != std::string::npos);
     assert(text.find("Apply and restart") != std::string::npos);
@@ -181,7 +215,9 @@ int main() {
     s.live_resolution = -1;
     text = Frame();
     assert(text.find("Apply and restart") == std::string::npos);
-    text = choose_combo("Denoiser", "Built-in");
+    tab("Path tracing");
+    choose_combo("Denoiser", "Built-in");
+    text = tab("Graphics");
     assert(text.find("Ray Reconstruction uses live resolution.") == std::string::npos);
     assert(text.find("[x] Depth of field (DoF)") != std::string::npos);
     assert(text.find("Apply and restart") != std::string::npos);
@@ -192,9 +228,10 @@ int main() {
     assert(!dof_saved);
     activate(dof_label);
     assert(dof_saved);
+    tab("Path tracing");
     choose_combo("Denoiser", "DLSS Ray Reconstruction");
     BbOverlay::TogglePathTracing();
-    text = Frame();
+    text = tab("Graphics");
     assert(text.find("Ray Reconstruction uses live resolution.") == std::string::npos);
     assert(text.find("[x] Depth of field (DoF)") != std::string::npos);
     assert(text.find("Apply and restart") != std::string::npos);
@@ -202,6 +239,7 @@ int main() {
     BbOverlay::TogglePathTracing();
     assert(Frame().find("Apply and restart") == std::string::npos);
     s.startup_rr_priority = false;
+    tab("Path tracing");
 
     s.rt_rr_problem = "Ray Reconstruction could not run for this frame.";
     s.rt_active_denoiser = ActiveDenoiser::Unfiltered;
@@ -247,17 +285,18 @@ int main() {
     assert(ssao != std::end(BbSettings::Effects));
     auto& ssao_saved = s.effects[ssao - std::begin(BbSettings::Effects)];
     assert(ssao_saved);
-    text = Frame();
+    text = tab("Graphics");
     assert(text.find("[ ] Ambient occlusion (SSAO)") != std::string::npos);
     assert(text.find("Path tracing replaces the game's ambient occlusion.") != std::string::npos);
     activate(ssao_label);
     assert(ssao_saved);
     // A pending first restart must not hide the stock effect or report stale renderer state.
     s.startup_rt_shadows = false;
-    text = Frame();
+    text = tab("Path tracing");
     assert(text.find("Restart the game to enable path tracing.") != std::string::npos);
     assert(text.find("Denoiser inactive") != std::string::npos);
     assert(text.find("Active denoiser:") == std::string::npos);
+    text = tab("Graphics");
     assert(text.find("Path tracing replaces the game's ambient occlusion.") == std::string::npos);
     assert(text.find("[x] Ambient occlusion (SSAO)") != std::string::npos);
     activate(ssao_label);
@@ -265,7 +304,7 @@ int main() {
     activate(ssao_label);
     assert(ssao_saved);
     s.startup_rt_shadows = true;
-    text = Frame();
+    text = tab("Path tracing");
 
     assert(!s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 2);
     check_sample_controls(text, false);
@@ -283,6 +322,12 @@ int main() {
     Frame(window->GetID("World Editor"), window);
     const auto editor = Frame();
     assert(editor.find("Mesh marks") != std::string::npos);
+    constexpr const char* highlight = "Highlight the picked mesh##pt";
+    assert(!s.rt_pick_tint);
+    activate(highlight);
+    assert(s.rt_pick_tint);
+    activate(highlight);
+    assert(!s.rt_pick_tint);
     assert(editor.find("Show hidden meshes") != std::string::npos);
     assert(editor.find("The game's sprites and overlays") != std::string::npos);
     assert(!s.rt_show_hidden_meshes);
@@ -323,7 +368,63 @@ int main() {
     assert(s.rt_debug_stable_reflections);
     assert(editor.find("The game's own fog") != std::string::npos);
     assert(editor.find("Far haze density") != std::string::npos);
-    Frame(window->GetID("World Editor"), window);
+    // Switching away from the editor must restore an unfinished sun mark.
+    BbOverlay::sun_marking = true;
+    text = tab("Post-processing");
+    assert(!BbOverlay::sun_marking && s.rt_sun_action == 7);
+    assert(text.find("Sharpening (RCAS)") != std::string::npos);
+    assert(text.find("After tone mapping") != std::string::npos);
+    assert(!s.post.sharpness);
+    assert(text.find("World Editor") == std::string::npos);
+    assert(text.find("PT Quality") == std::string::npos);
+    assert(text.find("Upscaler") == std::string::npos);
+    check_exposure_controls(text, true);
+    assert(s.post.style == 0);
+    check_disabled_combo("Tone response");
+    constexpr const char* contrast = "Stronger Realism contrast (debug)";
+    assert(Frame().find(contrast) == std::string::npos && !s.post.strong_realism);
+    text = choose_combo("Style", "Realism", 1);
+    assert(text.find(contrast) != std::string::npos);
+    activate(contrast);
+    assert(s.post.strong_realism && s.post.strength[1] == 100);
+    assert(choose_combo("Tone response", "Neutral", 2).find(contrast) == std::string::npos);
+    choose_combo("Tone response", "Preset", 0);
+    activate(contrast);
+    assert(!s.post.strong_realism);
+    assert(choose_combo("Style", "Gothic", 2).find(contrast) == std::string::npos);
+    assert(s.post.style == 2);
+    choose_combo("Tone response", "Filmic", 3);
+    assert(s.post.tone == 3);
+    assert(Frame().find("Filmic overrides each style") != std::string::npos);
+    assert(!s.post.split && Frame().find("No color grade on the last frame.") != std::string::npos);
+    s.post.graded = true;
+    activate("Split grade (debug)");
+    assert(s.post.split && Frame().find("Original left, style right") != std::string::npos);
+    activate("Split grade (debug)");
+    assert(!s.post.split && Frame().find("Color grade active") != std::string::npos);
+    activate("Hold for Original");
+    assert(s.post.compare);
+    Frame();
+    assert(!s.post.compare);
+    activate("Hold for Original");
+    tab("Graphics");
+    assert(!s.post.compare);
+    tab("Post-processing");
+    activate("Hold for Original");
+    assert(s.post.compare);
+    io.AddFocusEvent(false);
+    Frame();
+    assert(!s.post.compare);
+    io.AddFocusEvent(true);
+    Frame();
+    activate("Hold for Original");
+    assert(s.post.compare);
+    BbOverlay::SetOpen(false);
+    assert(!s.post.compare);
+    BbOverlay::SetOpen(true);
+    text = tab("Path tracing");
+    assert(text.find("Sharpening (RCAS)") == std::string::npos);
+    activate("World Editor");
 #endif
     text = choose_quality("Custom");
     check_sample_controls(text, true);
@@ -392,6 +493,7 @@ int main() {
     activate(fill_lights);
     activate(leaf_light);
     activate(solid_leaves);
+    tab("Post-processing");
     activate(local_exposure);
     assert(s.rt_player_light_off && s.rt_fill_lights_off);
     assert(!s.rt_leaf_light && !s.rt_foliage_solid && !s.rt_eye_local);
@@ -399,6 +501,7 @@ int main() {
     assert(s.rt_glare && !s.rt_gi_eye);
     activate(eye);
     activate(local_exposure);
+    tab("Path tracing");
     activate(foliage);
     activate(leaf_light);
     activate(solid_leaves);
@@ -435,6 +538,7 @@ int main() {
     text = Frame();
     assert(text.find("Denoiser inactive") != std::string::npos);
     assert(text.find("Active denoiser:") == std::string::npos);
+    text = tab("Graphics");
     assert(text.find("Path tracing replaces the game's ambient occlusion.") == std::string::npos);
     assert(text.find("[x] Ambient occlusion (SSAO)") != std::string::npos);
     assert(ssao_saved);
@@ -442,9 +546,16 @@ int main() {
     assert(!ssao_saved);
     activate(ssao_label);
     assert(ssao_saved);
+    tab("Post-processing");
+    for (const char* label : {eye, local_exposure, glare}) {
+        activate(label);
+    }
+#ifndef BB_PT_PUBLIC
+    check_disabled_combo("Style");
+#endif
+    tab("Path tracing");
     check_disabled_combo("Denoiser");
-    for (const char* label : {player_light, fill_lights, foliage, leaf_light, solid_leaves,
-                              eye, local_exposure, glare, keep_game_fog}) {
+    for (const char* label : {player_light, fill_lights, foliage, leaf_light, solid_leaves, keep_game_fog}) {
         activate(label);
     }
     assert(s.rt_player_light_off && s.rt_fill_lights_off);
@@ -460,6 +571,7 @@ int main() {
     activate("Path tracing (RT)");
     assert(!s.rt_path && !s.rt_shadows);
     std::puts("PT overlay presets, editor visibility, Custom settings and lighting switch PASS");
+    tab("Graphics");
     const ImGuiID settings = window->GetID("FSR 4.1 Settings##FSR41SettingsButton");
     const ImGuiID cache = window->GetID("Motion-vector cache (experimental)");
     auto& g = *ImGui::GetCurrentContext();
@@ -555,7 +667,7 @@ int main() {
     assert(BbSettings::FsrSettingsNeedRestart());
     text = Frame();
     assert(text.find("Apply and restart") != std::string::npos);
-    Frame(window->GetID("Apply and restart"), window);
+    Frame(settings_window->GetID("Apply and restart"), settings_window);
     assert(restarts == 1);
     BbSettings::Load();
     assert(s.object_motion_cache && s.upscaler == BbSettings::UpscalerFsr412);

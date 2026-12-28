@@ -343,6 +343,7 @@ void SetOpen(bool value) {
     }
 #ifndef BB_PT_PUBLIC
     BbMeshHighlight::Get().menu_open = value;
+    if (!value) BbSettings::Get().post.compare = false;
 #endif
     ImGui::GetIO().MouseDrawCursor = value;
     if (!value && dirty) {
@@ -1134,6 +1135,33 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
 #endif
 }
 
+void ExposureControls(BbSettings::Values& s) {
+    ImGui::SeparatorText("Exposure");
+    Checkbox("Eye adaptation##pt", s.rt_gi_eye);
+    Hint("Automatic exposure brightens dark views and dims bright ones as you look around.");
+    ImGui::BeginDisabled(!s.rt_gi_eye);
+    Slider("Exposure compensation##pt", s.rt_eye_bias, -3.0f, 3.0f, "%+.2f stops");
+    Hint("Raises or lowers the target brightness within the exposure limits below.");
+    Slider("Shadow recovery##pt", s.rt_eye_recovery, 0.0f, 1.0f);
+    Hint("Lifts the deepest shadows in dim scenes while preserving highlights.");
+    Slider("Highlight transition##pt", s.rt_eye_knee, 0.0f, 1.0f, "%.2f stops");
+    Hint("Sets how gradually bright areas are protected as exposure increases.");
+    Checkbox("Depth-aware local exposure", s.rt_eye_local);
+    Hint("Lifts dark areas at different distances separately, within the upper gain limit.");
+    ImGui::BeginDisabled(!s.rt_eye_local);
+    Slider("Local exposure strength", s.rt_eye_local_strength, 0.0f, 2.5f, "%.2f",
+           ImGuiSliderFlags_AlwaysClamp);
+    Hint("Sets the strength of local exposure. At 1 it uses the standard strength.");
+    ImGui::EndDisabled();
+    Slider("Brightens up to##pt", s.rt_gi_eye_max, 1.0f, 16.0f);
+    Hint("Limits how much exposure can brighten the image. Set to 1 to prevent brightening.");
+    Slider("Dims down to##pt", s.rt_gi_eye_min, 0.25f, 1.0f);
+    Hint("Limits how much exposure can dim the image. Set to 1 to prevent dimming.");
+    ImGui::EndDisabled();
+    Checkbox("Glare##pt", s.rt_glare);
+    Hint("Adds a soft glow around bright parts of the picture, such as a sunlit doorway.");
+}
+
 // Presets tune sampling and fog work. The map's light, material and fog values stay intact.
 void PtQualityControls(BbSettings::Values& s) {
     using BbSettings::PtQuality;
@@ -1211,30 +1239,9 @@ void PtQualityControls(BbSettings::Values& s) {
          "shade under trees.");
     ImGui::EndDisabled();
 
-    ImGui::SeparatorText("Exposure");
-    Checkbox("Eye adaptation##pt", s.rt_gi_eye);
-    Hint("Automatic exposure brightens dark views and dims bright ones as you look around.");
-    ImGui::BeginDisabled(!s.rt_gi_eye);
-    Slider("Exposure compensation##pt", s.rt_eye_bias, -3.0f, 3.0f, "%+.2f stops");
-    Hint("Raises or lowers the target brightness within the exposure limits below.");
-    Slider("Shadow recovery##pt", s.rt_eye_recovery, 0.0f, 1.0f);
-    Hint("Lifts the deepest shadows in dim scenes while preserving highlights.");
-    Slider("Highlight transition##pt", s.rt_eye_knee, 0.0f, 1.0f, "%.2f stops");
-    Hint("Sets how gradually bright areas are protected as exposure increases.");
-    Checkbox("Depth-aware local exposure", s.rt_eye_local);
-    Hint("Lifts dark areas at different distances separately, within the upper gain limit.");
-    ImGui::BeginDisabled(!s.rt_eye_local);
-    Slider("Local exposure strength", s.rt_eye_local_strength, 0.0f, 2.5f, "%.2f",
-           ImGuiSliderFlags_AlwaysClamp);
-    Hint("Sets the strength of local exposure. At 1 it uses the standard strength.");
-    ImGui::EndDisabled();
-    Slider("Brightens up to##pt", s.rt_gi_eye_max, 1.0f, 16.0f);
-    Hint("Limits how much exposure can brighten the image. Set to 1 to prevent brightening.");
-    Slider("Dims down to##pt", s.rt_gi_eye_min, 0.25f, 1.0f);
-    Hint("Limits how much exposure can dim the image. Set to 1 to prevent dimming.");
-    ImGui::EndDisabled();
-    Checkbox("Glare##pt", s.rt_glare);
-    Hint("Adds a soft glow around bright parts of the picture, such as a sunlit doorway.");
+#ifdef BB_PT_PUBLIC
+    ExposureControls(s);
+#endif
 
     ImGui::BeginDisabled(!s.rt_reflect);
     ImGui::SeparatorText("Reflections");
@@ -1289,26 +1296,15 @@ void PtQualityControls(BbSettings::Values& s) {
     ImGui::EndDisabled();
 }
 
-void Menu() {
-    auto& s = BbSettings::Get();
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 40.0f * base_scale,
-                                   viewport->WorkPos.y + 40.0f * base_scale),
-                            ImGuiCond_Appearing);
-    ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 0.0f), ImGuiCond_Appearing);
-    // A menu taller than the screen would leave its last row (Close) off screen: the window
-    // stays within the screen (below its 40 px offset) and scrolls instead.
-    ImGui::SetNextWindowSizeConstraints(
-        ImVec2(0.0f, 0.0f),
-        ImVec2(FLT_MAX, std::max(viewport->WorkSize.y - 60.0f * base_scale, 200.0f * base_scale)));
-    bool keep_open = true;
-    static const std::string title = "Bloodborne - Settings (" + MenuOpeners() + ")###settings";
-    if (!ImGui::Begin(title.c_str(), &keep_open, ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-    ImGui::Text("%s", FpsText().c_str());
+void SharpeningControls(BbSettings::Values& s) {
+    Checkbox("Sharpening (RCAS)", s.sharpen);
+    ImGui::BeginDisabled(!s.sharpen);
+    Slider("Sharpness", s.sharpness, 0.0f, 2.0f);
+    Hint("Up to 1 uses the upscaler sharpening pass (RCAS). Values above 1 add another RCAS pass. Ctrl+click the slider to enter an exact value.");
+    ImGui::EndDisabled();
+}
 
+void UpscalingControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Temporal upscaling");
     static const char* upscalers[] = {"Off", "FSR 3.1", "FSR 4 (INT8)", "FSR 4.1.1 (experimental)",
                                      "TAA (native anti-aliasing)", "DLSS (NVIDIA RTX)", "FSR 4.1.2 (experimental)"};
@@ -1482,11 +1478,9 @@ void Menu() {
     } else {
         Hint("Native AA uses the upscaler for anti-aliasing. Other presets reduce scene resolution relative to the output. The HUD is drawn at output resolution. Preset changes apply on the next frame in a live session.");
     }
-    Checkbox("Sharpening (RCAS)", s.sharpen);
-    ImGui::BeginDisabled(!s.sharpen);
-    Slider("Sharpness", s.sharpness, 0.0f, 2.0f);
-    Hint("Up to 1 uses the upscaler sharpening pass (RCAS). Values above 1 add another RCAS pass. Ctrl+click the slider to enter an exact value.");
-    ImGui::EndDisabled();
+#ifdef BB_PT_PUBLIC
+    SharpeningControls(s);
+#endif
     Checkbox("Subpixel jitter", s.jitter);
     Hint("The camera shifts by a fraction of a pixel each frame so the upscaler can recover detail across multiple frames. Without jitter, it only smooths using frame history.");
 
@@ -1533,6 +1527,25 @@ void Menu() {
     Hint("Red/green: horizontal/vertical motion magnitude (8 render pixels per frame = full brightness). Blue: current-frame object-target coverage; depth validity is checked separately. White in the legacy view indicates a rejected object vector.");
     ImGui::EndDisabled(); // upscaler off
 
+}
+
+bool PathTracingRequested(const BbSettings::Values& s) {
+    return s.rt_supported && s.rt_path && !s.rt_bounce_problem;
+}
+
+bool PathTracingActive(const BbSettings::Values& s) {
+    return PathTracingRequested(s) && s.startup_rt_shadows;
+}
+
+#ifndef BB_PT_PUBLIC
+void CancelSunMark(BbSettings::Values& s) {
+    if (!sun_marking) return;
+    s.rt_sun_action = 7;
+    sun_marking = false;
+}
+#endif
+
+void PathTracingControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Path tracing");
     const char* rt_problem = s.rt_problem.load();
     const char* bounce_problem = s.rt_bounce_problem;
@@ -1551,12 +1564,10 @@ void Menu() {
     } else if (s.rt_path && !rt_started) {
         ImGui::TextDisabled("Restart the game to enable path tracing.");
     }
-    const bool pt_requested = s.rt_supported && s.rt_path && !bounce_problem;
-    const bool pt_active = pt_requested && rt_started;
     // Allow these preferences to be set before the first path tracing restart.
-    ImGui::BeginDisabled(!pt_requested);
+    ImGui::BeginDisabled(!PathTracingRequested(s));
     ImGui::Indent();
-    PtDenoiserControl(s, pt_active);
+    PtDenoiserControl(s, PathTracingActive(s));
     if (BbSettings::RrPriority()) {
         ImGui::TextWrapped("Ray Reconstruction turns on live resolution and turns off Sharp UI "
                            "and depth of field at startup.");
@@ -2555,8 +2566,8 @@ void Menu() {
                      "whatever lies behind. The nearest mesh on the ray: cut-outs count as "
                      "solid, so a lantern's cage is picked through its holes. Effect textures "
                      "only: right-clicks move the texture probe (The game's sprites and overlays, "
-                     "below) and keep the picked mesh. The picked mesh's box is outlined in "
-                     "the scene while the menu is open.");
+                     "below) and keep the picked mesh. Turn on Highlight the picked mesh to "
+                     "show its outline while the menu is open.");
             }
             const int entry = s.rt_probe_entry;
             const int mark_stamp = s.rt_probe_entry_values_stamp;
@@ -2837,8 +2848,8 @@ void Menu() {
                 LogToggle("Highlight the picked mesh", tint);
                 s.rt_pick_tint = tint; // not saved
             }
-            Hint("The blue tint and outline over the picked mesh. Off: a clean picture, for a "
-                 "screenshot with the menu open; the mesh stays picked. Not saved.");
+            Hint("Shows a blue tint and outline without changing the selection. "
+                 "Starts off each time you launch the game.");
         }
 
         ImGui::SeparatorText("Volumetric fog");
@@ -3853,12 +3864,13 @@ void Menu() {
              "same for its baked reflections. Measure: every 120 frames, logs the baked light at "
              "the right-clicked point and the sun pass's lights. Not saved.");
         ImGui::Unindent();
-    } else if (sun_marking) {
-        s.rt_sun_action = 7;
-        sun_marking = false;
+    } else {
+        CancelSunMark(s);
     }
 #endif
+}
 
+void DisplayControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Frame generation");
     static const char* frame_gens[] = {"Off", "FSR 3.1 (any GPU)", "DLSS (NVIDIA RTX 40/50)",
         "AMD ML-FG 4.0.1 (RX 9000, 2x SDR, experimental)",
@@ -4009,7 +4021,7 @@ void Menu() {
     Store(s.fov, fov, ImGui::SliderInt("Field of view", &fov, BbSettings::FovMin, BbSettings::FovMax,
                                        fov == BbSettings::FovDefault ? "%d (game)" : "%d"));
     Hint("Vertical field of view in degrees; the game's camera has 43. Every camera is scaled by the same amount (scripts/fov.py).");
-    bool effects_need_restart = false;
+    const bool pt_active = PathTracingActive(s);
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
         const auto& effect = BbSettings::Effects[e];
         const bool dof = std::strcmp(effect.key, "effect_dof") == 0;
@@ -4026,13 +4038,22 @@ void Menu() {
         } else {
             Checkbox(effect.label, s.effects[e]);
         }
-        // Only the startup DoF patch is overridden. SSAO returns immediately when PT turns off.
-        const bool startup_effect = s.startup_effects[e] && !(dof && s.startup_rr_priority);
-        effects_need_restart |= (s.effects[e] && !rr_overrides) != startup_effect;
     }
     Hint("Effects are applied through game patches at startup (patches/Bloodborne.xml). Motion blur and dynamic shadows can increase GPU load.");
     Hint("Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad / Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from the debug-font mod. Right touchpad: Backspace.");
 
+}
+
+void RestartControls(BbSettings::Values& s) {
+    const bool rr_priority = BbSettings::RrPriority();
+    // Only the startup DoF patch is overridden. SSAO returns immediately when PT turns off.
+    bool effects_need_restart = false;
+    for (int e = 0; e < BbSettings::EffectCount; ++e) {
+        const bool dof = std::strcmp(BbSettings::Effects[e].key, "effect_dof") == 0;
+        const bool enabled = s.effects[e] && !(dof && rr_priority);
+        const bool startup = s.startup_effects[e] && !(dof && s.startup_rr_priority);
+        effects_need_restart |= enabled != startup;
+    }
     const int live_resolution = rr_priority ? 1 : s.live_resolution.load();
     const int startup_live_resolution = s.startup_rr_priority ? 1 : s.startup_live_resolution;
     const bool restart = BbSettings::FsrSettingsNeedRestart() || effects_need_restart ||
@@ -4043,14 +4064,21 @@ void Menu() {
                          s.fps_mode != s.startup_fps_mode || s.frame_cap != s.startup_frame_cap ||
                          BbSettings::ResolutionNeedsRestart();
     if (restart) {
+#ifdef BB_PT_PUBLIC
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
                            "Changes will apply after restarting the game");
+#endif
         if (ImGui::Button("Apply and restart")) {
             BbSettings::Save();
             runtime_restart();
         }
+#ifndef BB_PT_PUBLIC
+        ImGui::SameLine();
+#endif
     }
+}
 
+void OtherControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Other");
     ImGui::TextDisabled("Counter (top right), one switch per line it shows:");
     Checkbox("FPS", s.show_fps);
@@ -4090,7 +4118,170 @@ void Menu() {
         ImGui::TextWrapped("NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA Corporation.");
         ImGui::TextWrapped("See README.md and the licenses folder for full credits.");
     }
+}
+
+#ifndef BB_PT_PUBLIC
+void PostProcessingControls(BbSettings::Values& s, bool& compare) {
+    ImGui::SeparatorText("Color grading");
+    const bool active = PathTracingActive(s);
+    ImGui::BeginDisabled(!PathTracingRequested(s));
+    int style = s.post.style.load();
+    if (ImGui::Combo("Style", &style, BbSettings::PostStyleNames,
+                     IM_ARRAYSIZE(BbSettings::PostStyleNames))) {
+        Store(s.post.style, style, true);
+        std::printf("Menu: style %s, tone %s, strength %d%%\n", BbSettings::PostStyleNames[style],
+                    BbSettings::PostToneNames[s.post.tone.load()], s.post.strength[style].load());
+    }
+    static constexpr const char* descriptions[] = {
+        "Uses the original colors and tone response.",
+        "Balances saturation and keeps shadow detail for a natural look.",
+        "Deepens shadows and mutes colors for a darker look.",
+        "Warms highlights and cools shadows for stronger color separation.",
+        "Cools the scene and preserves warm light around lamps.",
+    };
+    static_assert(IM_ARRAYSIZE(descriptions) == IM_ARRAYSIZE(BbSettings::PostStyleNames));
+    ImGui::TextWrapped("%s", descriptions[style]);
+    ImGui::BeginDisabled(style == 0);
+    int strength = s.post.strength[style].load();
+    if (ImGui::SliderInt("Strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+        Store(s.post.strength[style], strength, true);
+    }
+    ImGui::BeginDisabled(strength == 0);
+    int tone = s.post.tone.load();
+    if (ImGui::Combo("Tone response", &tone, BbSettings::PostToneNames,
+                     IM_ARRAYSIZE(BbSettings::PostToneNames))) {
+        Store(s.post.tone, tone, true);
+        std::printf("Menu: tone response %s\n", BbSettings::PostToneNames[tone]);
+    }
+    Hint("Preset uses each style's contrast and highlight response. Other choices override "
+         "the curve for every style.");
+    if (tone != 0 && style != 0) {
+        ImGui::TextWrapped("%s overrides each style's tone curve. Select Preset to restore it.",
+                           BbSettings::PostToneNames[tone]);
+    }
+    ImGui::BeginDisabled(!active);
+    if (style == 1 && tone == 0) {
+        bool stronger = s.post.strong_realism;
+        if (ImGui::Checkbox("Stronger Realism contrast (debug)", &stronger)) {
+            LogToggle("Stronger Realism contrast", stronger);
+            s.post.strong_realism = stronger;
+        }
+        Hint("Separates light and dark midtones while protecting deep shadows and bright lamps. "
+             "Leaves exposure, color balance and sharpening unchanged. Only for this session.");
+    }
+    ImGui::Button("Hold for Original");
+    compare = ImGui::IsItemActive() && !ImGui::GetIO().AppFocusLost;
+    ImGui::SameLine();
+    bool split = s.post.split;
+    if (ImGui::Checkbox("Split grade (debug)", &split)) {
+        LogToggle("Split grade", split);
+        s.post.split = split;
+    }
+    Hint("Shows Original on the left and the selected style on the right. Both sides use "
+         "the same exposure and sharpening. Only applies during this session.");
+    if (style && strength && active) {
+        if (compare) ImGui::TextDisabled("Showing Original");
+        else if (!s.post.graded) ImGui::TextDisabled("No color grade on the last frame.");
+        else ImGui::TextDisabled("%s", split ? "Original left, style right" : "Color grade active");
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (!active) ImGui::TextDisabled("Color grading needs active path tracing.");
+    ExposureControls(s);
+    ImGui::EndDisabled();
+
+    ImGui::SeparatorText("Sharpening");
+    ImGui::BeginDisabled(s.upscaler == BbSettings::UpscalerOff);
+    SharpeningControls(s);
+    ImGui::BeginDisabled(s.sharpen || !PathTracingRequested(s));
+    int sharpness = s.post.sharpness.load();
+    if (ImGui::SliderInt("After tone mapping", &sharpness, 0, 100, "%d%%",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        Store(s.post.sharpness, sharpness, true);
+    }
+    ImGui::EndDisabled();
+    if (s.sharpen) {
+        ImGui::TextDisabled("Turn off upscaler sharpening to try sharpening after tone mapping.");
+    } else if (sharpness > 0) {
+        ImGui::TextDisabled("%s", s.post.sharpened ? "Active before the HUD."
+                                                   : "Inactive on the last frame.");
+    }
+    Hint("Applies RCAS to the finished path-traced scene before the HUD. Set to 0 to disable.");
+    ImGui::EndDisabled();
+}
+#endif
+
+void Menu() {
+    auto& s = BbSettings::Get();
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 40.0f * base_scale,
+                                   viewport->WorkPos.y + 40.0f * base_scale),
+                            ImGuiCond_Appearing);
+#ifdef BB_PT_PUBLIC
+    ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 0.0f), ImGuiCond_Appearing);
+#else
+    ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 760.0f * base_scale), ImGuiCond_Appearing);
+#endif
+    // A menu taller than the screen would leave its last row (Close) off screen: the window
+    // stays within the screen (below its 40 px offset) and scrolls instead.
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(0.0f, 0.0f),
+        ImVec2(FLT_MAX, std::max(viewport->WorkSize.y - 60.0f * base_scale, 200.0f * base_scale)));
+    bool keep_open = true;
+    static const std::string title = "Bloodborne - Settings (" + MenuOpeners() + ")###settings";
+    if (!ImGui::Begin(title.c_str(), &keep_open, ImGuiWindowFlags_NoCollapse)) {
+#ifndef BB_PT_PUBLIC
+        s.post.compare = false;
+        CancelSunMark(s);
+#endif
+        ImGui::End();
+        if (!keep_open) SetOpen(false);
+        return;
+    }
+    ImGui::Text("%s", FpsText().c_str());
+
+#ifdef BB_PT_PUBLIC
+    UpscalingControls(s);
+    PathTracingControls(s);
+    DisplayControls(s);
+    RestartControls(s);
+    OtherControls(s);
     ImGui::Spacing();
+#else
+    bool path_tab_visible = false;
+    bool compare = false;
+    if (ImGui::BeginTabBar("Settings tabs")) {
+        // Scrolling a long section must leave the tab bar and shared actions in reach.
+        const ImVec2 content_size(0.0f, -ImGui::GetFrameHeightWithSpacing());
+        if (ImGui::BeginTabItem("Graphics")) {
+            if (ImGui::BeginChild("Graphics", content_size)) {
+                UpscalingControls(s);
+                DisplayControls(s);
+                OtherControls(s);
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Path tracing")) {
+            path_tab_visible = ImGui::BeginChild("Path tracing", content_size);
+            if (path_tab_visible) PathTracingControls(s);
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Post-processing")) {
+            if (ImGui::BeginChild("Post-processing", content_size)) {
+                PostProcessingControls(s, compare);
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    if (!path_tab_visible) CancelSunMark(s);
+    s.post.compare = keep_open && compare;
+    RestartControls(s);
+#endif
     if (ImGui::Button("Close")) {
         keep_open = false;
     }
@@ -4113,7 +4304,11 @@ void Menu() {
         quit_armed = false;
     }
     ImGui::SameLine();
+#ifdef BB_PT_PUBLIC
     ImGui::TextDisabled("Changes are saved to bbport.ini as you make them");
+#else
+    ImGui::TextDisabled("Saved automatically");
+#endif
     ImGui::End();
     if (!keep_open) {
         SetOpen(false);
@@ -5157,6 +5352,13 @@ bool HandleEvent(const SDL_Event& event) {
     ImGuiIO& io = ImGui::GetIO();
     const bool is_open = menu_open;
     switch (event.type) {
+#ifndef BB_PT_PUBLIC
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        io.AddFocusEvent(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) BbSettings::Get().post.compare = false;
+        return false;
+#endif
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;

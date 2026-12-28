@@ -4,6 +4,10 @@
 #include "reference_taa_sharpen_direct_comp.h"
 #include "video_core/host_shaders/taa_sharpen_fused_comp.h"
 #include "video_core/host_shaders/taa_sharpen_direct_comp.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/host_shaders/taa_sharpen_post_comp.h"
+#include "video_core/renderer_vulkan/vk_post_sharpen.h"
+#endif
 #include "video_core/renderer_vulkan/vk_common.h"
 #include <algorithm>
 #include <array>
@@ -47,6 +51,12 @@ int main(int argc, char** argv) {
     std::vector<std::array<u32, 2>> sizes{
         {{1, 1}, {17, 11}, {2049, 7}, {1920, 1080}, {2560, 1440}, {3840, 2160}}};
     std::vector<u16> captured;
+#ifndef BB_PT_PUBLIC
+    const bool post_only = argc == 2 && std::strcmp(argv[1], "--post-sharpen") == 0;
+    if (post_only) {
+        sizes = {{1, 1}, {17, 11}, {2049, 7}, {1920, 1080}, {2560, 1440}};
+    } else
+#endif
     if (argc != 1) {
         Require(argc == 4, "Usage: fsr41-fused-output-test [<fp16.raw> <width> <height>]");
         const u32 width = ParseUnsigned(argv[2], 7680, "Invalid capture width");
@@ -214,6 +224,11 @@ int main(int argc, char** argv) {
     };
     auto old_pipeline = make_pipeline(*old_shader), current_pipeline = make_pipeline(*current_shader);
     auto new_pipeline = make_pipeline(*new_shader);
+#ifndef BB_PT_PUBLIC
+    auto post_shader = device.createShaderModuleUnique(
+        {.codeSize = sizeof(TAA_SHARPEN_POST_COMP), .pCode = TAA_SHARPEN_POST_COMP}, nullptr, d).value;
+    auto post_pipeline = make_pipeline(*post_shader);
+#endif
     const auto barrier = [&](vk::CommandBuffer cmd, vk::PipelineStageFlags2 src,
                              vk::AccessFlags2 sa, vk::PipelineStageFlags2 dst,
                              vk::AccessFlags2 da) {
@@ -283,6 +298,91 @@ int main(int argc, char** argv) {
                 .value;
         check(device.bindBufferMemory(*staging, *staging_memory, 0, d));
         void* mapped = device.mapMemory(*staging_memory, 0, bytes * 4, {}, d).value;
+#ifndef BB_PT_PUBLIC
+        // Exercise the same RGBA8 copy, barriers and dispatch used just before the HUD.
+        if (post_only) {
+            const auto begin_commands = [&] {
+                check(cmd.reset({}, d));
+                check(cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}, d));
+                std::array<vk::ImageMemoryBarrier2, 4> transitions{};
+                for (u32 i = 0; i < 4; ++i) {
+                    transitions[i] = {
+                        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                        .srcAccessMask =
+                            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                        .dstAccessMask =
+                            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+                        .oldLayout = vk::ImageLayout::eUndefined,
+                        .newLayout = vk::ImageLayout::eGeneral,
+                        .image = *images[i],
+                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+                }
+                cmd.pipelineBarrier2(
+                    {.imageMemoryBarrierCount = 4, .pImageMemoryBarriers = transitions.data()}, d);
+            };
+            const bool has_edge = w > 1;
+            const u32 edge = w / 2;
+            for (const bool flat : {true, false}) {
+                if (!flat && !has_edge) {
+                    continue;
+                }
+                auto* input = static_cast<u8*>(mapped);
+                for (size_t p = 0; p < pixels; ++p) {
+                    const u8 level = p % w < edge ? 64 : 192;
+                    input[p * 4 + 0] = flat ? 61 : level;
+                    input[p * 4 + 1] = flat ? 112 : level;
+                    input[p * 4 + 2] = flat ? 193 : level;
+                    input[p * 4 + 3] = static_cast<u8>(p * 37 + 23);
+                }
+
+                for (const float strength : {0.f, 0.35f, 1.f}) {
+                    begin_commands();
+                    vk::BufferImageCopy copy{
+                        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                        .imageExtent = {w, h, 1}};
+                    cmd.copyBufferToImage(*staging, *images[2], vk::ImageLayout::eGeneral, copy, d);
+                    Vulkan::RecordPostSharpen(cmd, *post_pipeline, *layout, *images[2], *views[2],
+                                              *images[3], *views[3], {w, h}, strength, d);
+                    copy.bufferOffset = bytes;
+                    cmd.copyImageToBuffer(*images[2], vk::ImageLayout::eGeneral, *staging, copy, d);
+                    barrier(cmd, vk::PipelineStageFlagBits2::eTransfer,
+                            vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eHost,
+                            vk::AccessFlagBits2::eHostRead);
+                    finish();
+
+                    const auto* output = input + bytes;
+                    if (flat || strength == 0.f) {
+                        Require(!std::memcmp(input, output, pixels * 4),
+                                "Post sharpen changed flat or zero-strength RGBA8 input");
+                        continue;
+                    }
+                    for (size_t p = 0; p < pixels; ++p) {
+                        Require(input[p * 4 + 3] == output[p * 4 + 3],
+                                "Post sharpen changed alpha");
+                        const size_t x = p % w;
+                        for (size_t c = 0; c < 3; ++c) {
+                            const u8 value = output[p * 4 + c];
+                            if (x == edge - 1) {
+                                Require(value > 0 && value < 64,
+                                        "Post sharpen should darken the edge");
+                            } else if (x == edge) {
+                                Require(value > 192 && value < 255,
+                                        "Post sharpen should brighten the edge");
+                            } else {
+                                Require(value == input[p * 4 + c],
+                                        "Post sharpen changed RGB away from the edge");
+                            }
+                        }
+                    }
+                }
+            }
+            std::printf("PASS: POST_SHARPEN %ux%u preserves alpha, flat color and zero strength\n",
+                        w, h);
+            device.unmapMemory(*staging_memory, d);
+            continue;
+        }
+#endif
         for (u32 pattern = 0; pattern < (captured.empty() ? 3u : 1u); ++pattern) {
             auto* input = static_cast<u16*>(mapped);
             const std::array<u16, 12> sdr{0,      1,      0x3c00, 0x3bff, 0x3800, 0x3c01,
@@ -424,6 +524,9 @@ int main(int argc, char** argv) {
         device.unmapMemory(*staging_memory, d);
         staging.reset();
     }
+#ifndef BB_PT_PUBLIC
+    if (post_only) return 0;
+#endif
     std::printf("PASS: %u cases, %llu RGBA8 components bit-identical; inputs unchanged\n", cases,
                 static_cast<unsigned long long>(total_components));
 }

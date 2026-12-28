@@ -1669,6 +1669,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         settings.rt_rr_problem = rt_rr_frame_problem;
         settings.rt_active_denoiser = active_denoiser;
+#ifndef BB_PT_PUBLIC
+        settings.post.graded = rt_grade_recorded;
+        rt_grade_recorded = false;
+#endif
         BbPtLog::ReportFrame(rt_cache->Map());
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (gbuffer_frame_extent[0] != 0) {
@@ -2002,8 +2006,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 rt_post_picture = cb_descs[0].first;
             } else if (rt_bounce && rt_post_picture && cb_descs[0].first != rt_post_picture) {
                 const float glare = s.rt_path && s.rt_glare ? RtTuning::Glare : 0.0f;
-                if (eye || glare > 0.0f) {
-                    rt_bounce->ApplyExposure(rt_post_picture, glare);
+                // Snapshot the look once so a live comparison cannot change it mid-pass.
+                const auto grade = BbSettings::SceneGrade(s, rt_path_recorded);
+#ifndef BB_PT_PUBLIC
+                upscaler->SetPostSharpness(BbSettings::PostSharpness(s, rt_path_recorded));
+#endif
+                if (eye || glare > 0.0f || grade.Active()) {
+                    // A valid grade request can still miss the scene target or its storage view.
+                    const bool applied = rt_bounce->ApplyExposure(rt_post_picture, glare, grade);
+#ifndef BB_PT_PUBLIC
+                    rt_grade_recorded |= applied && grade.Active();
+#endif
                 }
                 rt_post_picture = {};
             }
