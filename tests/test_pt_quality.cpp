@@ -88,6 +88,7 @@ int main() {
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
            "prefer RR without claiming it is running");
 #ifndef BB_PT_PUBLIC
+    Expect(!v.rt_stable_reflections, "rough reflection stabilization defaults off");
     Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
                v.rt_active_light_sampling == LightSampling::Standard,
            "RR starts with Probabilistic requested and no active frame");
@@ -95,24 +96,21 @@ int main() {
     SelectPtQuality(High);
     Expect(v.rt_light_sampling == LightSampling::Standard && v.rt_half_bounce,
            "quality preserves explicit Standard and the default half rate");
-    Expect(!v.rt_debug_stable_reflections, "rough reflection stabilization defaults off");
-    v.rt_debug_stable_reflections = true;
-    Expect(!v.rt_debug_local_fog_flow, "smaller fog physics area defaults off");
-    v.rt_debug_local_fog_flow = true;
-    Expect(!v.rt_debug_slow_offscreen_fog_light, "slower offscreen fog lighting defaults off");
-    v.rt_debug_slow_offscreen_fog_light = true;
-    Expect(!v.rt_debug_pair_near_fog_layers, "fewer nearby fog layers defaults off");
-    v.rt_debug_pair_near_fog_layers = true;
-    Expect(!v.rt_debug_parallel_fog_filter, "parallel fog filter defaults off");
-    v.rt_debug_parallel_fog_filter = true;
-    Expect(v.rt_debug_gpu_fog_counters, "GPU-local fog counters default on");
-    v.rt_debug_gpu_fog_counters = false;
-    Expect(!v.rt_debug_manual_static_foliage, "static foliage classification defaults to Automatic");
-    v.rt_debug_manual_static_foliage = true;
     Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
     v.rt_debug_combined_lamp_core = true;
+    Expect(v.rt_debug_marked_glass &&
+               !v.rt_debug_selective_origins,
+           "reflection comparisons default to marked glass and regular origins");
+    v.rt_debug_marked_glass = false;
+    Expect(v.rt_debug_stagger_indices, "staggered mesh index checks default on");
+    v.rt_debug_stagger_indices = false;
+    v.rt_debug_selective_origins = true;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
-    v.rt_light_sampling = LightSampling::RestirGi;
+    SelectLightSampling(LightSampling::Adaptive);
+    RestoreRegularLightSampling();
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic,
+           "ending a temporary override restores the implicit startup preference");
+    SelectLightSampling(LightSampling::RestirGi);
     v.rt_active_light_sampling = LightSampling::R2;
     v.rt_restir_sky_gain = 2.0f;
     const auto indirect_is_neutral = [](const Values& values) {
@@ -144,35 +142,24 @@ int main() {
 #ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
-    Expect(v.rt_debug_stable_reflections, "quality preserves the rough reflection comparison");
-    Expect(v.rt_debug_local_fog_flow, "quality preserves the smaller fog physics comparison");
-    Expect(v.rt_debug_slow_offscreen_fog_light, "quality preserves the offscreen fog comparison");
-    Expect(v.rt_debug_pair_near_fog_layers, "quality preserves the nearby fog layer comparison");
-    Expect(v.rt_debug_parallel_fog_filter, "quality preserves the parallel fog filter comparison");
-    Expect(!v.rt_debug_gpu_fog_counters, "quality preserves the GPU-local fog counters comparison");
-    Expect(v.rt_debug_manual_static_foliage, "quality preserves manual static foliage classification");
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
+    Expect(!v.rt_debug_marked_glass &&
+               v.rt_debug_selective_origins,
+           "quality preserves the reflection and ray origin comparisons");
+    Expect(!v.rt_debug_stagger_indices, "quality preserves the mesh index check comparison");
     Save();
     {
         std::ifstream file(path);
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
-        Expect(ini.find("stable_reflections") == std::string::npos,
-               "rough reflection stabilization is session-only");
-        Expect(ini.find("local_fog_flow") == std::string::npos,
-               "smaller fog physics area is session-only");
-        Expect(ini.find("slow_offscreen_fog_light") == std::string::npos,
-               "slower offscreen fog lighting is session-only");
-        Expect(ini.find("pair_near_fog_layers") == std::string::npos,
-               "fewer nearby fog layers is session-only");
-        Expect(ini.find("parallel_fog_filter") == std::string::npos,
-               "parallel fog filter is session-only");
-        Expect(ini.find("gpu_fog_counters") == std::string::npos,
-               "GPU-local fog counters are session-only");
-        Expect(ini.find("manual_static_foliage") == std::string::npos,
-               "static foliage classification is session-only");
         Expect(ini.find("combined_lamp_core") == std::string::npos,
                "combined lamp shadow checks are session-only");
-        Expect(ini.find("light_sampling") == std::string::npos, "light sampling is session-only");
+        for (const char* key : {"marked_glass", "selective_origins"}) {
+            Expect(ini.find(key) == std::string::npos, "reflection comparisons are session-only");
+        }
+        Expect(ini.find("stagger_indices") == std::string::npos,
+               "staggered mesh index checks are session-only");
+        Expect(ini.find("rt_light_sampling=") == std::string::npos,
+               "temporary sampling does not create an explicit saved choice");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
         for (const char* key : {"rt_debug_indirect_strength", "rt_debug_bounce_brightness",
                                 "rt_debug_bounce_colour", "rt_debug_sky_bounce",
@@ -190,14 +177,11 @@ int main() {
     Expect(v.rt_light_sampling == LightSampling::Standard &&
                v.rt_active_light_sampling == LightSampling::Standard,
            "a new session clears light sampling selection and status");
-    Expect(!v.rt_debug_stable_reflections, "a new session resets rough reflection stabilization");
-    Expect(!v.rt_debug_local_fog_flow, "a new session resets the fog physics area");
-    Expect(!v.rt_debug_slow_offscreen_fog_light, "a new session resets offscreen fog lighting");
-    Expect(!v.rt_debug_pair_near_fog_layers, "a new session resets the nearby fog layer comparison");
-    Expect(!v.rt_debug_parallel_fog_filter, "a new session resets the parallel fog filter");
-    Expect(v.rt_debug_gpu_fog_counters, "a new session enables GPU-local fog counters again");
-    Expect(!v.rt_debug_manual_static_foliage, "a new session restores automatic static foliage");
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
+    Expect(v.rt_debug_marked_glass &&
+               !v.rt_debug_selective_origins,
+           "a new session resets the reflection and ray origin comparisons");
+    Expect(v.rt_debug_stagger_indices, "a new session enables staggered mesh index checks");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif
@@ -442,6 +426,71 @@ int main() {
            "restore foliage-only Custom values while using a named preset");
     Expect(!v.rt_keep_game_fog, "game fog override defaults off");
 
+#ifndef BB_PT_PUBLIC
+    // Static foliage classification is a saved preference for all quality presets.
+    Expect(!v.rt_manual_static_foliage, "static foliage classification defaults to Automatic");
+    for (bool marks_only : {true, false}) {
+        std::ofstream(path) << "rt_manual_static_foliage=" << marks_only << '\n';
+        Load();
+        Check(High, high);
+        Expect(v.rt_manual_static_foliage == marks_only, "load static foliage preference alone");
+        for (PtQuality quality : {Low, Med, High, Custom, Ultra}) {
+            SelectPtQuality(quality);
+            Expect(v.rt_manual_static_foliage == marks_only,
+                   "quality preserves the static foliage preference");
+        }
+        Save();
+        v.rt_manual_static_foliage = !marks_only;
+        Load();
+        Check(Ultra, ultra);
+        Expect(v.rt_manual_static_foliage == marks_only, "restore saved static foliage preference");
+    }
+    v.rt_manual_static_foliage = true;
+    std::ofstream(path) << "rt_debug_manual_static_foliage=1\n";
+    Load();
+    Check(High, high);
+    Expect(!v.rt_manual_static_foliage, "missing preference restores Automatic");
+
+    using enum LightSampling;
+    for (auto mode : {Standard, Probabilistic}) {
+        const bool stabilize = mode == Probabilistic;
+        std::ofstream(path) << "rt_light_sampling="
+                            << (stabilize ? "probabilistic" : "standard") << '\n'
+                            << "rt_stable_reflections=" << stabilize << '\n';
+        Load();
+        Check(High, high);
+        Expect(v.rt_light_sampling == mode && v.rt_active_light_sampling == Standard &&
+                   v.rt_stable_reflections == stabilize,
+               "standalone lighting preferences preserve the default preset");
+        SelectLightSampling(stabilize ? Standard : Probabilistic);
+        SelectLightSampling(mode);
+        SelectPtQuality(Low);
+        Check(Low, low);
+        Expect(v.rt_light_sampling == mode && v.rt_stable_reflections == stabilize,
+               "lighting preferences survive named quality selection");
+        SelectLightSampling(RestirGi);
+        Expect(v.rt_light_sampling == RestirGi, "experimental sampling applies for the session");
+        Expect(RegularLightSampling() == mode, "experimental sampling preserves the regular choice");
+        RestoreRegularLightSampling();
+        Expect(v.rt_light_sampling == mode, "stop experimental sampling without editing the choice");
+        SelectLightSampling(R2);
+        Save();
+        v.rt_active_light_sampling = Probabilistic;
+        v.rt_stable_reflections = !stabilize;
+        Load();
+        Check(Low, low);
+        Expect(v.rt_light_sampling == mode && v.rt_active_light_sampling == Standard &&
+                   v.rt_stable_reflections == stabilize,
+               "restore the last persistent sampling and stabilization choices");
+    }
+    std::ofstream(path) << "rt_light_sampling=restirgi\nrt_debug_stable_reflections=1\n"
+                          "rt_path_denoiser=0\nrt_quality=high\n";
+    Load();
+    Check(High, high);
+    Expect(v.rt_light_sampling == Standard && !v.rt_stable_reflections,
+           "ignore private and retired values and use startup defaults");
+#endif
+
     // Keep each old numeric mode when moving between presets and saving.
     for (int level = 0; level < FogQualityCount; ++level) {
         std::ofstream(path) << "rt_fog_quality=" << level << "\n";
@@ -458,6 +507,67 @@ int main() {
         SelectPtQuality(Custom);
         Expect(v.rt_fog_quality == level, "restore saved Custom fog level");
     }
+
+#ifndef BB_PT_PUBLIC
+    auto check_fog_preferences = [&](int area, bool slow, bool pair, bool parallel) {
+        Expect(v.rt_fog_physics_area == area && v.rt_fog_slow_offscreen == slow &&
+                   v.rt_fog_pair_near_layers == pair && v.rt_fog_parallel_filter == parallel,
+               "global fog preferences");
+    };
+    // Each intermediate integer is valid, and alternating switches stay independent.
+    for (int area = 16; area <= 32; ++area) {
+        const bool slow = (area & 1) != 0;
+        const bool pair = (area & 2) != 0;
+        const bool parallel = (area & 4) != 0;
+        std::ofstream(path) << "rt_fog_physics_area=" << area << '\n'
+                            << "rt_fog_slow_offscreen=" << slow << '\n'
+                            << "rt_fog_pair_near_layers=" << pair << '\n'
+                            << "rt_fog_parallel_filter=" << parallel << '\n';
+        Load();
+        Check(High, high);
+        check_fog_preferences(area, slow, pair, parallel);
+        SelectPtQuality(Low);
+        Check(Low, low);
+        check_fog_preferences(area, slow, pair, parallel);
+        Save();
+        Load();
+        Check(Low, low);
+        check_fog_preferences(area, slow, pair, parallel);
+    }
+    for (int old_area : {4, 15}) {
+        std::ofstream(path) << "rt_fog_physics_area=" << old_area << '\n';
+        Load();
+        check_fog_preferences(16, false, false, false);
+        Save();
+        std::ifstream in(path);
+        const std::string ini{std::istreambuf_iterator<char>(in), {}};
+        Expect(ini.find("rt_fog_physics_area=16\n") != std::string::npos,
+               "save the clamped fog physics area");
+    }
+    std::ofstream(path) << "rt_fog_physics_area=-92233720368547758090\n";
+    Load();
+    check_fog_preferences(16, false, false, false);
+    std::ofstream(path) << "rt_fog_physics_area=92233720368547758090\n";
+    Load();
+    check_fog_preferences(32, false, false, false);
+    std::ofstream(path) << "rt_fog_physics_area=20bad\n";
+    Load();
+    check_fog_preferences(32, false, false, false);
+
+    std::ofstream(path) << "rt_debug_local_fog_flow=1\nrt_debug_slow_offscreen_fog_light=1\n"
+                          "rt_debug_pair_near_fog_layers=1\nrt_debug_parallel_fog_filter=1\n"
+                          "rt_debug_gpu_fog_counters=0\nrt_debug_gpu_scene_light=0\n"
+                          "rt_debug_gpu_reflect_counts=0\n";
+    Load();
+    Check(High, high);
+    check_fog_preferences(32, false, false, false);
+    Save();
+    {
+        std::ifstream in(path);
+        const std::string ini{std::istreambuf_iterator<char>(in), {}};
+        Expect(ini.find("rt_debug_") == std::string::npos, "omit retired fog and counter keys");
+    }
+#endif
 
     // A water toggle must not change fog, even when a named preset is saved in between.
     std::ofstream(path) << "rt_quality=custom\nrt_fog=1\nrt_fog_quality=3\nrt_water=1\n";

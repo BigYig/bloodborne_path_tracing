@@ -63,6 +63,10 @@ const char* RequestedDenoiserName(int choice) {
 // The game menu and the overlay can save on different threads.
 std::mutex pt_mutex;
 std::optional<PtQualityValues> custom_pt;
+#ifndef BB_PT_PUBLIC
+std::optional<LightSampling> saved_light_sampling;
+LightSampling default_light_sampling = LightSampling::Standard;
+#endif
 
 PtQualityValues ReadPtQuality(const Values& v) {
     return {v.rt_bounce_count, v.rt_reflect_rays, v.rt_reflect_bounces,
@@ -105,6 +109,31 @@ const char* Path() {
 float Clamp(float v, float lo, float hi) {
     return std::clamp(v, lo, hi);
 }
+
+#ifndef BB_PT_PUBLIC
+// Read global fog preferences before checking for legacy quality settings.
+bool ReadFogPreferences(Values& v, std::string_view key, const std::string& value) {
+    if (key == "rt_fog_physics_area") {
+        char* end = nullptr;
+        // strtoll saturates on overflow, so even extreme values clamp before narrowing.
+        const long long number = std::strtoll(value.c_str(), &end, 10);
+        if (end != value.c_str() && *end == '\0') {
+            v.rt_fog_physics_area = int(std::clamp<long long>(number, FogPhysicsMin, FogPhysicsMax));
+        }
+        return true;
+    }
+    if (key == "rt_fog_slow_offscreen") {
+        v.rt_fog_slow_offscreen = std::strtoll(value.c_str(), nullptr, 10) != 0;
+    } else if (key == "rt_fog_pair_near_layers") {
+        v.rt_fog_pair_near_layers = std::strtoll(value.c_str(), nullptr, 10) != 0;
+    } else if (key == "rt_fog_parallel_filter") {
+        v.rt_fog_parallel_filter = std::strtoll(value.c_str(), nullptr, 10) != 0;
+    } else {
+        return false;
+    }
+    return true;
+}
+#endif
 
 /// The FPS overlay's readouts: key=0|1 each, in the order the menu lists them.
 struct Readout {
@@ -221,6 +250,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.rt_shadows = i != 0;
     } else if (key == "rt_foliage") {
         v.rt_foliage = i != 0;
+#ifndef BB_PT_PUBLIC
+    } else if (key == "rt_manual_static_foliage") {
+        v.rt_manual_static_foliage = i != 0;
+#endif
     } else if (key == "rt_leaf_light") {
         v.rt_leaf_light = i != 0;
     } else if (key == "rt_foliage_solid") {
@@ -473,6 +506,26 @@ Values& Get() {
     return values;
 }
 
+#ifndef BB_PT_PUBLIC
+void SelectLightSampling(LightSampling mode) {
+    std::scoped_lock lock{pt_mutex};
+    if (mode == LightSampling::Standard || mode == LightSampling::Probabilistic) {
+        saved_light_sampling = mode;
+    }
+    Get().rt_light_sampling = mode;
+}
+
+LightSampling RegularLightSampling() {
+    std::scoped_lock lock{pt_mutex};
+    return saved_light_sampling.value_or(default_light_sampling);
+}
+
+void RestoreRegularLightSampling() {
+    std::scoped_lock lock{pt_mutex};
+    Get().rt_light_sampling = saved_light_sampling.value_or(default_light_sampling);
+}
+#endif
+
 void SelectPtQuality(PtQuality quality) {
     std::scoped_lock lock{pt_mutex};
     auto& v = Get();
@@ -514,23 +567,26 @@ void Load() {
     // Start from the old defaults so partial legacy files retain their original behavior.
     static const Values defaults;
     ApplyPtQuality(v, ReadPtQuality(defaults));
+#ifndef BB_PT_PUBLIC
+    v.rt_fog_physics_area = defaults.rt_fog_physics_area.load();
+    v.rt_fog_slow_offscreen = defaults.rt_fog_slow_offscreen.load();
+    v.rt_fog_pair_near_layers = defaults.rt_fog_pair_near_layers.load();
+    v.rt_fog_parallel_filter = defaults.rt_fog_parallel_filter.load();
+    v.rt_manual_static_foliage = defaults.rt_manual_static_foliage.load();
+#endif
     v.rt_precise_ray_origins = defaults.rt_precise_ray_origins.load();
     v.rt_precise_reflection_origins = defaults.rt_precise_reflection_origins.load();
     v.rt_path_denoiser = defaults.rt_path_denoiser.load();
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
+#ifndef BB_PT_PUBLIC
+    v.rt_active_light_sampling = LightSampling::Standard;
+    v.rt_stable_reflections = defaults.rt_stable_reflections.load();
+#endif
     v.rt_rr_problem = nullptr;
     v.rt_nrd_problem = nullptr;
 #ifndef BB_PT_PUBLIC
-    v.rt_active_light_sampling = LightSampling::Standard;
     v.rt_restir_sky_gain = 1.0f;
-    v.rt_debug_local_fog_flow = false;
-    v.rt_debug_slow_offscreen_fog_light = false;
-    v.rt_debug_pair_near_fog_layers = false;
-    v.rt_debug_parallel_fog_filter = false;
-    v.rt_debug_gpu_fog_counters = true;
-    v.rt_debug_manual_static_foliage = false;
     v.rt_debug_combined_lamp_core = false;
-    v.rt_debug_stable_reflections = false;
     v.rt_debug_marked_glass = defaults.rt_debug_marked_glass.load();
     v.rt_debug_stagger_indices = defaults.rt_debug_stagger_indices.load();
     v.rt_debug_selective_origins = defaults.rt_debug_selective_origins.load();
@@ -559,6 +615,9 @@ void Load() {
     for (auto& strength : v.post.strength) strength = 100;
 #endif
     std::optional<PtQuality> quality;
+#ifndef BB_PT_PUBLIC
+    std::optional<LightSampling> light_sampling;
+#endif
     bool has_rt_settings = false;
     bool has_custom_values = false;
     bool has_fog_quality = false;
@@ -578,10 +637,28 @@ void Load() {
                 quality = ParsePtQuality(value);
                 continue;
             }
+#ifndef BB_PT_PUBLIC
+            if (key == "rt_light_sampling") {
+                if (value == "standard") light_sampling = LightSampling::Standard;
+                if (value == "probabilistic") light_sampling = LightSampling::Probabilistic;
+                continue;
+            }
+            if (key == "rt_stable_reflections") {
+                v.rt_stable_reflections = std::strtoll(value.c_str(), nullptr, 10) != 0;
+                continue;
+            }
+            if (key == "rt_manual_static_foliage") {
+                Set(v, key, value);
+                continue;
+            }
+            if (ReadFogPreferences(v, key, value)) continue;
+            // Session-only switches from older files must not select the Custom preset.
+            if (key.starts_with("rt_debug_")) continue;
+#endif
             // An explicit fog level takes precedence regardless of INI order.
             if (key == "rt_high_res_fog" && has_fog_quality) continue;
             has_fog_quality |= key == "rt_fog_quality";
-            // Files with only ray origin preferences still use the default quality preset.
+            // Independent preferences alone still use the default quality preset.
             has_rt_settings |= key.starts_with("rt_") && key != "rt_precise_ray_origins" &&
                                key != "rt_precise_reflection_origins";
             has_custom_values |= key == "rt_bounce_count" || key == "rt_reflect_rays" ||
@@ -698,9 +775,15 @@ void Load() {
         }
     }
 #ifndef BB_PT_PUBLIC
-    // Base this session's default on the final startup denoiser selection.
-    v.rt_light_sampling = v.rt_path_denoiser == 1 ? LightSampling::Probabilistic
-                                                 : LightSampling::Standard;
+    // Keep the default tied to the final startup denoiser selection.
+    const auto default_sampling = v.rt_path_denoiser == 1 ? LightSampling::Probabilistic
+                                                          : LightSampling::Standard;
+    {
+        std::scoped_lock lock{pt_mutex};
+        saved_light_sampling = light_sampling;
+        default_light_sampling = default_sampling;
+        v.rt_light_sampling = light_sampling.value_or(default_light_sampling);
+    }
 #endif
     // Direct engine launches retain the explicit A/B overrides. Launcher starts refresh
     // their derived environment from this file in run.py, including after an overlay restart.
@@ -1050,6 +1133,16 @@ void Save() {
                  int(saved_pt.rt_extra_indirect), int(saved_pt.rt_extra_rough),
                  saved_pt.rt_fog_quality);
 #ifndef BB_PT_PUBLIC
+    std::fprintf(file, "rt_fog_physics_area=%d\nrt_fog_slow_offscreen=%d\n"
+                       "rt_fog_pair_near_layers=%d\nrt_fog_parallel_filter=%d\n",
+                 v.rt_fog_physics_area.load(), int(v.rt_fog_slow_offscreen.load()),
+                 int(v.rt_fog_pair_near_layers.load()), int(v.rt_fog_parallel_filter.load()));
+    std::fprintf(file, "rt_stable_reflections=%d\n", int(v.rt_stable_reflections.load()));
+    std::fprintf(file, "rt_manual_static_foliage=%d\n", int(v.rt_manual_static_foliage.load()));
+    if (saved_light_sampling) {
+        std::fprintf(file, "rt_light_sampling=%s\n",
+                     *saved_light_sampling == LightSampling::Standard ? "standard" : "probabilistic");
+    }
     std::fprintf(file, "post_sharpness=%d\n", v.post.sharpness.load());
     std::fprintf(file, "post_style=%s\npost_tone=%s\n",
                  PostStyles[v.post.style.load()], PostTones[v.post.tone.load()]);

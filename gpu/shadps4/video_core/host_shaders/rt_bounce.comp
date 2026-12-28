@@ -8805,7 +8805,7 @@ layout(binding = 50, std430) readonly buffer FogParams {
 const float Pi = 3.14159265;
 
 #if defined(FOG_DEVICE_COUNTERS)
-// Keep these fog counters in device memory when available to avoid host-visible atomics.
+// Batch the high-frequency fog statistics on the GPU without touching probe storage.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer FogDeviceCounters {
     uint words[];
 };
@@ -8815,12 +8815,7 @@ uint64_t FogCounterAddress() {
 }
 
 void FogCounterAdd(int word, uint total) {
-    const uint64_t address = FogCounterAddress();
-    if (address != uint64_t(0)) {
-        atomicAdd(FogDeviceCounters(address).words[word], total);
-    } else {
-        atomicAdd(stats[word], total);
-    }
+    atomicAdd(FogDeviceCounters(FogCounterAddress()).words[word], total);
 }
 
 void FogStatsAdd(int word, uint n) {
@@ -8833,12 +8828,7 @@ void FogStatsAdd(int word, uint n) {
 void FogStatsMax(int word, float v) {
     const float top = subgroupMax(v);
     if (subgroupElect() && top > 0.0) {
-        const uint64_t address = FogCounterAddress();
-        if (address != uint64_t(0)) {
-            atomicMax(FogDeviceCounters(address).words[word], floatBitsToUint(top));
-        } else {
-            atomicMax(stats[word], floatBitsToUint(top));
-        }
+        atomicMax(FogDeviceCounters(FogCounterAddress()).words[word], floatBitsToUint(top));
     }
 }
 #else

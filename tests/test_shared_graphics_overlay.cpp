@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include "imgui_internal.h"
 #include "../gpu/shim/bbport_overlay.cpp"
@@ -29,6 +30,9 @@ static std::string Frame(ImGuiID activate = 0, ImGuiWindow* target = nullptr) {
     }
     ImGui::LogToBuffer();
     BbOverlay::Menu();
+#ifndef BB_PT_PUBLIC
+    BbOverlay::FogEdit::Finish();
+#endif
     const std::string text = g.LogBuffer.c_str();
     ImGui::LogFinish();
     ImGui::Render();
@@ -50,11 +54,18 @@ int main() {
                           "live_resolution=0\neffect_dof=1\n"
                           "rt_quality=custom\nrt_bounce_count=1\nrt_reflect_rays=1\n"
                           "rt_fog=0\nrt_fog_quality=2\nrt_extra_indirect=0\nrt_extra_rough=0\n"
-                          "rt_water=1\nrt_keep_game_fog=0\n"
+#ifndef BB_PT_PUBLIC
+                          "rt_fog_physics_area=21\n"
+#endif
+                          "rt_water=1\nrt_keep_game_fog=0\nrt_fog_physics=0\n"
                           "rt_foliage=0\nrt_leaf_light=0\nrt_foliage_solid=0\n";
     BbSettings::Load();
     auto& s = BbSettings::Get();
     assert(!s.rt_pick_tint);
+#ifndef BB_PT_PUBLIC
+    assert(s.rt_fog_physics_area == 21);
+    assert(!s.rt_stable_reflections);
+#endif
     assert(s.rt_path_denoiser == 1);
     s.fsr411_supported = s.fsr4_supported = true;
     for (auto& version : s.fsr41_backend_supported)
@@ -78,10 +89,19 @@ int main() {
     ImGuiWindow* settings_window = ImGui::FindWindowByName("###settings");
     assert(settings_window);
     ImGuiWindow* window = settings_window;
+#ifndef BB_PT_PUBLIC
+    const ImGuiID tab_bar_id = settings_window->GetID("Settings tabs");
+    auto* tab_bar = ImGui::GetCurrentContext()->TabBars.GetByKey(tab_bar_id);
+    assert(tab_bar);
+    constexpr const char* tabs[] = {"Graphics", "Path tracing", "Volumetric fog", "Post-processing",
+                                     "World Editor", "Debug"};
+    assert(tab_bar->Tabs.Size == IM_ARRAYSIZE(tabs));
+    for (int i = 0; i < IM_ARRAYSIZE(tabs); ++i) {
+        assert(tab_bar->Tabs[i].ID == ImHashStr(tabs[i], 0, tab_bar_id));
+    }
     // Exercise the tabs through ImGui's navigation, then target the selected scroll region.
     const auto tab = [&](const char* name) {
-#ifndef BB_PT_PUBLIC
-        const auto id = ImHashStr(name, 0, settings_window->GetID("Settings tabs"));
+        const auto id = ImHashStr(name, 0, tab_bar_id);
         Frame(id, settings_window);
         const auto contents = Frame();
         const auto prefix = std::string(settings_window->Name) + "/" + name + "_";
@@ -92,11 +112,10 @@ int main() {
         assert(child != windows.end());
         window = *child;
         return contents;
-#else
-        (void)name;
-        return Frame();
-#endif
     };
+#else
+    const auto tab = [](const char*) { return Frame(); };
+#endif
     tab("Graphics");
     // Credits should be readable without enabling PT or a particular upscaler.
     const auto credits_id = window->GetID("Credits and licenses");
@@ -129,10 +148,18 @@ int main() {
     constexpr const char* extra_rough = "Extra rough reflection samples##pt";
     constexpr const char* fog_quality = "Fog quality##pt";
     constexpr const char* pt_water = "PT Water##pt";
+#ifndef BB_PT_PUBLIC
+    constexpr const char* stabilize = "Stabilize rough reflections";
+    constexpr const char* light_sampling = "Light sampling";
+    constexpr const char* experimental_sampling = "Experimental light sampling";
+#endif
     const auto check_sample_controls = [](const std::string& frame, bool visible) {
         assert(frame.find("High-resolution fog") == std::string::npos);
         for (const char* label : {"Extra indirect light samples", "Extra rough reflection samples",
-                                  "Fog quality", "PT Water"}) {
+#ifdef BB_PT_PUBLIC
+                                  "Fog quality",
+#endif
+                                  "PT Water"}) {
             assert((frame.find(label) != std::string::npos) == visible);
         }
     };
@@ -140,6 +167,9 @@ int main() {
     constexpr const char* player_light = "Disable player light##pt";
     constexpr const char* fill_lights = "Disable fill lights##pt";
     constexpr const char* foliage = "RT foliage";
+#ifndef BB_PT_PUBLIC
+    constexpr const char* foliage_classification = "Foliage classification";
+#endif
     constexpr const char* leaf_light = "Light through leaves##pt";
     constexpr const char* solid_leaves = "Solid leaves for bounced light##pt";
     constexpr const char* eye = "Eye adaptation##pt";
@@ -154,7 +184,13 @@ int main() {
     };
     const auto check_moved_controls = [&](const std::string& frame, bool visible) {
         for (const char* label : {"Disable player light", "RT foliage", "Light through leaves",
-                                  "Solid leaves for bounced light", "Keep game's own fog"}) {
+                                  "Solid leaves for bounced light",
+#ifdef BB_PT_PUBLIC
+                                  "Keep game's own fog",
+#else
+                                  foliage_classification,
+#endif
+                                  }) {
             assert((frame.find(label) != std::string::npos) == visible);
         }
 #ifdef BB_PT_PUBLIC
@@ -170,6 +206,18 @@ int main() {
         activate(label);
         assert(ImGui::GetCurrentContext()->OpenPopupStack.empty());
     };
+#ifndef BB_PT_PUBLIC
+    const auto choose_experiment = [&](const char* mode) {
+        tab("Debug");
+        choose_combo(experimental_sampling, mode);
+        tab("Path tracing");
+    };
+    const auto sampling_has_skylight = [&] {
+        const auto debug = tab("Debug");
+        tab("Path tracing");
+        return debug.find("ReSTIR skylight") != std::string::npos;
+    };
+#endif
     tab("Path tracing");
     text = choose_quality("Low");
     assert(s.rt_quality == BbSettings::PtQuality::Low && !s.rt_fog);
@@ -182,10 +230,8 @@ int main() {
     assert(text.find("ReSTIR skylight") == std::string::npos);
 #else
     using BbSettings::LightSampling;
-    constexpr const char* light_sampling = "Light sampling";
-    constexpr const char* restir_skylight = "ReSTIR skylight";
     assert(text.find(light_sampling) != std::string::npos);
-    assert(text.find(restir_skylight) == std::string::npos);
+    assert(!sampling_has_skylight());
     // The RR preference is independent of whether the current frame can use it.
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
     assert(s.rt_active_light_sampling == LightSampling::Standard);
@@ -201,7 +247,7 @@ int main() {
     assert(text.find("Choose DLSS as the upscaler") == std::string::npos);
 #ifndef BB_PT_PUBLIC
     assert(text.find("Built-in denoising always uses Standard sampling.") != std::string::npos);
-    check_disabled_combo(light_sampling);
+    assert(text.find("Select DLSS Ray Reconstruction to use Probabilistic") != std::string::npos);
 #endif
     choose_combo("Denoiser", "DLSS Ray Reconstruction");
     assert(s.rt_path_denoiser == 1 && s.rt_quality == BbSettings::PtQuality::Low);
@@ -217,13 +263,30 @@ int main() {
     assert(Frame().find("Active light sampling: Probabilistic") != std::string::npos);
     choose_combo(light_sampling, "Standard");
     assert(s.rt_light_sampling == LightSampling::Standard);
+    s.rt_reflect = false;
+    assert(Frame().find("Enable reflections to use Probabilistic") != std::string::npos);
+    activate(light_sampling);
+    text = Frame();
+    assert(text.find("Probabilistic") != std::string::npos);
+    for (const char* label : {"Adaptive", "R2", "ReSTIR GI", "ReSTIR skylight"}) {
+        assert(text.find(label) == std::string::npos);
+    }
+    auto& sampling_stack = ImGui::GetCurrentContext()->OpenPopupStack;
+    assert(!sampling_stack.empty() && sampling_stack.back().Window);
+    auto* sampling_choices = sampling_stack.back().Window;
+    Frame(sampling_choices->GetID("Probabilistic"), sampling_choices);
+    assert(s.rt_light_sampling == LightSampling::Standard && !sampling_stack.empty());
+    Frame(sampling_choices->GetID("Standard"), sampling_choices);
+    assert(sampling_stack.empty());
+    s.rt_reflect = true;
     choose_combo(light_sampling, "Probabilistic");
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
-    text = choose_combo(light_sampling, "R2");
+    choose_experiment("R2");
     assert(s.rt_light_sampling == LightSampling::R2 && s.rt_path_denoiser == 1);
     s.rt_active_light_sampling = LightSampling::R2;
     assert(Frame().find("Active light sampling: R2") != std::string::npos);
-    text = choose_combo(light_sampling, "Adaptive");
+    choose_experiment("Adaptive");
+    text = Frame();
     assert(text.find("Active light sampling: R2") != std::string::npos);
     assert(text.find("warming up or unavailable") != std::string::npos);
     s.rt_active_light_sampling = LightSampling::Adaptive;
@@ -231,14 +294,18 @@ int main() {
     assert(text.find("Active light sampling: Adaptive") != std::string::npos);
     assert(s.rt_light_sampling == LightSampling::Adaptive && s.rt_path_denoiser == 1);
     assert(s.rt_quality == BbSettings::PtQuality::Low && s.upscaler == BbSettings::UpscalerDlss);
-    assert(text.find(restir_skylight) == std::string::npos);
-    text = choose_combo(light_sampling, "ReSTIR GI");
+    assert(!sampling_has_skylight());
+    choose_experiment("ReSTIR GI");
+    text = Frame();
     assert(s.rt_light_sampling == LightSampling::RestirGi && s.rt_path_denoiser == 1);
-    assert(text.find(restir_skylight) != std::string::npos);
+    assert(sampling_has_skylight());
     assert(text.find("Active light sampling: Adaptive") != std::string::npos);
     assert(text.find("warming up or unavailable") != std::string::npos);
     s.rt_active_light_sampling = LightSampling::RestirGi;
     assert(Frame().find("Active light sampling: ReSTIR GI") != std::string::npos);
+    choose_experiment("Use Path tracing choice");
+    assert(s.rt_light_sampling == LightSampling::Probabilistic);
+    choose_experiment("ReSTIR GI");
 #endif
     constexpr const char* dof_label = "Depth of field (DoF)";
     constexpr const char* live_label = "Live resolution changes";
@@ -269,10 +336,9 @@ int main() {
 #endif
     text = choose_combo("Denoiser", "Built-in");
 #ifndef BB_PT_PUBLIC
-    check_disabled_combo(light_sampling);
     assert(s.rt_light_sampling == LightSampling::RestirGi);
     assert(s.rt_restir_sky_gain == test_restir_sky_gain);
-    assert(text.find(restir_skylight) == std::string::npos);
+    assert(!sampling_has_skylight());
     assert(text.find("Built-in denoising always uses Standard sampling.") != std::string::npos);
 #endif
     text = tab("Graphics");
@@ -289,11 +355,12 @@ int main() {
     tab("Path tracing");
     text = choose_combo("Denoiser", "DLSS Ray Reconstruction");
 #ifndef BB_PT_PUBLIC
-    assert(text.find(restir_skylight) != std::string::npos);
+    assert(sampling_has_skylight());
     assert(s.rt_restir_sky_gain == test_restir_sky_gain);
     s.rt_restir_sky_gain = 1.0f;
-    text = choose_combo(light_sampling, "Adaptive");
-    assert(text.find(restir_skylight) == std::string::npos);
+    choose_experiment("Adaptive");
+    text = Frame();
+    assert(!sampling_has_skylight());
 #endif
     BbOverlay::TogglePathTracing();
     text = tab("Graphics");
@@ -313,7 +380,6 @@ int main() {
     assert(text.find("Ray Reconstruction could not run for this frame.") != std::string::npos);
     assert(text.find("Active denoiser:") == std::string::npos);
 #ifndef BB_PT_PUBLIC
-    assert(text.find("Light sampling inactive") != std::string::npos);
     assert(text.find("Active light sampling:") == std::string::npos);
 #endif
     s.upscaler = upscaler;
@@ -338,9 +404,10 @@ int main() {
     assert(text.find("warming up or unavailable") != std::string::npos);
     s.rt_active_light_sampling = LightSampling::Adaptive;
     assert(Frame().find("Active light sampling: Adaptive") != std::string::npos);
-    text = choose_combo(light_sampling, "ReSTIR GI");
+    choose_experiment("ReSTIR GI");
+    text = Frame();
     assert(s.rt_light_sampling == LightSampling::RestirGi && s.rt_path_denoiser == 2);
-    assert(text.find(restir_skylight) != std::string::npos);
+    assert(sampling_has_skylight());
     s.rt_active_light_sampling = LightSampling::RestirGi;
     assert(Frame().find("Active light sampling: ReSTIR GI") != std::string::npos);
     // A request alone must never claim that specular filtering ran.
@@ -356,13 +423,13 @@ int main() {
     text = Frame();
     assert(text.find("Active denoiser: NVIDIA NRD-SH (diffuse + reflections)") != std::string::npos);
     assert(text.find("NRD reflections inactive") == std::string::npos);
-    choose_combo(light_sampling, "R2");
+    choose_experiment("R2");
     assert(s.rt_light_sampling == LightSampling::R2 && s.rt_debug_nrd_reflections &&
            s.rt_path_denoiser == 2 && s.upscaler == upscaler);
     activate(nrd_reflections);
     s.rt_nrd_reflections_active = false;
     assert(s.rt_light_sampling == LightSampling::R2 && !s.rt_debug_nrd_narrow && !s.rt_debug_nrd_detail);
-    choose_combo(light_sampling, "Adaptive");
+    choose_experiment("Adaptive");
     assert(!s.rt_debug_nrd_reflections);
     constexpr const char* nrd_filter = "Narrow NRD prepass (debug)";
     assert(text.find(nrd_filter) != std::string::npos && !s.rt_debug_nrd_narrow);
@@ -426,6 +493,10 @@ int main() {
     assert(text.find("Show hidden meshes") == std::string::npos);
     assert(text.find("The game's sprites and overlays") == std::string::npos);
     assert(text.find("Stabilize rough reflections") == std::string::npos);
+    assert(text.find("GPU-local reflection counters") == std::string::npos);
+    assert(text.find("Marked glass only") == std::string::npos);
+    assert(text.find("Stagger mesh index checks") == std::string::npos);
+    assert(text.find("Selective ray origins") == std::string::npos);
     assert(text.find("Smaller fog physics area") == std::string::npos);
     assert(text.find("Update offscreen fog lighting less often") == std::string::npos);
     assert(text.find("Fewer nearby fog layers") == std::string::npos);
@@ -441,6 +512,17 @@ int main() {
     assert(text.find("Path tracing view") == std::string::npos);
     const auto editor = tab("World Editor");
     assert(editor.find("Mesh marks") != std::string::npos);
+    assert(editor.find("Lit sprites") != std::string::npos);
+    constexpr const char* area_fog_controls[] = {
+        "Fog appearance", "Use the defaults here", "Make this area's fog the defaults",
+        "The game's own fog", "Fog density", "Far haze density", "Wisps in the fog",
+        "Mist fog density", "Hint mist density", "Relit smoke fog amount", "Fog view (debug)"};
+    for (const char* label : area_fog_controls) {
+        assert(editor.find(label) != std::string::npos);
+    }
+    assert(editor.find("Fog appearance") < editor.find("The game's sprites and overlays"));
+    assert(editor.find("Fog optimization") == std::string::npos);
+    assert(editor.find("Fog quality") == std::string::npos);
     assert(editor.find("Reset indirect lighting") == std::string::npos);
     constexpr const char* highlight = "Highlight the picked mesh##pt";
     assert(!s.rt_pick_tint);
@@ -476,8 +558,6 @@ int main() {
     check_moved_controls(editor, false);
     assert(editor.find("Show local exposure gain map") == std::string::npos);
     assert(editor.find("Path tracing view") == std::string::npos);
-    assert(editor.find("The game's own fog") != std::string::npos);
-    assert(editor.find("Far haze density") != std::string::npos);
 
     // The editor keeps the pending mark until another tab cancels it.
     s.rt_sun_action = 0;
@@ -491,7 +571,9 @@ int main() {
     constexpr const char* reset_indirect = "Reset indirect lighting";
     constexpr const char* diffuse_picture = "Use the previous frame for diffuse bounces";
     constexpr const char* picture_paused = "Previous-frame bounces are paused";
+    constexpr const char* stagger_indices = "Stagger mesh index checks";
     assert(s.rt_path_denoiser == 1);
+    assert(s.rt_debug_stagger_indices);
     const auto saved_sampling = s.rt_light_sampling.load();
     const auto active_sampling = s.rt_active_light_sampling.load();
     const auto active_denoiser = s.rt_active_denoiser.load();
@@ -506,7 +588,17 @@ int main() {
                                   reset_indirect}) {
             assert(text.find(label) != std::string::npos);
         }
+        activate(stagger_indices);
+        assert(!s.rt_debug_stagger_indices);
+        activate(stagger_indices);
+        assert(s.rt_debug_stagger_indices);
     }
+    s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
+    s.rt_light_sampling = s.rt_active_light_sampling = LightSampling::Standard;
+    activate(stagger_indices);
+    assert(!s.rt_debug_stagger_indices);
+    activate(stagger_indices);
+    assert(s.rt_debug_stagger_indices);
     s.rt_light_sampling = saved_sampling;
     s.rt_active_light_sampling = active_sampling;
     s.rt_active_denoiser = active_denoiser;
@@ -536,13 +628,8 @@ int main() {
     assert(text.find(std::string("[x] ") + diffuse_picture) != std::string::npos);
     s.rt_debug_diffuse_picture = saved_picture;
     constexpr const char* gain_map = "Show local exposure gain map";
-    constexpr const char* stabilize = "Stabilize rough reflections";
-    constexpr const char* local_fog_flow = "Smaller fog physics area";
-    constexpr const char* slow_fog_light = "Update offscreen fog lighting less often";
-    constexpr const char* pair_near_fog_layers = "Fewer nearby fog layers";
-    constexpr const char* parallel_fog_filter = "Parallel fog filter";
-    constexpr const char* gpu_fog_counters = "GPU-local fog counters";
-    constexpr const char* foliage_classification = "Foliage classification";
+    constexpr const char* marked_glass = "Marked glass only";
+    constexpr const char* selective_origins = "Selective ray origins";
     constexpr const char* combined_lamp_core = "Combine lamp shadow checks";
     constexpr const char* path_view = "Path tracing view";
     constexpr const char* rt_geometry = "Show RT geometry";
@@ -550,13 +637,10 @@ int main() {
     constexpr const char* baked_reflections = "Hide the game's baked reflections";
     constexpr const char* measure_baked = "Measure the game's baked light (log)";
     assert(text.find(gain_map) != std::string::npos);
-    assert(text.find(stabilize) != std::string::npos);
-    assert(text.find(local_fog_flow) != std::string::npos);
-    assert(text.find(slow_fog_light) != std::string::npos);
-    assert(text.find(pair_near_fog_layers) != std::string::npos);
-    assert(text.find(parallel_fog_filter) != std::string::npos);
-    assert(text.find(gpu_fog_counters) != std::string::npos);
-    assert(text.find(foliage_classification) != std::string::npos);
+    assert(text.find(stabilize) == std::string::npos);
+    assert(text.find(marked_glass) != std::string::npos);
+    assert(text.find(selective_origins) != std::string::npos);
+    assert(text.find(foliage_classification) == std::string::npos);
     assert(text.find(combined_lamp_core) != std::string::npos);
     assert(!s.rt_debug_combined_lamp_core);
     const bool saved_lamp_core_characters = s.rt_lamp_core_characters;
@@ -573,16 +657,6 @@ int main() {
     activate(combined_lamp_core);
     assert(!s.rt_debug_combined_lamp_core);
     s.rt_lamp_core_characters = saved_lamp_core_characters;
-    assert(!s.rt_debug_manual_static_foliage);
-    choose_combo(foliage_classification, "Manual static foliage");
-    assert(s.rt_debug_manual_static_foliage);
-    constexpr const char* manual_mark_hint = "Manual static foliage: choose Foliage";
-    assert(tab("World Editor").find(manual_mark_hint) != std::string::npos);
-    tab("Debug");
-    choose_combo(foliage_classification, "Automatic");
-    assert(!s.rt_debug_manual_static_foliage);
-    assert(tab("World Editor").find(manual_mark_hint) == std::string::npos);
-    tab("Debug");
     assert(text.find("GPU-local radiance cache counters") == std::string::npos);
     assert(text.find("Count live cache entries on GPU") == std::string::npos);
     assert(text.find(rt_geometry) != std::string::npos);
@@ -594,75 +668,43 @@ int main() {
     assert(s.rt_path_view == 2);
     choose_combo(path_view, "All light");
     assert(s.rt_path_view == 0);
-    assert(s.rt_reflect && !s.rt_debug_stable_reflections);
+    assert(s.rt_reflect && !s.rt_stable_reflections);
+    assert(s.rt_debug_marked_glass && !s.rt_debug_selective_origins);
+    const bool saved_precise_ray_origins = s.rt_precise_ray_origins;
+    const bool saved_precise_reflection_origins = s.rt_precise_reflection_origins;
+    s.rt_precise_ray_origins = false;
+    s.rt_precise_reflection_origins = false;
+    activate(selective_origins);
+    assert(!s.rt_debug_selective_origins);
     s.rt_reflect = false;
-    activate(stabilize);
-    assert(!s.rt_debug_stable_reflections);
+    activate(marked_glass);
+    assert(s.rt_debug_marked_glass);
+    s.rt_precise_reflection_origins = true;
+    activate(selective_origins);
+    assert(!s.rt_debug_selective_origins);
+    s.rt_precise_ray_origins = true;
+    activate(selective_origins);
+    assert(s.rt_debug_selective_origins);
+    s.rt_precise_ray_origins = false;
     s.rt_reflect = true;
-    activate(stabilize);
-    assert(s.rt_debug_stable_reflections);
-    activate(stabilize);
-    assert(!s.rt_debug_stable_reflections);
-    const bool saved_fog = s.rt_fog;
-    const bool saved_fog_physics = s.rt_fog_physics;
-    const bool saved_reactive_mist = s.rt_reactive_mist;
-    s.rt_fog = s.rt_fog_physics = true;
-    s.rt_reactive_mist = false;
-    assert(!s.rt_debug_local_fog_flow);
-    for (auto* setting : {&s.rt_fog, &s.rt_reflect, &s.rt_fog_physics}) {
-        *setting = false;
-        activate(local_fog_flow);
-        assert(!s.rt_debug_local_fog_flow);
-        *setting = true;
+    activate(selective_origins);
+    assert(!s.rt_debug_selective_origins);
+    s.rt_precise_ray_origins = saved_precise_ray_origins;
+    s.rt_precise_reflection_origins = saved_precise_reflection_origins;
+    activate(marked_glass);
+    assert(!s.rt_debug_marked_glass);
+    activate(marked_glass);
+    assert(s.rt_debug_marked_glass);
+    for (const char* label : {"Smaller fog physics area", "Update offscreen fog lighting less often",
+                              "Fewer nearby fog layers", "Parallel fog filter",
+                              "GPU-local reflection counters", "GPU-local fog counters",
+                              "GPU-local scene-light counters", "Fog quality", "Fog view (debug)"}) {
+        assert(text.find(label) == std::string::npos);
     }
-    activate(local_fog_flow);
-    assert(s.rt_debug_local_fog_flow);
-    activate(local_fog_flow);
-    assert(!s.rt_debug_local_fog_flow);
-    s.rt_fog_physics = false;
-    assert(!s.rt_debug_slow_offscreen_fog_light);
-    assert(!s.rt_debug_pair_near_fog_layers);
-    assert(!s.rt_debug_parallel_fog_filter);
-    assert(s.rt_debug_gpu_fog_counters);
-    for (auto* setting : {&s.rt_fog, &s.rt_reflect}) {
-        *setting = false;
-        activate(slow_fog_light);
-        activate(pair_near_fog_layers);
-        activate(parallel_fog_filter);
-        activate(gpu_fog_counters);
-        assert(!s.rt_debug_slow_offscreen_fog_light);
-        assert(!s.rt_debug_pair_near_fog_layers);
-        assert(!s.rt_debug_parallel_fog_filter);
-        assert(s.rt_debug_gpu_fog_counters);
-        *setting = true;
-    }
-    for (const auto denoiser : {ActiveDenoiser::BuiltIn, ActiveDenoiser::RayReconstruction}) {
-        s.rt_active_denoiser = denoiser;
-        activate(slow_fog_light);
-        assert(s.rt_debug_slow_offscreen_fog_light);
-        activate(slow_fog_light);
-        assert(!s.rt_debug_slow_offscreen_fog_light);
-        activate(pair_near_fog_layers);
-        assert(s.rt_debug_pair_near_fog_layers);
-        activate(pair_near_fog_layers);
-        assert(!s.rt_debug_pair_near_fog_layers);
-        activate(parallel_fog_filter);
-        assert(s.rt_debug_parallel_fog_filter);
-        activate(parallel_fog_filter);
-        assert(!s.rt_debug_parallel_fog_filter);
-        activate(gpu_fog_counters);
-        assert(!s.rt_debug_gpu_fog_counters);
-        activate(gpu_fog_counters);
-        assert(s.rt_debug_gpu_fog_counters);
-    }
-    s.rt_active_denoiser = active_denoiser;
-    s.rt_fog = saved_fog;
-    s.rt_fog_physics = saved_fog_physics;
-    s.rt_reactive_mist = saved_reactive_mist;
     assert(tab("World Editor").find("Mesh marks") != std::string::npos);
     s.rt_sun_action = 0;
     BbOverlay::sun_marking = true;
-    text = tab("Path tracing");
+    text = tab("Volumetric fog");
     assert(!BbOverlay::sun_marking && s.rt_sun_action == 7);
     assert(text.find("Mesh marks") == std::string::npos);
     assert(text.find(path_view) == std::string::npos);
@@ -704,7 +746,7 @@ int main() {
     Frame();
     assert(!s.post.compare);
     activate("Hold for Original");
-    tab("Graphics");
+    tab("Volumetric fog");
     assert(!s.post.compare);
     tab("Post-processing");
     activate("Hold for Original");
@@ -730,7 +772,12 @@ int main() {
     assert(text.find("The game's own fog") == std::string::npos);
     assert(text.find("Far haze density") == std::string::npos);
     assert(text.find("Light bounces") != std::string::npos);
+#ifdef BB_PT_PUBLIC
     assert(text.find("Volumetric fog") != std::string::npos);
+    for (const char* label : {"Fog optimization", "Foliage classification",
+                              "Light sampling", "Stabilize rough reflections"}) {
+        assert(text.find(label) == std::string::npos);
+    }
     assert(text.find("Game lamps") == std::string::npos);
     // Exercise the widgets through navigation with their prerequisites off and on.
     s.rt_reflect = true;
@@ -749,12 +796,6 @@ int main() {
     assert(s.rt_fog);
     activate(keep_game_fog);
     assert(s.rt_keep_game_fog);
-#ifndef BB_PT_PUBLIC
-    text = tab("World Editor");
-    assert(text.find("Keep game's own fog overrides") != std::string::npos);
-    assert(text.find("Far haze density") != std::string::npos);
-    tab("Path tracing");
-#endif
     activate(keep_game_fog);
     assert(!s.rt_keep_game_fog);
     s.rt_bounce_count = 2;
@@ -780,6 +821,115 @@ int main() {
     assert(s.rt_extra_rough && s.rt_fog_quality == 1);
     activate(keep_game_fog);
     assert(!s.rt_keep_game_fog);
+#else
+    assert(text.find("Game lamps") == std::string::npos);
+    assert(text.find("Fog optimization") == std::string::npos);
+    assert(text.find("Fog quality") == std::string::npos);
+    assert(text.find("Keep game's own fog") == std::string::npos);
+    assert(text.find(stabilize) != std::string::npos);
+    // Exercise the widgets through navigation with their prerequisites off and on.
+    s.rt_reflect = true;
+    activate(stabilize);
+    assert(s.rt_stable_reflections);
+    activate(stabilize);
+    assert(!s.rt_stable_reflections);
+    activate(stabilize);
+    activate(extra_indirect);
+    activate(extra_rough);
+    assert(!s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 2);
+    assert(s.rt_water);
+    activate(pt_water);
+    assert(!s.rt_water && !s.rt_fog && s.rt_fog_quality == 2);
+    activate(pt_water);
+    assert(s.rt_water && !s.rt_fog && s.rt_fog_quality == 2);
+
+    constexpr const char* fog_tab = "Volumetric fog";
+    constexpr const char* pair_layers = "Fewer nearby fog layers";
+    constexpr const char* parallel_filter = "Parallel fog filter";
+    constexpr const char* physics_area = "Fog physics area";
+    constexpr const char* offscreen_updates = "Update offscreen fog lighting less often";
+    text = tab(fog_tab);
+    for (const char* label : {"Fog optimization", physics_area, offscreen_updates, pair_layers,
+                              parallel_filter, "Close", "Quit game"}) {
+        assert(text.find(label) != std::string::npos);
+    }
+    for (const char* label : area_fog_controls) {
+        assert(text.find(label) == std::string::npos);
+    }
+    assert(text.find("The game's sprites and overlays") == std::string::npos);
+    check_disabled_combo(fog_quality);
+    activate(keep_game_fog);
+    activate(offscreen_updates);
+    activate(pair_layers);
+    activate(parallel_filter);
+    assert(!s.rt_keep_game_fog && !s.rt_fog_slow_offscreen &&
+           !s.rt_fog_pair_near_layers && !s.rt_fog_parallel_filter);
+    activate("Volumetric fog##pt");
+    assert(s.rt_fog);
+    activate(keep_game_fog);
+    assert(s.rt_keep_game_fog);
+    assert(tab("World Editor").find("Keep game's own fog overrides") != std::string::npos);
+    tab(fog_tab);
+    activate(keep_game_fog);
+    assert(!s.rt_keep_game_fog);
+    assert(tab("World Editor").find("Keep game's own fog overrides") == std::string::npos);
+    tab(fog_tab);
+    activate(pair_layers);
+    activate(parallel_filter);
+    assert(s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
+    // Injected activation bypasses keyboard focus rules for disabled sliders. Check that
+    // changing the other fog options preserves the area, then focus it after enabling physics.
+    assert(!s.rt_fog_physics && s.rt_fog_physics_area == 21);
+    activate("Fog physics##pt");
+    assert(s.rt_fog_physics);
+    activate(physics_area);
+    assert(ImGui::GetActiveID() == window->GetID(physics_area));
+    ImGui::ClearActiveID();
+    activate(offscreen_updates);
+    assert(s.rt_fog_slow_offscreen);
+    activate("Fog physics##pt");
+    assert(!s.rt_fog_physics);
+    // Releasing a fog edit while switching from the editor still saves it.
+    tab("World Editor");
+    BbOverlay::FogEdit::Set(BbOverlay::FogEdit::Key::Density, 0.01f);
+    assert(s.rt_fog_action == 1);
+    tab(fog_tab);
+    assert(s.rt_fog_action == 2);
+    s.rt_fog_action = 0;
+    s.rt_fog_edit_mask = 0;
+    constexpr const char* fog_levels[BbSettings::FogQualityCount] = {
+        "Coarse (fast)", "Normal", "Fine", "Very fine (slow)", "Ultra (slowest)"};
+    for (int level = 0; level < BbSettings::FogQualityCount; ++level) {
+        choose_combo(fog_quality, fog_levels[level]);
+        assert(s.rt_fog_quality == level);
+    }
+    choose_combo(fog_quality, "Normal");
+    assert(s.rt_fog_quality == 1);
+    tab("Path tracing");
+    s.rt_bounce_count = 2;
+    s.rt_reflect_rays = 2;
+    activate(extra_indirect);
+    activate(extra_rough);
+    assert(s.rt_extra_indirect && s.rt_extra_rough);
+    activate(pt_water);
+    assert(!s.rt_water && s.rt_fog && s.rt_fog_quality == 1);
+    s.rt_reflect = false;
+    activate(stabilize);
+    assert(s.rt_stable_reflections);
+    activate(extra_rough);
+    activate(pt_water);
+    assert(!s.rt_water);
+    tab(fog_tab);
+    check_disabled_combo(fog_quality);
+    assert(s.rt_extra_rough && s.rt_fog_quality == 1);
+    activate(keep_game_fog);
+    activate(offscreen_updates);
+    activate(pair_layers);
+    activate(parallel_filter);
+    assert(!s.rt_keep_game_fog && s.rt_fog_slow_offscreen &&
+           s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
+    tab("Path tracing");
+#endif
     // These families work with neither fog nor reflections enabled.
     s.rt_fog = false;
     s.rt_player_light_off = s.rt_fill_lights_off = false;
@@ -788,7 +938,11 @@ int main() {
     activate(fill_lights);
     activate(leaf_light);
     activate(solid_leaves);
+#ifndef BB_PT_PUBLIC
+    check_disabled_combo(foliage_classification);
+    assert(!s.rt_manual_static_foliage);
     tab("Post-processing");
+#endif
     activate(local_exposure);
     assert(s.rt_player_light_off && s.rt_fill_lights_off);
     assert(!s.rt_leaf_light && !s.rt_foliage_solid && !s.rt_eye_local);
@@ -798,15 +952,45 @@ int main() {
     activate(local_exposure);
     tab("Path tracing");
     activate(foliage);
+#ifndef BB_PT_PUBLIC
+    choose_combo(foliage_classification, "Marks only");
+    assert(s.rt_manual_static_foliage);
+#ifndef BB_PT_PUBLIC
+    constexpr const char* marks_only_hint = "Choose Foliage and Every copy of its model to mark all matching plants.";
+    assert(tab("World Editor").find(marks_only_hint) != std::string::npos);
+    tab("Path tracing");
+#endif
+    choose_combo(foliage_classification, "Automatic");
+    assert(!s.rt_manual_static_foliage);
+#ifndef BB_PT_PUBLIC
+    assert(tab("World Editor").find(marks_only_hint) == std::string::npos);
+    tab("Path tracing");
+#endif
+    choose_combo(foliage_classification, "Marks only");
+#endif
     activate(leaf_light);
     activate(solid_leaves);
     assert(s.rt_gi_eye && s.rt_eye_local);
     assert(s.rt_foliage && s.rt_leaf_light && s.rt_foliage_solid);
     s.rt_fog = true;
     s.rt_reflect = true;
-    check_sample_controls(choose_quality("Med"), false);
+    text = choose_quality("Med");
+    check_sample_controls(text, false);
     assert(!s.rt_water);
     assert(s.rt_fog && !s.rt_fog_physics && !s.rt_reactive_mist);
+#ifndef BB_PT_PUBLIC
+    assert(text.find(foliage_classification) == std::string::npos);
+    assert(s.rt_manual_static_foliage);
+    text = tab(fog_tab);
+    assert(text.find("Fog quality") == std::string::npos);
+    assert(text.find("Select Custom in Path tracing") != std::string::npos);
+    assert(s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
+    activate(pair_layers);
+    assert(!s.rt_fog_pair_near_layers);
+    activate(pair_layers);
+    assert(s.rt_fog_pair_near_layers);
+    tab("Path tracing");
+#endif
     assert(s.rt_foliage && !s.rt_leaf_light && s.rt_foliage_solid);
     assert(!s.rt_extra_indirect && !s.rt_extra_rough && s.rt_fog_quality == 2);
     check_sample_controls(choose_quality("Ultra"), false);
@@ -828,6 +1012,25 @@ int main() {
     assert(s.rt_extra_indirect && s.rt_extra_rough && s.rt_fog_quality == 1);
     assert(s.preset == scale && s.upscaler == upscaler);
     assert(s.rt_path_denoiser == 1);
+#ifndef BB_PT_PUBLIC
+    assert(s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
+    assert(s.rt_manual_static_foliage);
+    assert(s.rt_stable_reflections);
+    // Closing the menu saves the rendering preferences.
+    BbOverlay::SetOpen(false);
+    std::ifstream saved_config(path);
+    const std::string config((std::istreambuf_iterator<char>(saved_config)), {});
+    assert(config.find("rt_stable_reflections=1") != std::string::npos);
+    assert(config.find("rt_light_sampling=probabilistic") != std::string::npos);
+    assert(config.find("rt_manual_static_foliage=1") != std::string::npos);
+    assert(config.find("rt_fog_physics_area=21") != std::string::npos);
+    assert(config.find("rt_fog_slow_offscreen=1") != std::string::npos);
+    assert(config.find("rt_fog_pair_near_layers=1") != std::string::npos);
+    assert(config.find("rt_fog_parallel_filter=1") != std::string::npos);
+    saved_config.close();
+    BbOverlay::SetOpen(true);
+    tab("Path tracing");
+#endif
     BbOverlay::TogglePathTracing(); // Same switch as the F10 event handler.
     assert(!s.rt_path && !s.rt_shadows);
     text = Frame();
@@ -835,14 +1038,18 @@ int main() {
     assert(text.find("Active denoiser:") == std::string::npos);
 #ifndef BB_PT_PUBLIC
     assert(text.find("Light sampling inactive") != std::string::npos);
+    check_disabled_combo(light_sampling);
+    activate(stabilize);
+    assert(s.rt_stable_reflections);
     assert(text.find("Active light sampling:") == std::string::npos);
     assert(s.rt_light_sampling == LightSampling::Adaptive);
     check_disabled_combo(light_sampling);
 
     // An existing RT scene can still be inspected with path tracing off.
     tab("Debug");
+    activate(stagger_indices);
+    assert(s.rt_debug_stagger_indices);
     check_disabled_combo(path_view);
-    check_disabled_combo(foliage_classification);
     s.rt_lamp_core_characters = true;
     activate(combined_lamp_core);
     assert(!s.rt_debug_combined_lamp_core);
@@ -852,18 +1059,14 @@ int main() {
     activate(reset_indirect);
     assert(s.rt_debug_indirect_strength == 0.5f);
     s.ResetIndirectLighting();
-    const bool stable_before = s.rt_debug_stable_reflections;
     s.rt_path_restart = false;
-    activate(stabilize);
-    activate(local_fog_flow);
-    activate(slow_fog_light);
-    activate(pair_near_fog_layers);
     activate(gain_map);
     activate("Restart lighting");
-    assert(s.rt_debug_stable_reflections == stable_before);
-    assert(!s.rt_debug_local_fog_flow);
-    assert(!s.rt_debug_slow_offscreen_fog_light);
-    assert(!s.rt_debug_pair_near_fog_layers);
+    s.rt_precise_ray_origins = true;
+    activate(marked_glass);
+    activate(selective_origins);
+    s.rt_precise_ray_origins = saved_precise_ray_origins;
+    assert(s.rt_debug_marked_glass && !s.rt_debug_selective_origins);
     assert(!s.rt_debug_local_exposure_map && !s.rt_path_restart && s.rt_path_view == 0);
     const auto toggle_scene_debug = [&] {
         for (const char* label : {rt_geometry, baked_light, baked_reflections, measure_baked}) {
@@ -896,7 +1099,11 @@ int main() {
     assert(!ssao_saved);
     activate(ssao_label);
     assert(ssao_saved);
+#ifdef BB_PT_PUBLIC
+    tab("Path tracing");
+#else
     tab("Post-processing");
+#endif
     for (const char* label : {eye, local_exposure, glare}) {
         activate(label);
     }
@@ -905,15 +1112,31 @@ int main() {
 #endif
     tab("Path tracing");
     check_disabled_combo("Denoiser");
-    for (const char* label : {player_light, fill_lights, foliage, leaf_light, solid_leaves, keep_game_fog}) {
+    for (const char* label : {player_light, fill_lights, foliage, leaf_light, solid_leaves}) {
         activate(label);
     }
     assert(s.rt_player_light_off && s.rt_fill_lights_off);
     assert(s.rt_foliage && s.rt_leaf_light && s.rt_foliage_solid);
     assert(s.rt_gi_eye && s.rt_eye_local && s.rt_glare && !s.rt_keep_game_fog);
     check_disabled_combo("PT Quality");
+#ifdef BB_PT_PUBLIC
     check_disabled_combo(fog_quality);
+    activate(keep_game_fog);
     activate(pt_water);
+#else
+    check_disabled_combo(foliage_classification);
+    assert(s.rt_manual_static_foliage);
+    activate(pt_water);
+    tab(fog_tab);
+    check_disabled_combo(fog_quality);
+    activate(keep_game_fog);
+    activate(offscreen_updates);
+    activate(pair_layers);
+    activate(parallel_filter);
+    assert(!s.rt_keep_game_fog && s.rt_fog_slow_offscreen &&
+           s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
+    tab("Path tracing");
+#endif
     assert(!s.rt_water);
     assert(s.rt_fog_quality == 1);
     activate("Path tracing (RT)");

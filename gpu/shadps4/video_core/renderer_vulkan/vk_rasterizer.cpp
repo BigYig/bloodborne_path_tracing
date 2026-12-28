@@ -2550,7 +2550,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .extra_rough = settings.rt_extra_rough,
                      .reflect_only = settings.rt_reflect_only,
 #ifndef BB_PT_PUBLIC
-                     .stable_reflections = settings.rt_debug_stable_reflections,
+                     .stable_reflections = settings.rt_stable_reflections,
 #endif
                      .reflect_origins = settings.rt_precise_reflection_origins.load(),
 #ifndef BB_PT_PUBLIC
@@ -2586,16 +2586,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                              .reactive_mist = reactive_mist,
                              .physics = settings.rt_fog_physics.load(std::memory_order_relaxed),
 #ifndef BB_PT_PUBLIC
-                             .local_flow = settings.rt_debug_local_fog_flow.load(
-                                 std::memory_order_relaxed),
-                             .slow_offscreen_light = settings.rt_debug_slow_offscreen_fog_light.load(
-                                 std::memory_order_relaxed),
-                             .pair_near_layers = settings.rt_debug_pair_near_fog_layers.load(
-                                 std::memory_order_relaxed),
-                             .parallel_filter = settings.rt_debug_parallel_fog_filter.load(
-                                 std::memory_order_relaxed),
-                             .gpu_counters = settings.rt_debug_gpu_fog_counters.load(
-                                 std::memory_order_relaxed),
+                             .physics_area = u32(std::clamp(settings.rt_fog_physics_area.load(),
+                                                           BbSettings::FogPhysicsMin,
+                                                           BbSettings::FogPhysicsMax)),
+                             .slow_offscreen_light = settings.rt_fog_slow_offscreen,
+                             .pair_near_layers = settings.rt_fog_pair_near_layers,
+                             .parallel_filter = settings.rt_fog_parallel_filter,
 #endif
                              .density = rt_fog[BbSettings::FogLook::Density],
                              .puff_density =

@@ -50,6 +50,8 @@ inline bool UsesHostSharpen(int upscaler, bool active) {
 }
 enum class PtQuality { Low, Med, High, Ultra, Custom };
 #ifndef BB_PT_PUBLIC
+// Keep the airflow width in metres consistent across the menu, saved settings and renderer.
+constexpr int FogPhysicsMin = 16, FogPhysicsMax = 32;
 enum class LightSampling { Standard, R2, Adaptive, RestirGi, Probabilistic };
 constexpr const char* LightSamplingName(LightSampling mode) {
     switch (mode) {
@@ -415,6 +417,10 @@ struct Values {
     /// Alpha-tested meshes (foliage, hair, capes) in RT rays, cut out by their texture's alpha
     /// test. Live.
     std::atomic<bool> rt_foliage{true};
+#ifndef BB_PT_PUBLIC
+    /// Use mesh marks to classify static foliage. Saved, live, and independent of quality.
+    std::atomic<bool> rt_manual_static_foliage{false};
+#endif
     /// Light through leaves in path tracing (docs/RT_SHADOWS.md, "Leaves in path tracing"):
     /// Every light passes through leaves, dimmed and tinted by them, and backlit leaves glow.
     /// Needs rt_foliage. Saved, live.
@@ -742,6 +748,13 @@ struct Values {
     std::atomic<bool> rt_reactive_mist{true};
     /// Simulates local airflow so moving bodies and impacts can push and clear the fog.
     std::atomic<bool> rt_fog_physics{true};
+#ifndef BB_PT_PUBLIC
+    // Global fog controls, independent of quality presets and area looks.
+    std::atomic<int> rt_fog_physics_area{FogPhysicsMax}; // Horizontal airflow extent in metres.
+    std::atomic<bool> rt_fog_slow_offscreen{false}; // Refresh every 16 frames instead of 4.
+    std::atomic<bool> rt_fog_pair_near_layers{false};
+    std::atomic<bool> rt_fog_parallel_filter{false};
+#endif
     std::atomic<float> rt_fog_density{0.015f}, rt_fog_height{3.0f}, rt_fog_wind{0.5f},
         rt_fog_forward{0.4f}, rt_fog_ambient{1.0f}, rt_fog_sun{1.0f}, rt_fog_lamps{1.0f},
         rt_fog_distance{64.0f}, rt_fog_r{1.0f}, rt_fog_g{1.0f}, rt_fog_b{1.0f};
@@ -913,19 +926,8 @@ struct Values {
     /// Debug, not saved: the picture shows the reflections alone.
     std::atomic<bool> rt_reflect_only{false};
 #ifndef BB_PT_PUBLIC
-    // Compare a smaller horizontal airflow grid in the current session.
-    std::atomic<bool> rt_debug_local_fog_flow{false};
-    std::atomic<bool> rt_debug_slow_offscreen_fog_light{false};
-    // Compare sharing a sample between adjoining nearby fog layers this session.
-    std::atomic<bool> rt_debug_pair_near_fog_layers{false};
-    // Compare filtering all fog depth layers in parallel for the current session.
-    std::atomic<bool> rt_debug_parallel_fog_filter{false};
-    // Compare collecting fog diagnostics in GPU-local memory for the current session.
-    std::atomic<bool> rt_debug_gpu_fog_counters{true};
-    // Use mesh marks to classify static foliage for this session.
-    std::atomic<bool> rt_debug_manual_static_foliage{false};
-    // Compare stable rough reflection samples in the current session.
-    std::atomic<bool> rt_debug_stable_reflections{false};
+    // Stabilize rough reflection samples. Saved and independent of quality presets.
+    std::atomic<bool> rt_stable_reflections{false};
     // Use marked glass meshes and their projected bounds to limit pane searches.
     std::atomic<bool> rt_debug_marked_glass{true};
     // Spread repeated mesh index checks across frames to avoid checking all meshes together.
@@ -1050,7 +1052,7 @@ struct Values {
     std::atomic<const char*> rt_rr_problem{nullptr};
     std::atomic<const char*> rt_nrd_problem{nullptr};
 #ifndef BB_PT_PUBLIC
-    // Keep the session preference separate from the sampler used on the last frame.
+    // Keep the requested sampler separate from the sampler used on the last frame.
     std::atomic<LightSampling> rt_light_sampling{LightSampling::Standard};
     std::atomic<LightSampling> rt_active_light_sampling{LightSampling::Standard};
     // Start at the original skylight strength for each session's comparison.
@@ -1200,6 +1202,12 @@ bool RrPriority();
 void Load();
 /// Applies a named quality preset or restores the saved Custom values.
 void SelectPtQuality(PtQuality quality);
+#ifndef BB_PT_PUBLIC
+// Standard and Probabilistic update the saved choice. Experimental modes apply for this session.
+void SelectLightSampling(LightSampling mode);
+LightSampling RegularLightSampling();
+void RestoreRegularLightSampling();
+#endif
 /// Checks the loaded choice before the first frame; unsupported FSR 4 uses FSR 3.1.
 void ConfigureUpscalerSupport(bool fsr4, bool fsr411, const char* fsr411_problem = nullptr);
 /// Linux: whether the FSR 4.1.2 replay can run (device and set); a loaded fsr412 choice that

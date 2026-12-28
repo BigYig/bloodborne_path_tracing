@@ -515,7 +515,7 @@ void Set(Key key, float value) {
     pending = true;
 }
 
-/// Call after the fog widgets: saves the area's edit once no widget is held.
+/// Save after the drag ends, including if the player leaves the tab or closes the menu.
 void Finish() {
     if (pending && !ImGui::IsAnyItemActive()) {
         BbSettings::Get().rt_fog_action = 2;
@@ -1162,35 +1162,75 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
     const bool builtin = denoiser == 0;
     const bool ray_reconstruction = denoiser == 1;
     const auto initial = s.rt_light_sampling.load();
-    // Keep the session request on a denoiser switch. Standard remains selectable to clear it.
-    const bool rr_only_fallback = !ray_reconstruction && initial == LightSampling::Probabilistic;
-    const char* preview = rr_only_fallback ? "Standard (fallback)"
-                                          : LightSamplingName(builtin ? LightSampling::Standard
-                                                                      : initial);
-    ImGui::BeginDisabled(builtin);
-    if (ImGui::BeginCombo("Light sampling", preview)) {
-        for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
-                                LightSampling::RestirGi, LightSampling::Probabilistic}) {
-            if (mode == LightSampling::Probabilistic && !ray_reconstruction) {
-                continue;
-            }
-            const bool selected = mode == initial;
+    const auto regular = BbSettings::RegularLightSampling();
+    const bool experimental = initial != LightSampling::Standard &&
+                              initial != LightSampling::Probabilistic;
+    const char* sampling_problem = !ray_reconstruction
+        ? "Select DLSS Ray Reconstruction to use Probabilistic light sampling."
+        : !s.rt_reflect ? "Enable reflections to use Probabilistic light sampling." : nullptr;
+    if (ImGui::BeginCombo("Light sampling", LightSamplingName(regular))) {
+        for (const auto mode : {LightSampling::Standard, LightSampling::Probabilistic}) {
+            const bool selected = mode == regular && !experimental;
+            ImGui::BeginDisabled(mode == LightSampling::Probabilistic && sampling_problem);
             if (ImGui::Selectable(LightSamplingName(mode), selected) && !selected) {
-                s.rt_light_sampling = mode;
-                std::printf("PT debug: Light sampling = %s\n", LightSamplingName(mode));
+                BbSettings::SelectLightSampling(mode);
+                dirty = true;
             }
             if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::EndDisabled();
         }
         ImGui::EndCombo();
     }
-    ImGui::EndDisabled();
-    Hint("Sampling changes last for this session. R2 spreads directions over time. Adaptive uses "
-         "recent light to guide rays. ReSTIR GI reuses nearby samples and can flicker. "
-         "With Ray Reconstruction and half-rate bounced light, Probabilistic independently "
-         "chooses diffuse light or a rough or medium-gloss reflection at each sampled pixel. "
-         "Wet ground keeps its own reflection. Noise may increase.");
-
+    Hint("Probabilistic shares the work between bounced light and reflections on dull or "
+         "slightly shiny surfaces. It can improve performance and make the image noisier.");
+    if (sampling_problem) {
+        ImGui::TextWrapped("%s", sampling_problem);
+    }
+    if (experimental) {
+        ImGui::TextDisabled("Debug sampling selected: %s", LightSamplingName(initial));
+    }
     const auto requested = s.rt_light_sampling.load();
+    // The chosen mode survives fallback. Only show a mode as active after a filtered frame.
+    const auto active = pt_active ? s.rt_active_denoiser.load() : ActiveDenoiser::Inactive;
+    if (builtin) {
+        ImGui::TextDisabled("Built-in denoising always uses Standard sampling.");
+    } else if (active == ActiveDenoiser::RayReconstruction || active == ActiveDenoiser::Nrd) {
+        const auto sampling = s.rt_active_light_sampling.load();
+        ImGui::Text("Active light sampling: %s", LightSamplingName(sampling));
+        if (sampling != requested &&
+            (requested != LightSampling::Probabilistic || !sampling_problem)) {
+            ImGui::TextDisabled("Selected light sampling is warming up or unavailable.");
+        }
+    } else if (active == ActiveDenoiser::BuiltIn) {
+        ImGui::TextDisabled("Light sampling unavailable. Built-in fallback uses Standard.");
+    } else {
+        ImGui::TextDisabled("Light sampling inactive. Waiting for a filtered path-traced frame.");
+    }
+}
+
+void DebugLightSamplingControls(BbSettings::Values& s) {
+    using BbSettings::LightSampling;
+    using BbSettings::LightSamplingName;
+    const int denoiser = s.rt_path_denoiser.load();
+    const auto requested = s.rt_light_sampling.load();
+    const bool regular = requested == LightSampling::Standard ||
+                         requested == LightSampling::Probabilistic;
+    ImGui::SeparatorText("Light sampling experiments");
+    ImGui::BeginDisabled(denoiser == 0);
+    if (ImGui::BeginCombo("Experimental light sampling",
+                          regular ? "Use Path tracing choice" : LightSamplingName(requested))) {
+        if (ImGui::Selectable("Use Path tracing choice", regular) && !regular) {
+            BbSettings::RestoreRegularLightSampling();
+        }
+        for (const auto mode : {LightSampling::R2, LightSampling::Adaptive, LightSampling::RestirGi}) {
+            if (ImGui::Selectable(LightSamplingName(mode), mode == requested)) {
+                BbSettings::SelectLightSampling(mode);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    Hint("Experiments apply for this session. R2 spreads directions over time. Adaptive uses "
+         "recent light to guide rays. ReSTIR GI reuses nearby samples and can flicker.");
     if ((denoiser == 1 || denoiser == 2) && requested == LightSampling::RestirGi) {
         float gain = s.rt_restir_sky_gain;
         if (ImGui::SliderFloat("ReSTIR skylight", &gain, 1.0f, 3.0f, "%.2fx",
@@ -1203,33 +1243,7 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
         Hint("Boosts diffuse light from rays that reach open sky, including outdoors. "
              "The sky image, lamps and fog have separate controls. Use 1x as the baseline.");
     }
-
-    // The chosen mode survives fallback. Only show a mode as active after a filtered frame.
-    const auto active = pt_active ? s.rt_active_denoiser.load() : ActiveDenoiser::Inactive;
-    const char* sampling_problem = nullptr;
-    if (requested == LightSampling::Probabilistic) {
-        if (!ray_reconstruction) {
-            sampling_problem = "Probabilistic light sampling requires DLSS Ray Reconstruction.";
-        } else if (!s.rt_reflect.load()) {
-            sampling_problem = "Probabilistic light sampling requires RT reflections.";
-        }
-    }
-    if (builtin) {
-        ImGui::TextDisabled("Built-in denoising always uses Standard sampling.");
-    } else if (active == ActiveDenoiser::RayReconstruction || active == ActiveDenoiser::Nrd) {
-        const auto sampling = s.rt_active_light_sampling.load();
-        ImGui::Text("Active light sampling: %s", LightSamplingName(sampling));
-        if (sampling != requested && !sampling_problem) {
-            ImGui::TextDisabled("Selected light sampling is warming up or unavailable.");
-        }
-    } else if (active == ActiveDenoiser::BuiltIn) {
-        ImGui::TextDisabled("Light sampling unavailable. Built-in fallback uses Standard.");
-    } else {
-        ImGui::TextDisabled("Light sampling inactive. Waiting for a filtered path-traced frame.");
-    }
-    if (sampling_problem) {
-        ImGui::TextDisabled("%s", sampling_problem);
-    }
+    ImGui::EndDisabled();
 }
 #endif
 
@@ -1305,7 +1319,7 @@ void PtQualityControls(BbSettings::Values& s) {
     Hint("Limits how many times indirect light can bounce between surfaces.");
     ImGui::BeginDisabled(s.rt_bounce_count <= 1);
     Checkbox("Extra indirect light samples##pt", s.rt_extra_indirect);
-#ifdef BB_SHARC
+#if defined(BB_SHARC) && !defined(BB_PT_PUBLIC)
     if (s.rt_active_sharc) {
         Hint("Doubles the number of screen samples that update SHaRC to reduce grain in shaded "
              "areas. Requires at least two light bounces.");
@@ -1332,6 +1346,7 @@ void PtQualityControls(BbSettings::Values& s) {
     }
     Hint("Sampling one lamp per pixel costs less. Sampling every lamp reduces noise where lights overlap.");
 
+#ifdef BB_PT_PUBLIC
     // These controls work with path tracing even when reflections and volumetric fog are off.
     ImGui::SeparatorText("Foliage");
     Checkbox("RT foliage", s.rt_foliage);
@@ -1344,6 +1359,37 @@ void PtQualityControls(BbSettings::Values& s) {
     Hint("Treats leaves as solid for bounced light. This can improve performance and deepen "
          "shade under trees.");
     ImGui::EndDisabled();
+
+#else
+    // These controls work with path tracing even when reflections and volumetric fog are off.
+    ImGui::SeparatorText("Foliage");
+    Checkbox("RT foliage", s.rt_foliage);
+    Hint("Lets leaves and grass cast shadows while light passes through the gaps. "
+         "Turning this off can make plants and the ground beneath them look brighter.");
+    ImGui::BeginDisabled(!s.rt_foliage);
+    static constexpr const char* foliage_modes[] = {"Automatic", "Marks only"};
+    const bool marks_only = s.rt_manual_static_foliage;
+    if (ImGui::BeginCombo("Foliage classification", foliage_modes[marks_only])) {
+        for (int i = 0; i < IM_ARRAYSIZE(foliage_modes); ++i) {
+            const bool selected = i == int(marks_only);
+            if (ImGui::Selectable(foliage_modes[i], selected) && !selected) {
+                Store(s.rt_manual_static_foliage, i == 1, true);
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    Hint("Automatic detects plants and respects saved marks. Marks only gives leaf lighting "
+         "to plants marked as foliage, so unmarked plants may look darker. "
+         "Swaying trees look the same in both modes.");
+    Checkbox("Light through leaves##pt", s.rt_leaf_light);
+    Hint("Lets leaves glow when lit from behind, so they look lighter in sunlight or lamplight.");
+    Checkbox("Solid leaves for bounced light##pt", s.rt_foliage_solid);
+    Hint("Stops light reflected from nearby surfaces from passing through gaps between leaves. "
+         "This can improve performance and make shade under plants darker.");
+    ImGui::EndDisabled();
+
+#endif
 
 #ifdef BB_PT_PUBLIC
     ExposureControls(s);
@@ -1367,10 +1413,16 @@ void PtQualityControls(BbSettings::Values& s) {
     SliderInt("Reflection bounces", s.rt_reflect_bounces, 1, 4);
     Hint("Sets how many surfaces a reflection can follow through glass or between mirrors.");
 
+#ifndef BB_PT_PUBLIC
+    Checkbox("Stabilize rough reflections", s.rt_stable_reflections);
+    Hint("Smooths rough reflections across frames. With Probabilistic light sampling, "
+         "it can cause bright flickering while moving.");
+#endif
     Checkbox("PT Water##pt", s.rt_water);
     Hint("Traces water reflections and refraction. Switching presets keeps your choice. "
          "Some water changes take full effect at the next game start.");
 
+#ifdef BB_PT_PUBLIC
     ImGui::SeparatorText("Atmosphere");
     Checkbox("Volumetric fog##pt", s.rt_fog);
     Hint("Adds fog lit by lamps and the sky, including shadows and shafts of light.");
@@ -1399,6 +1451,7 @@ void PtQualityControls(BbSettings::Values& s) {
     Checkbox("Fog physics##pt", s.rt_fog_physics);
     Hint("Lets moving bodies and gunfire push fog aside and leave trails.");
     ImGui::EndDisabled();
+#endif
     ImGui::EndDisabled();
 }
 
@@ -1696,6 +1749,378 @@ void PathTracingControls(BbSettings::Values& s) {
 }
 
 #ifndef BB_PT_PUBLIC
+void SpriteSubsection(const char* title, void (*controls)(), bool disabled = false) {
+    if (ImGui::TreeNodeEx(title, ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::BeginDisabled(disabled);
+        controls();
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+}
+
+void FogAppearanceControls(BbSettings::Values& s) {
+    ImGui::SeparatorText("Fog appearance");
+    if (!s.rt_fog || !s.rt_reflect) {
+        ImGui::TextDisabled("Enable reflections and volumetric fog to preview these settings.");
+    }
+    ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect);
+    const bool keep_game_fog = s.rt_keep_game_fog;
+    if (keep_game_fog) {
+        ImGui::TextWrapped("Keep game's own fog overrides the game's fog strength and "
+                           "turns off far haze. Turn it off in the Volumetric fog tab to edit those settings.");
+    }
+    // The fog per area (RtAreaFog): whose look is in use here, and buttons to undo it.
+    {
+        using BbSettings::FogLook::Bit;
+        using BbSettings::FogLook::Key;
+        const int area = s.rt_fog_area_map, areas = s.rt_fog_area_count;
+        const BbSettings::FogLook::Mask own = s.rt_fog_area_own,
+                                        shared = s.rt_fog_area_shared;
+        // A colour's three keys count once.
+        const BbSettings::FogLook::Mask colour_tails =
+            Bit(Key::ColourG) | Bit(Key::ColourB) | Bit(Key::FarColourG) | Bit(Key::FarColourB);
+        const int keys = std::popcount(own & ~colour_tails);
+        const int shared_keys = std::popcount(shared & ~colour_tails);
+        const std::string here = AreaText(area);
+        if (area == 0) {
+            ImGui::TextDisabled("Area not known yet: the fog values below are the defaults, "
+                                "rt_areas.txt's area 0 (fog of their own: %d areas and "
+                                "times of day)",
+                                areas);
+        } else if (own != 0 || shared != 0) {
+            ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f),
+                               "%s: %d fog value%s of its own, %d the area's for every time "
+                               "of day",
+                               here.c_str(), keys, keys == 1 ? "" : "s", shared_keys);
+        } else {
+            ImGui::TextDisabled("%s: the default fog", here.c_str());
+        }
+        ImGui::BeginDisabled(area == 0 || own == 0);
+        if (ImGui::Button("Use the defaults here##fog")) {
+            std::printf("Menu: %s's own fog removed\n", here.c_str());
+            s.rt_fog_action = 3;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(area == 0 || (own == 0 && shared == 0));
+        if (ImGui::Button("Make this area's fog the defaults##fog")) {
+            // Writes the look in use to area 0 of rt_areas.txt (every key). This area keeps
+            // its own values, so a later change of the defaults leaves it as it is.
+            s.rt_fog_action = 4;
+            std::printf("Menu: %s's fog made the defaults\n", here.c_str());
+        }
+        ImGui::EndDisabled();
+        Hint("A fog value with a marker shows the value in use where you stand. Moving it "
+             "makes it this area's own at this time of "
+             "day, marked 'own' (saved in rt_areas.txt when you let go). A value marked "
+             "'area' is kept by the area for every time of day. The other values follow the "
+             "defaults: area 0 of rt_areas.txt, then bbport.ini. Click a marker to remove "
+             "that value. Use the defaults here: removes this time of day's own fog values. "
+             "Make this area's fog the defaults: writes the look here to area 0 for every "
+             "area without its own. This area keeps its values.");
+    }
+    ImGui::BeginDisabled(keep_game_fog);
+    {
+        FogEdit::LookSlider("The game's own fog##pt", FogEdit::Key::GameFog, 0.0f, 1.0f, "%.2f",
+                            "How much of the game's own distance and height fog stays "
+                            "while the volumetric fog runs. 1: as the game draws it, under "
+                            "the volumetric fog. 0: gone, and the game's backdrop pieces, "
+                            "which it fogs less, fog like the rest. With the volumetric "
+                            "fog off the game's fog is never touched.");
+    }
+    ImGui::EndDisabled();
+    FogEdit::LookSlider("Fog density##pt", FogEdit::Key::Density, 0.0f, 0.1f, "%.4f",
+                        "How thick the fog is at the ground everywhere, per metre. 0.015: "
+                        "a tenth of the light is lost over 7 m.");
+    FogEdit::LookSlider("Fog height##pt", FogEdit::Key::Height, 0.1f, 20.0f, "%.1f m",
+                        "How high over the ground the fog reaches before it thins to a "
+                        "third. The ground is taken as 1.7 m under the camera.");
+    FogEdit::LookSlider("Fog wind##pt", FogEdit::Key::Wind, 0.0f, 5.0f, "%.2f m/s",
+                        "How fast the fog's wisps drift when the game's wind is not "
+                        "followed: with the slider below at 0, or before any marked "
+                        "sprite in the area has shown the wind. The direction is the "
+                        "fog's own, not the game's.");
+    FogEdit::LookSlider("Fog follows the game's wind##pt", FogEdit::Key::WindFollow, 0.0f,
+                        10.0f, "%.2fx",
+                        "The fog drifts with the game's wind, turning, gusting and dying "
+                        "down with its mist and smoke, at this multiple of their speed. "
+                        "The wind is measured from the marked sprites in view; with none "
+                        "in view the fog keeps the wind last measured in the area, and "
+                        "before that it drifts by Fog wind. 0: Fog wind only.");
+    ImGui::TextDisabled("The game's wind now: %.2f m/s, followed %d%% (%d sprites)",
+                        std::hypot(s.rt_game_wind_x.load(), s.rt_game_wind_z.load()),
+                        int(s.rt_game_wind_trust.load() * 100.0f + 0.5f),
+                        s.rt_game_wind_sprites.load());
+    FogEdit::LookSlider("Fog glow toward lights##pt", FogEdit::Key::Forward, 0.0f, 0.9f,
+                        "%.2f",
+                        "How much the fog glows when you look toward the moon or a lamp "
+                        "through it (forward scattering). 0: the same from every side.");
+    FogEdit::LookSlider("Share of the glow##pt", FogEdit::Key::ForwardShare, 0.0f, 1.0f,
+                        "%.2f",
+                        "How much of the fog's light takes part in that glow. The rest "
+                        "spreads evenly, so a beam crossing the room still shows from the "
+                        "side. 1: all of it glows toward the light.");
+    FogEdit::LookSlider("Fog ambient light##pt", FogEdit::Key::Ambient, 0.0f, 4.0f, "%.2f",
+                        "The fog's light from the bounced light around it (the same volume "
+                        "that lights smoke and mist). 1: physical.");
+    FogEdit::LookSlider("Fog moon light##pt", FogEdit::Key::Moon, 0.0f, 4.0f, "%.2f",
+                        "The moon's light in the fog, shadowed by the scene (light shafts). "
+                        "1: physical.");
+    FogEdit::LookSlider("Fog lamp light##pt", FogEdit::Key::Lamps, 0.0f, 4.0f, "%.2f",
+                        "The lamps' light in the fog, shadowed by the scene (a lamp's glow "
+                        "and beams). 1: physical.");
+    FogEdit::LookSlider("Fog window beam##pt", FogEdit::Key::WindowBeam, 0.25f, 32.0f,
+                        "%.1fx",
+                        "How bright window beams are in the fog, and only there: the beam "
+                        "of a window that shines (its Window light) and the moon's beam "
+                        "through a tinted window (Window diffusion below 1). Raise this to "
+                        "make a shaft show, not the fog's density or the window's light: "
+                        "surfaces and the rest of the fog stay as they are.");
+    FogEdit::LookSlider("Dust in window beams##pt", FogEdit::Key::BeamDust, 0.0f, 0.1f,
+                        "%.4f",
+                        "Fine dust in the air that only window beams light, per metre. It "
+                        "adds to the fog's density for them alone, so thin air shows a "
+                        "shaft while mist that is already thick barely changes. Fog window "
+                        "beam multiplies instead and makes mist in a beam glare. 0: none.");
+    FogEdit::LookSlider("Fog distance##pt", FogEdit::Key::Distance, 8.0f, 200.0f, "%.0f m",
+                        "How far from the camera this fog is worked out; the sky is fogged "
+                        "to this distance. Shorter puts more of its detail near you. It "
+                        "fades out over its last quarter; past it the Far haze below takes "
+                        "over.");
+    FogEdit::LookColour("Fog colour##pt", FogEdit::Key::ColourR,
+                        "The colour of the fog's own glow (white: the light's colour).");
+    ImGui::SeparatorText("Wisps");
+    WispSettings(s.rt_reactive_mist);
+    ImGui::SeparatorText("Far haze");
+    ImGui::BeginDisabled(keep_game_fog);
+    FogEdit::LookSlider("Far haze density##pt", FogEdit::Key::FarDensity, 0.0f, 0.1f, "%.4f",
+                        "A second layer of fog for the distance, with its own thickness "
+                        "per metre, so the fog above can suit the air near you and this "
+                        "one far streets and rooftops. 0: none. 0.01: half of what lies "
+                        "70 m into the haze is hidden.",
+                        ImGuiSliderFlags_Logarithmic);
+    {
+        // The game's own distance fog here, in this layer's terms.
+        const float amount = s.rt_fog_game_amount, start = s.rt_fog_game_start,
+                    density = s.rt_fog_game_density;
+        ImGui::BeginDisabled(amount <= 0.0f);
+        if (ImGui::Button("Start from the game's fog##far")) {
+            std::printf("Menu: far haze from the game's fog: density %.4f, start %.1f m, at "
+                        "most %.2f\n",
+                        density, start, amount);
+            FogEdit::Set(FogEdit::Key::FarDensity, density);
+            FogEdit::Set(FogEdit::Key::FarStart, start);
+            FogEdit::Set(FogEdit::Key::FarMax, amount);
+        }
+        ImGui::EndDisabled();
+        if (amount > 0.0f) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("density %.4f from %.0f m, at most %.2f", density, start,
+                                amount);
+        }
+        Hint("Copies the density, start and maximum of the game's own distance fog where "
+             "you stand, now lit by the path-traced sky, moon and lights instead of one "
+             "fixed colour. The game's fog stays on top until you turn The game's own fog "
+             "down. Greyed: the game has no distance fog here, or it is not read yet.");
+    }
+    ImGui::BeginDisabled(FogEdit::Value(FogEdit::Key::FarDensity) <= 0.0f);
+    FogEdit::LookSlider("Far haze start##pt", FogEdit::Key::FarStart, 0.0f, 500.0f, "%.0f m",
+                        "How far from you the haze begins. Nearer than this there is none; "
+                        "past it it builds up with distance.");
+    {
+        // The haze's floor is a height in this area's world, so it needs the area.
+        ImGui::BeginDisabled(!FogEdit::AreaKnown());
+        FogEdit::LookCheckbox(
+            "Far haze has a floor##pt", FogEdit::Key::FarFloorOn,
+            "On: the haze lies in the low ground. It is whole at the floor's height and "
+            "below, thins above it (Far haze height) and stays where it is as you climb "
+            "or look round, so a valley seen from above fills while the air up here "
+            "clears. Off: it is whole at your eye level and below wherever you stand, "
+            "which draws a line at the horizon when the height is small.");
+        const float eye = s.rt_camera_at[1];
+        const auto floor_at = [&](float height, const char* from) {
+            std::printf("Menu: far haze floor at %.1f m (%s; the camera is at %.1f m)\n",
+                        height, from, eye);
+            FogEdit::Set(FogEdit::Key::FarFloor, height);
+            FogEdit::Set(FogEdit::Key::FarFloorOn, 1.0f);
+        };
+        ImGui::BeginDisabled(s.rt_probe_hit_valid == 0);
+        if (ImGui::Button("Floor at the picked point##far")) {
+            floor_at(s.rt_probe_hit[1], "the picked point");
+        }
+        ImGui::EndDisabled();
+        Hint("Right-click the lowest ground you can see from here, then press this: the "
+             "floor goes to that point's height. Greyed: nothing is picked.");
+        ImGui::SameLine();
+        if (ImGui::Button("Floor at my eye level##far")) {
+            floor_at(eye, "the camera's height");
+        }
+        Hint("Puts the floor at the height of your eyes. Press it in the lowest place of "
+             "the area, or anywhere and drag the floor down from there.");
+        {
+            // The game's own height fog here, in this layer's terms.
+            const float amount = s.rt_fog_game_floor_amount, under = s.rt_fog_game_floor_under,
+                        span = s.rt_fog_game_floor_span;
+            ImGui::BeginDisabled(amount <= 0.0f);
+            if (ImGui::Button("Floor from the game's height fog##far")) {
+                floor_at(eye - under, "the game's height fog");
+                FogEdit::Set(FogEdit::Key::FarHeight, span / 3.0f);
+            }
+            ImGui::EndDisabled();
+            if (amount > 0.0f) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%.0f m %s you, building up over %.0f m", std::abs(under),
+                                    under >= 0.0f ? "under" : "over", span);
+            }
+            Hint("Puts the floor where the game's own height fog is whole in this area, "
+                 "and sets Far haze height to a third of the height that fog builds up "
+                 "over. Greyed: the game has no fog that thickens downward here, or it is "
+                 "not read yet.");
+        }
+        ImGui::BeginDisabled(FogEdit::Value(FogEdit::Key::FarFloorOn) == 0.0f);
+        FogEdit::LookDrag("Far haze floor##pt", FogEdit::Key::FarFloor, 0.25f, "%.1f m",
+                          "The floor's height in the area's world. Drag it, or "
+                          "Ctrl+click to type. The line below says where that is against "
+                          "your eyes.");
+        {
+            const float under = eye - FogEdit::Value(FogEdit::Key::FarFloor);
+            ImGui::TextDisabled("The floor is %.1f m %s your eyes", std::abs(under),
+                                under >= 0.0f ? "under" : "over");
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+    }
+    FogEdit::LookSlider("Far haze height##pt", FogEdit::Key::FarHeight, 0.0f, 500.0f,
+                        "%.0f m",
+                        "How high over its floor the haze reaches before it thins to a "
+                        "third. With a floor, try half the depth of the valley. Without "
+                        "one this is counted from your eye level: low gives only a band at "
+                        "the horizon, high hazes the sky over. 0: no limit, the haze is as "
+                        "thick at every height.");
+    FogEdit::LookSlider("Far haze most##pt", FogEdit::Key::FarMax, 0.0f, 1.0f, "%.2f",
+                        "The most of the picture the haze may hide, however far away: below "
+                        "1 the far skyline and the sky still show through.");
+    FogEdit::LookSlider("Far haze over the sky##pt", FogEdit::Key::FarOverSky, 0.0f, 1.0f,
+                        "%.2f",
+                        "How much of the haze is laid over the sky itself. The game's sky "
+                        "has its own haze painted in, and this one is dimmer than it, so "
+                        "at 1 a tall haze darkens the sky toward the horizon. 0: the sky "
+                        "is left as drawn and only the scenery takes the haze.");
+    FogEdit::LookSlider("Far haze sky light##pt", FogEdit::Key::FarSky, 0.0f, 4.0f, "%.2f",
+                        "The haze's light from the sky toward the horizon, with the area's "
+                        "sky colour and brightness. Dimmed where the haze lies under a "
+                        "roof or underground.");
+    FogEdit::LookSlider("Far haze moon light##pt", FogEdit::Key::FarSun, 0.0f, 4.0f, "%.2f",
+                        "The moon's (or sun's) light in the haze, brighter looking toward "
+                        "it (Fog glow toward lights). Shadowed only roughly: dark "
+                        "underground, but no light shafts; those come from the fog above.");
+    FogEdit::LookSlider("Far haze lights glow##pt", FogEdit::Key::FarLights, 0.0f, 4.0f,
+                        "%.2f",
+                        "The glow of the area's long distance lights (Placed lights) in the "
+                        "haze around them, without shadows. 0: none.");
+    FogEdit::LookColour("Far haze colour##pt", FogEdit::Key::FarColourR,
+                        "The colour of the haze's own glow (white: the light's colour).");
+    ImGui::EndDisabled(); // Far haze density
+    ImGui::EndDisabled(); // Keep the separate mist controls available with the game's fog.
+    ImGui::SeparatorText("Mist and smoke");
+    SpriteSubsection("Marked mist##pt", MarkedMistSettings, !s.rt_reactive_mist);
+    SpriteSubsection("Marked mist hint##pt", MistHintSettings, !s.rt_reactive_mist);
+    SpriteSubsection("Relit smoke##pt", RelitSmokeSettings);
+    ImGui::SeparatorText("Fog diagnostics");
+    {
+        static const char* const views[] = {"Shaded", "Fog only", "Density", "Transmittance",
+                                            "Far haze only", "Air flow"};
+        const int view = std::clamp(s.rt_fog_view.load(), 0, 5);
+        if (ImGui::BeginCombo("Fog view (debug)##pt", views[view])) {
+            for (int i = 0; i < 6; ++i) {
+                if (ImGui::Selectable(views[i], i == view) && i != view) {
+                    std::printf("Menu: Fog view -> %s\n", views[i]);
+                    s.rt_fog_view = i;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        Hint("Diagnostics, not saved. Fog only: the fog's light alone. Density: how much "
+             "fog lies along each pixel. Transmittance: how much of the scene gets through. "
+             "Far haze only: the far haze's light alone. Air flow needs Fog physics and shows "
+             "air movement in place of the fog. Green where the air moves (full at "
+             "4 m/s), red where the fog is swept away, blue where a moving body grips the "
+             "air or things shelter it from the wind, nothing where the air is still.");
+    }
+    Checkbox("Test: settled fog every other frame##pt", s.rt_fog_rest);
+    Hint("On (the default): a settled fog cell (still air, a full history) takes a new "
+         "sample every other frame, alternating with its neighbours, and keeps its last "
+         "value between; each sample counts double, so the fog follows the light as fast. "
+         "Off: every cell every frame, for comparing. Not saved.");
+    ImGui::EndDisabled();
+}
+
+void VolumetricFogControls(BbSettings::Values& s) {
+    // PT presets own the original fog preferences. Optimization choices apply to every preset.
+    ImGui::SeparatorText("Volumetric fog");
+    if (!PathTracingRequested(s)) {
+        ImGui::TextDisabled("Enable path tracing to use volumetric fog.");
+    } else if (!s.rt_reflect) {
+        ImGui::TextDisabled("Volumetric fog needs reflections.");
+    }
+    ImGui::BeginDisabled(!PathTracingRequested(s) || !s.rt_reflect);
+    if (s.rt_quality == BbSettings::PtQuality::Custom) {
+        Checkbox("Volumetric fog##pt", s.rt_fog);
+        Hint("Lets lamps and the sky light the fog, creating shadows and shafts of light.");
+        ImGui::BeginDisabled(!s.rt_fog);
+        Checkbox("Keep game's own fog##pt", s.rt_keep_game_fog);
+        Hint("Keeps the game's original distant fog and adds nearby mist. Turn this off to use "
+             "the fog designed for each area.");
+        static constexpr const char* fog_levels[BbSettings::FogQualityCount] = {
+            "Coarse (fast)", "Normal", "Fine", "Very fine (slow)", "Ultra (slowest)"};
+        const int fog_quality =
+            std::clamp(s.rt_fog_quality.load(), 0, BbSettings::FogQualityCount - 1);
+        if (ImGui::BeginCombo("Fog quality##pt", fog_levels[fog_quality])) {
+            for (int i = 0; i < BbSettings::FogQualityCount; ++i) {
+                const bool selected = i == fog_quality;
+                if (ImGui::Selectable(fog_levels[i], selected) && !selected) {
+                    Store(s.rt_fog_quality, i, true);
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        Hint("Higher settings make wisps and shafts of light clearer, but can lower frame rate "
+             "and use more video memory.");
+        Checkbox("Reactive ground mist##pt", s.rt_reactive_mist);
+        Hint("Replaces some of the game's flat mist effects with mist that flows along the ground. "
+             "Turn this off to keep the original effects.");
+        Checkbox("Fog physics##pt", s.rt_fog_physics);
+        Hint("You, enemies and gunshots can push fog aside and leave trails.");
+        ImGui::EndDisabled();
+    } else {
+        ImGui::TextDisabled("Fog is %s in this preset. Select Custom in Path tracing to edit it.",
+                            s.rt_fog ? "on" : "off");
+    }
+
+    ImGui::SeparatorText("Fog optimization");
+    ImGui::BeginDisabled(!s.rt_fog);
+    ImGui::BeginDisabled(!s.rt_fog_physics);
+    int area = s.rt_fog_physics_area;
+    const bool area_changed = ImGui::SliderInt("Fog physics area", &area, BbSettings::FogPhysicsMin,
+                                               BbSettings::FogPhysicsMax, "%d m", ImGuiSliderFlags_AlwaysClamp);
+    Store(s.rt_fog_physics_area, area, area_changed);
+    Hint("Sets how far fog reacts to movement. A 20 m area reaches about 10 m to each side "
+         "of the camera. Smaller areas can improve frame rate without reducing nearby detail.");
+    ImGui::EndDisabled();
+    Checkbox("Update offscreen fog lighting less often", s.rt_fog_slow_offscreen);
+    Hint("Saves work by updating lighting in settled fog outside your view every 16 frames "
+         "instead of 4. Fog in view still updates at the usual speed.");
+    Checkbox("Fewer nearby fog layers", s.rt_fog_pair_near_layers);
+    Hint("Can improve frame rate by using less lighting detail within 4 m of the camera. "
+         "Turn this off if nearby mist or light shafts look too soft.");
+    Checkbox("Parallel fog filter", s.rt_fog_parallel_filter);
+    Hint("Lets the graphics card process several fog layers at once. This can improve frame rate "
+         "while keeping the same level of detail.");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+}
+
 bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
     const bool visible = ImGui::BeginChild("World Editor", content_size);
     if (visible) {
@@ -2282,7 +2707,7 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                      "edges, and the shafts widen with the distance. The light fades to nothing "
                      "at Light reach from the rectangle. In the fog the beam is as bright as "
                      "the area's Fog window beam and Dust in window beams make the windows' "
-                     "(Volumetric fog). Whatever stands between the rectangle and a point "
+                     "(Fog appearance). Whatever stands between the rectangle and a point "
                      "shadows it, so keep the rectangle clear of walls on its lit side. The 32 "
                      "window lights and beams nearest the camera shine at once.");
             }
@@ -2689,7 +3114,7 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
             const bool foliage_kind =
                 (Vulkan::RtMeshMarks::Kinds[kind].bit &
                  (Vulkan::RtMeshMarks::Foliage | Vulkan::RtMeshMarks::NotFoliage)) != 0;
-            const bool manual_foliage = s.rt_debug_manual_static_foliage;
+            const bool manual_foliage = s.rt_manual_static_foliage;
             // The picked mesh's lines (one to three) sit in a space of fixed height, so the
             // controls below stay put as meshes come and go under the cursor.
             const float picked_top = ImGui::GetCursorPosY();
@@ -2731,7 +3156,7 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                 }
             }
             if (foliage_kind && manual_foliage) {
-                ImGui::TextDisabled("Manual static foliage: choose Foliage and Every copy of its model.");
+                ImGui::TextDisabled("Choose Foliage and Every copy of its model to mark all matching plants.");
             }
             if (const float left = picked_top + ImGui::GetTextLineHeightWithSpacing() * 3.0f -
                                    ImGui::GetCursorPosY();
@@ -2969,269 +3394,9 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                  "Starts off each time you launch the game.");
         }
 
-        ImGui::SeparatorText("Volumetric fog");
-        if (!s.rt_fog || !s.rt_reflect) {
-            ImGui::TextDisabled("Enable reflections and volumetric fog to preview these settings.");
-        }
+        // Area edits belong with the other world overrides. The fog tab only changes global settings.
+        FogAppearanceControls(s);
         ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect);
-        const bool keep_game_fog = s.rt_keep_game_fog;
-        if (keep_game_fog) {
-            ImGui::TextWrapped("Keep game's own fog overrides the game's fog strength and "
-                               "turns off far haze. Turn it off in Custom to edit those settings.");
-        }
-        // The fog per area (RtAreaFog): whose look is in use here, and buttons to undo it.
-        {
-            using BbSettings::FogLook::Bit;
-            using BbSettings::FogLook::Key;
-            const int area = s.rt_fog_area_map, areas = s.rt_fog_area_count;
-            const BbSettings::FogLook::Mask own = s.rt_fog_area_own,
-                                            shared = s.rt_fog_area_shared;
-            // A colour's three keys count once.
-            const BbSettings::FogLook::Mask colour_tails =
-                Bit(Key::ColourG) | Bit(Key::ColourB) | Bit(Key::FarColourG) | Bit(Key::FarColourB);
-            const int keys = std::popcount(own & ~colour_tails);
-            const int shared_keys = std::popcount(shared & ~colour_tails);
-            const std::string here = AreaText(area);
-            if (area == 0) {
-                ImGui::TextDisabled("Area not known yet: the fog values below are the defaults, "
-                                    "rt_areas.txt's area 0 (fog of their own: %d areas and "
-                                    "times of day)",
-                                    areas);
-            } else if (own != 0 || shared != 0) {
-                ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f),
-                                   "%s: %d fog value%s of its own, %d the area's for every time "
-                                   "of day",
-                                   here.c_str(), keys, keys == 1 ? "" : "s", shared_keys);
-            } else {
-                ImGui::TextDisabled("%s: the default fog", here.c_str());
-            }
-            ImGui::BeginDisabled(area == 0 || own == 0);
-            if (ImGui::Button("Use the defaults here##fog")) {
-                std::printf("Menu: %s's own fog removed\n", here.c_str());
-                s.rt_fog_action = 3;
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(area == 0 || (own == 0 && shared == 0));
-            if (ImGui::Button("Make this area's fog the defaults##fog")) {
-                // Writes the look in use to area 0 of rt_areas.txt (every key). This area keeps
-                // its own values, so a later change of the defaults leaves it as it is.
-                s.rt_fog_action = 4;
-                std::printf("Menu: %s's fog made the defaults\n", here.c_str());
-            }
-            ImGui::EndDisabled();
-            Hint("A fog value with a marker shows the value in use where you stand. Moving it "
-                 "makes it this area's own at this time of "
-                 "day, marked 'own' (saved in rt_areas.txt when you let go). A value marked "
-                 "'area' is kept by the area for every time of day. The other values follow the "
-                 "defaults: area 0 of rt_areas.txt, then bbport.ini. Click a marker to remove "
-                 "that value. Use the defaults here: removes this time of day's own fog values. "
-                 "Make this area's fog the defaults: writes the look here to area 0 for every "
-                 "area without its own. This area keeps its values.");
-        }
-        ImGui::BeginDisabled(keep_game_fog);
-        {
-            FogEdit::LookSlider("The game's own fog##pt", FogEdit::Key::GameFog, 0.0f, 1.0f, "%.2f",
-                                "How much of the game's own distance and height fog stays "
-                                "while the volumetric fog runs. 1: as the game draws it, under "
-                                "the volumetric fog. 0: gone, and the game's backdrop pieces, "
-                                "which it fogs less, fog like the rest. With the volumetric "
-                                "fog off the game's fog is never touched.");
-        }
-        ImGui::EndDisabled();
-        FogEdit::LookSlider("Fog density##pt", FogEdit::Key::Density, 0.0f, 0.1f, "%.4f",
-                            "How thick the fog is at the ground everywhere, per metre. 0.015: "
-                            "a tenth of the light is lost over 7 m.");
-        FogEdit::LookSlider("Fog height##pt", FogEdit::Key::Height, 0.1f, 20.0f, "%.1f m",
-                            "How high over the ground the fog reaches before it thins to a "
-                            "third. The ground is taken as 1.7 m under the camera.");
-        FogEdit::LookSlider("Fog wind##pt", FogEdit::Key::Wind, 0.0f, 5.0f, "%.2f m/s",
-                            "How fast the fog's wisps drift when the game's wind is not "
-                            "followed: with the slider below at 0, or before any marked "
-                            "sprite in the area has shown the wind. The direction is the "
-                            "fog's own, not the game's.");
-        FogEdit::LookSlider("Fog follows the game's wind##pt", FogEdit::Key::WindFollow, 0.0f,
-                            10.0f, "%.2fx",
-                            "The fog drifts with the game's wind, turning, gusting and dying "
-                            "down with its mist and smoke, at this multiple of their speed. "
-                            "The wind is measured from the marked sprites in view; with none "
-                            "in view the fog keeps the wind last measured in the area, and "
-                            "before that it drifts by Fog wind. 0: Fog wind only.");
-        ImGui::TextDisabled("The game's wind now: %.2f m/s, followed %d%% (%d sprites)",
-                            std::hypot(s.rt_game_wind_x.load(), s.rt_game_wind_z.load()),
-                            int(s.rt_game_wind_trust.load() * 100.0f + 0.5f),
-                            s.rt_game_wind_sprites.load());
-        FogEdit::LookSlider("Fog glow toward lights##pt", FogEdit::Key::Forward, 0.0f, 0.9f,
-                            "%.2f",
-                            "How much the fog glows when you look toward the moon or a lamp "
-                            "through it (forward scattering). 0: the same from every side.");
-        FogEdit::LookSlider("Share of the glow##pt", FogEdit::Key::ForwardShare, 0.0f, 1.0f,
-                            "%.2f",
-                            "How much of the fog's light takes part in that glow. The rest "
-                            "spreads evenly, so a beam crossing the room still shows from the "
-                            "side. 1: all of it glows toward the light.");
-        FogEdit::LookSlider("Fog ambient light##pt", FogEdit::Key::Ambient, 0.0f, 4.0f, "%.2f",
-                            "The fog's light from the bounced light around it (the same volume "
-                            "that lights smoke and mist). 1: physical.");
-        FogEdit::LookSlider("Fog moon light##pt", FogEdit::Key::Moon, 0.0f, 4.0f, "%.2f",
-                            "The moon's light in the fog, shadowed by the scene (light shafts). "
-                            "1: physical.");
-        FogEdit::LookSlider("Fog lamp light##pt", FogEdit::Key::Lamps, 0.0f, 4.0f, "%.2f",
-                            "The lamps' light in the fog, shadowed by the scene (a lamp's glow "
-                            "and beams). 1: physical.");
-        FogEdit::LookSlider("Fog window beam##pt", FogEdit::Key::WindowBeam, 0.25f, 32.0f,
-                            "%.1fx",
-                            "How bright window beams are in the fog, and only there: the beam "
-                            "of a window that shines (its Window light) and the moon's beam "
-                            "through a tinted window (Window diffusion below 1). Raise this to "
-                            "make a shaft show, not the fog's density or the window's light: "
-                            "surfaces and the rest of the fog stay as they are.");
-        FogEdit::LookSlider("Dust in window beams##pt", FogEdit::Key::BeamDust, 0.0f, 0.1f,
-                            "%.4f",
-                            "Fine dust in the air that only window beams light, per metre. It "
-                            "adds to the fog's density for them alone, so thin air shows a "
-                            "shaft while mist that is already thick barely changes. Fog window "
-                            "beam multiplies instead and makes mist in a beam glare. 0: none.");
-        FogEdit::LookSlider("Fog distance##pt", FogEdit::Key::Distance, 8.0f, 200.0f, "%.0f m",
-                            "How far from the camera this fog is worked out; the sky is fogged "
-                            "to this distance. Shorter puts more of its detail near you. It "
-                            "fades out over its last quarter; past it the Far haze below takes "
-                            "over.");
-        FogEdit::LookColour("Fog colour##pt", FogEdit::Key::ColourR,
-                            "The colour of the fog's own glow (white: the light's colour).");
-        ImGui::SeparatorText("Wisps");
-        WispSettings(s.rt_reactive_mist);
-        ImGui::SeparatorText("Far haze");
-        ImGui::BeginDisabled(keep_game_fog);
-        FogEdit::LookSlider("Far haze density##pt", FogEdit::Key::FarDensity, 0.0f, 0.1f, "%.4f",
-                            "A second layer of fog for the distance, with its own thickness "
-                            "per metre, so the fog above can suit the air near you and this "
-                            "one far streets and rooftops. 0: none. 0.01: half of what lies "
-                            "70 m into the haze is hidden.",
-                            ImGuiSliderFlags_Logarithmic);
-        {
-            // The game's own distance fog here, in this layer's terms.
-            const float amount = s.rt_fog_game_amount, start = s.rt_fog_game_start,
-                        density = s.rt_fog_game_density;
-            ImGui::BeginDisabled(amount <= 0.0f);
-            if (ImGui::Button("Start from the game's fog##far")) {
-                std::printf("Menu: far haze from the game's fog: density %.4f, start %.1f m, at "
-                            "most %.2f\n",
-                            density, start, amount);
-                FogEdit::Set(FogEdit::Key::FarDensity, density);
-                FogEdit::Set(FogEdit::Key::FarStart, start);
-                FogEdit::Set(FogEdit::Key::FarMax, amount);
-            }
-            ImGui::EndDisabled();
-            if (amount > 0.0f) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("density %.4f from %.0f m, at most %.2f", density, start,
-                                    amount);
-            }
-            Hint("Copies the density, start and maximum of the game's own distance fog where "
-                 "you stand, now lit by the path-traced sky, moon and lights instead of one "
-                 "fixed colour. The game's fog stays on top until you turn The game's own fog "
-                 "down. Greyed: the game has no distance fog here, or it is not read yet.");
-        }
-        ImGui::BeginDisabled(FogEdit::Value(FogEdit::Key::FarDensity) <= 0.0f);
-        FogEdit::LookSlider("Far haze start##pt", FogEdit::Key::FarStart, 0.0f, 500.0f, "%.0f m",
-                            "How far from you the haze begins. Nearer than this there is none; "
-                            "past it it builds up with distance.");
-        {
-            // The haze's floor is a height in this area's world, so it needs the area.
-            ImGui::BeginDisabled(!FogEdit::AreaKnown());
-            FogEdit::LookCheckbox(
-                "Far haze has a floor##pt", FogEdit::Key::FarFloorOn,
-                "On: the haze lies in the low ground. It is whole at the floor's height and "
-                "below, thins above it (Far haze height) and stays where it is as you climb "
-                "or look round, so a valley seen from above fills while the air up here "
-                "clears. Off: it is whole at your eye level and below wherever you stand, "
-                "which draws a line at the horizon when the height is small.");
-            const float eye = s.rt_camera_at[1];
-            const auto floor_at = [&](float height, const char* from) {
-                std::printf("Menu: far haze floor at %.1f m (%s; the camera is at %.1f m)\n",
-                            height, from, eye);
-                FogEdit::Set(FogEdit::Key::FarFloor, height);
-                FogEdit::Set(FogEdit::Key::FarFloorOn, 1.0f);
-            };
-            ImGui::BeginDisabled(s.rt_probe_hit_valid == 0);
-            if (ImGui::Button("Floor at the picked point##far")) {
-                floor_at(s.rt_probe_hit[1], "the picked point");
-            }
-            ImGui::EndDisabled();
-            Hint("Right-click the lowest ground you can see from here, then press this: the "
-                 "floor goes to that point's height. Greyed: nothing is picked.");
-            ImGui::SameLine();
-            if (ImGui::Button("Floor at my eye level##far")) {
-                floor_at(eye, "the camera's height");
-            }
-            Hint("Puts the floor at the height of your eyes. Press it in the lowest place of "
-                 "the area, or anywhere and drag the floor down from there.");
-            {
-                // The game's own height fog here, in this layer's terms.
-                const float amount = s.rt_fog_game_floor_amount, under = s.rt_fog_game_floor_under,
-                            span = s.rt_fog_game_floor_span;
-                ImGui::BeginDisabled(amount <= 0.0f);
-                if (ImGui::Button("Floor from the game's height fog##far")) {
-                    floor_at(eye - under, "the game's height fog");
-                    FogEdit::Set(FogEdit::Key::FarHeight, span / 3.0f);
-                }
-                ImGui::EndDisabled();
-                if (amount > 0.0f) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%.0f m %s you, building up over %.0f m", std::abs(under),
-                                        under >= 0.0f ? "under" : "over", span);
-                }
-                Hint("Puts the floor where the game's own height fog is whole in this area, "
-                     "and sets Far haze height to a third of the height that fog builds up "
-                     "over. Greyed: the game has no fog that thickens downward here, or it is "
-                     "not read yet.");
-            }
-            ImGui::BeginDisabled(FogEdit::Value(FogEdit::Key::FarFloorOn) == 0.0f);
-            FogEdit::LookDrag("Far haze floor##pt", FogEdit::Key::FarFloor, 0.25f, "%.1f m",
-                              "The floor's height in the area's world. Drag it, or "
-                              "Ctrl+click to type. The line below says where that is against "
-                              "your eyes.");
-            {
-                const float under = eye - FogEdit::Value(FogEdit::Key::FarFloor);
-                ImGui::TextDisabled("The floor is %.1f m %s your eyes", std::abs(under),
-                                    under >= 0.0f ? "under" : "over");
-            }
-            ImGui::EndDisabled();
-            ImGui::EndDisabled();
-        }
-        FogEdit::LookSlider("Far haze height##pt", FogEdit::Key::FarHeight, 0.0f, 500.0f,
-                            "%.0f m",
-                            "How high over its floor the haze reaches before it thins to a "
-                            "third. With a floor, try half the depth of the valley. Without "
-                            "one this is counted from your eye level: low gives only a band at "
-                            "the horizon, high hazes the sky over. 0: no limit, the haze is as "
-                            "thick at every height.");
-        FogEdit::LookSlider("Far haze most##pt", FogEdit::Key::FarMax, 0.0f, 1.0f, "%.2f",
-                            "The most of the picture the haze may hide, however far away: below "
-                            "1 the far skyline and the sky still show through.");
-        FogEdit::LookSlider("Far haze over the sky##pt", FogEdit::Key::FarOverSky, 0.0f, 1.0f,
-                            "%.2f",
-                            "How much of the haze is laid over the sky itself. The game's sky "
-                            "has its own haze painted in, and this one is dimmer than it, so "
-                            "at 1 a tall haze darkens the sky toward the horizon. 0: the sky "
-                            "is left as drawn and only the scenery takes the haze.");
-        FogEdit::LookSlider("Far haze sky light##pt", FogEdit::Key::FarSky, 0.0f, 4.0f, "%.2f",
-                            "The haze's light from the sky toward the horizon, with the area's "
-                            "sky colour and brightness. Dimmed where the haze lies under a "
-                            "roof or underground.");
-        FogEdit::LookSlider("Far haze moon light##pt", FogEdit::Key::FarSun, 0.0f, 4.0f, "%.2f",
-                            "The moon's (or sun's) light in the haze, brighter looking toward "
-                            "it (Fog glow toward lights). Shadowed only roughly: dark "
-                            "underground, but no light shafts; those come from the fog above.");
-        FogEdit::LookSlider("Far haze lights glow##pt", FogEdit::Key::FarLights, 0.0f, 4.0f,
-                            "%.2f",
-                            "The glow of the area's long distance lights (Placed lights) in the "
-                            "haze around them, without shadows. 0: none.");
-        FogEdit::LookColour("Far haze colour##pt", FogEdit::Key::FarColourR,
-                            "The colour of the haze's own glow (white: the light's colour).");
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
         ImGui::SeparatorText("The game's sprites and overlays");
         // Sprite marks: the sprite textures under the probe (hovered with the menu open), each
         // with buttons to mark it, then the marks of each kind with their unmark buttons.
@@ -3458,8 +3623,8 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                  "leave fog of its own. Lit: the same light on the sprite and nothing else, for "
                  "hit smoke, splashes and the like. As the game draws it: never lit. Mist "
                  "hint: the sprite only tells the fog where ground mist belongs, and is left "
-                 "out while that mist runs (Marked mist hint, below). Turning off Reactive ground "
-                 "mist restores both kinds of sprites with path-traced lighting. Light source: "
+                 "out while that mist runs (Marked mist hint under Mist and smoke). Turning off "
+                 "Reactive ground mist restores both kinds with path-traced lighting. Light source: "
                  "the sprite "
                  "is drawn as before and shines, such as a flame, embers or a lamp's glow. Its "
                  "bursts punch the fog: a separate mark, beside any of those (see Sprite bursts "
@@ -3678,48 +3843,11 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
             }
         }
         ImGui::SeparatorText("Marked sprites");
-        const auto subsection = [](const char* title, void (*controls)(), bool disabled = false) {
-            if (ImGui::TreeNodeEx(title, ImGuiTreeNodeFlags_DefaultOpen)) {
-                ImGui::BeginDisabled(disabled);
-                controls();
-                ImGui::EndDisabled();
-                ImGui::TreePop();
-            }
-        };
-        subsection("Marked mist##pt", MarkedMistSettings, !s.rt_reactive_mist);
-        subsection("Marked mist hint##pt", MistHintSettings, !s.rt_reactive_mist);
-        subsection("Lit sprites##pt", LitSpriteSettings);
-        subsection("Relit smoke##pt", RelitSmokeSettings);
+        SpriteSubsection("Lit sprites##pt", LitSpriteSettings);
         Checkbox("Show sprite marks (debug)##pt", s.rt_particle_debug);
         Hint("Paints every sprite flat: white where a marked mist texture is taken by the fog, "
              "pink for a lit sprite or relit smoke, any other sprite one colour per texture. "
              "Hovering a sprite with the menu open logs its colour, alpha, mark and texture.");
-        {
-            static const char* const views[] = {"Shaded", "Fog only", "Density", "Transmittance",
-                                                "Far haze only", "Air flow"};
-            const int view = std::clamp(s.rt_fog_view.load(), 0, 5);
-            if (ImGui::BeginCombo("Fog view (debug)##pt", views[view])) {
-                for (int i = 0; i < 6; ++i) {
-                    if (ImGui::Selectable(views[i], i == view) && i != view) {
-                        std::printf("Menu: Fog view -> %s\n", views[i]);
-                        s.rt_fog_view = i;
-                    }
-                }
-                ImGui::EndCombo();
-            }
-            Hint("Diagnostics, not saved. Fog only: the fog's light alone. Density: how much "
-                 "fog lies along each pixel. Transmittance: how much of the scene gets through. "
-                 "Far haze only: the far haze's light alone. Air flow needs Fog physics and shows "
-                 "air movement in place of the fog. Green where the air moves (full at "
-                 "4 m/s), red where the fog is swept away, blue where a moving body grips the "
-                 "air or things shelter it from the wind, nothing where the air is still.");
-        }
-        Checkbox("Test: settled fog every other frame##pt", s.rt_fog_rest);
-        Hint("On (the default): a settled fog cell (still air, a full history) takes a new "
-             "sample every other frame, alternating with its neighbours, and keeps its last "
-             "value between; each sample counts double, so the fog follows the light as fast. "
-             "Off: every cell every frame, for comparing. Not saved.");
-        FogEdit::Finish();
         ImGui::EndDisabled();
 
         ImGui::SeparatorText("Water");
@@ -3930,15 +4058,7 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         ImGui::EndDisabled();
 #ifndef BB_PT_PUBLIC
-        ImGui::BeginDisabled(!s.rt_reflect);
-        bool stable_reflections = s.rt_debug_stable_reflections;
-        if (ImGui::Checkbox("Stabilize rough reflections", &stable_reflections)) {
-            LogToggle("Stabilize rough reflections", stable_reflections);
-            s.rt_debug_stable_reflections = stable_reflections;
-        }
-        Hint("Optionally smooths rough reflections across frames and starts off each launch. "
-             "With Probabilistic sampling, it can cause bright flicker in motion.");
-        ImGui::EndDisabled();
+        DebugLightSamplingControls(s);
         ImGui::BeginDisabled(!s.rt_reflect);
         bool marked_glass = s.rt_debug_marked_glass;
         if (ImGui::Checkbox("Marked glass only", &marked_glass)) {
@@ -3987,21 +4107,6 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         Hint("Lets newly drawn static cutouts retry when this frame's capture space is full. "
              "Applies for this session.");
-        constexpr const char* foliage_modes[] = {"Automatic", "Manual static foliage"};
-        const int foliage_mode = s.rt_debug_manual_static_foliage ? 1 : 0;
-        if (ImGui::BeginCombo("Foliage classification", foliage_modes[foliage_mode])) {
-            for (int mode = 0; mode < 2; ++mode) {
-                if (ImGui::Selectable(foliage_modes[mode], mode == foliage_mode) &&
-                    mode != foliage_mode) {
-                    std::printf("Menu: Foliage classification -> %s\n", foliage_modes[mode]);
-                    s.rt_debug_manual_static_foliage = mode == 1;
-                }
-            }
-            ImGui::EndCombo();
-        }
-        Hint("In Manual static foliage, only static meshes marked Foliage get leaf lighting. "
-             "Cutout holes and moving tree rules still apply. To mark a model, go to World Editor, "
-             "then Mesh marks, choose Foliage and Every copy of its model. Applies for this session.");
         bool merge_foliage = s.rt_debug_merge_foliage;
         if (ImGui::Checkbox("Merge settled foliage", &merge_foliage)) {
             LogToggle("Merge settled foliage", merge_foliage);
@@ -4035,7 +4140,7 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
              "Cutout holes and character facing still apply. Requires Characters shadow nearby "
              "lamps. Applies for this session.");
         ImGui::EndDisabled();
-#ifdef BB_SHARC
+#if defined(BB_SHARC) && !defined(BB_PT_PUBLIC)
         bool sharc = s.rt_debug_sharc;
         if (ImGui::Checkbox("SHaRC diffuse cache", &sharc)) {
             LogToggle("SHaRC diffuse cache", sharc);
@@ -4096,46 +4201,6 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Uses the sky map for diffuse bounces and sky lighting in fog. Switch off to use "
              "uniform sky lighting for those effects. Reflections still use their sky map. "
              "Applies for this session.");
-        ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect || !s.rt_fog_physics);
-        bool local_fog_flow = s.rt_debug_local_fog_flow;
-        if (ImGui::Checkbox("Smaller fog physics area", &local_fog_flow)) {
-            LogToggle("Smaller fog physics area", local_fog_flow);
-            s.rt_debug_local_fog_flow = local_fog_flow;
-        }
-        Hint("Reduces the width and depth of moving air around the camera from 32 to 20 metres. "
-             "Nearby fog still reacts to movement and gunfire, and fog farther away is still lit. "
-             "Applies for this session.");
-        ImGui::EndDisabled();
-        ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect);
-        bool slow_offscreen_fog_light = s.rt_debug_slow_offscreen_fog_light;
-        if (ImGui::Checkbox("Update offscreen fog lighting less often", &slow_offscreen_fog_light)) {
-            LogToggle("Update offscreen fog lighting less often", slow_offscreen_fog_light);
-            s.rt_debug_slow_offscreen_fog_light = slow_offscreen_fog_light;
-        }
-        Hint("Updates established offscreen ambient lighting cells every 16 frames instead of 4. "
-             "Nearby cells and cells in view keep their usual update rate. Applies for this session.");
-        bool pair_near_fog_layers = s.rt_debug_pair_near_fog_layers;
-        if (ImGui::Checkbox("Fewer nearby fog layers", &pair_near_fog_layers)) {
-            LogToggle("Fewer nearby fog layers", pair_near_fog_layers);
-            s.rt_debug_pair_near_fog_layers = pair_near_fog_layers;
-        }
-        Hint("Shares one sample between two adjacent fog layers within 4 m of the camera. "
-             "Distant layers keep their own samples. Applies for this session.");
-        bool parallel_fog_filter = s.rt_debug_parallel_fog_filter;
-        if (ImGui::Checkbox("Parallel fog filter", &parallel_fog_filter)) {
-            LogToggle("Parallel fog filter", parallel_fog_filter);
-            s.rt_debug_parallel_fog_filter = parallel_fog_filter;
-        }
-        Hint("Filters fog depth layers in parallel before integrating the fog. "
-             "Applies for this session.");
-        bool gpu_fog_counters = s.rt_debug_gpu_fog_counters;
-        if (ImGui::Checkbox("GPU-local fog counters", &gpu_fog_counters)) {
-            LogToggle("GPU-local fog counters", gpu_fog_counters);
-            s.rt_debug_gpu_fog_counters = gpu_fog_counters;
-        }
-        Hint("Accumulates fog diagnostics on the GPU and reads them back periodically. "
-             "Turn off for comparison. Fog quality is the same in both modes.");
-        ImGui::EndDisabled();
 #endif
         {
             static const char* views[] = {"All light", "Direct light only",
@@ -4598,7 +4663,7 @@ void Menu() {
 #else
     bool world_editor_visible = false;
     bool compare = false;
-    if (ImGui::BeginTabBar("Settings tabs")) {
+    if (ImGui::BeginTabBar("Settings tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
         // Scrolling a long section must leave the tab bar and shared actions in reach.
         const ImVec2 content_size(0.0f, -ImGui::GetFrameHeightWithSpacing());
         if (ImGui::BeginTabItem("Graphics")) {
@@ -4613,6 +4678,13 @@ void Menu() {
         if (ImGui::BeginTabItem("Path tracing")) {
             if (ImGui::BeginChild("Path tracing", content_size)) {
                 PathTracingControls(s);
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Volumetric fog")) {
+            if (ImGui::BeginChild("Volumetric fog", content_size)) {
+                VolumetricFogControls(s);
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
@@ -6052,6 +6124,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
         WarningBanner();
     }
     TrophyPopup();
+#ifndef BB_PT_PUBLIC
+    FogEdit::Finish();
+#endif
     SaveChanges();
     ImGui::Render();
 

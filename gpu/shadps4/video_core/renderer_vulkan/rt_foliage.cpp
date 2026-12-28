@@ -282,7 +282,7 @@ bool RtFoliage::Record(const Images& images, const CameraMotion::View& view,
         .probe = probe[0] >= 0 && probe[1] >= 0 ? u32(probe[0]) | (u32(probe[1]) << 16) : ~0u,
         .pick = options.pick_target == 1 ? 1u : 0u,
 #ifndef BB_PT_PUBLIC
-        .stage = BbSettings::Get().rt_debug_manual_static_foliage.load() ? 1u : 0u,
+        .stage = BbSettings::Get().rt_manual_static_foliage.load() ? 1u : 0u,
 #endif
     };
     reported_probe = probe;

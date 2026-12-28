@@ -497,11 +497,10 @@ public:
             bool reactive_mist = true; ///< marked mist can feed and be replaced by fog
             bool physics = true; ///< moving objects and impacts can disturb the fog
 #ifndef BB_PT_PUBLIC
-            bool local_flow = false; ///< use a narrower airflow grid at the same cell spacing
+            u32 physics_area = 32; ///< width in metres at a fixed 25 cm cell spacing
             bool slow_offscreen_light = false;
             bool pair_near_layers = false;
             bool parallel_filter = false;
-            bool gpu_counters = true; ///< batch fog diagnostics in device memory
 #endif
             [[nodiscard]] bool PhysicsActive() const {
                 return on && physics && RtTuning::FogFlow > 0.0f;
@@ -1728,10 +1727,6 @@ private:
     std::array<u32, FogAirWords> fog_air_read{};
     std::array<u64, FogAirWords> fog_air_sums{};
     u32 fog_air_frames = 0;
-#ifndef BB_PT_PUBLIC
-    bool fog_air_stats_slow_offscreen = false;
-    u32 fog_air_stats_skip = 0;
-#endif
     /// The window lights' beam maps (FOG_BEAMS; docs/RT_SHADOWS.md, "Beam maps"): per window
     /// light slot a square of columns across its box, seen along the beam. A column holds where
     /// it meets the window's glass and where the light beyond lands (m along the beam), or -1
@@ -2002,15 +1997,15 @@ private:
     static constexpr u32 StatsFlowStirred = StatsNoise + NoiseWords;
     static_assert(StatsFlowStirred < StatsWords);
 #ifndef BB_PT_PUBLIC
-    // Only the high-frequency fog diagnostics use this buffer. One completed batch can be
-    // read while the GPU accumulates the next, without waiting for a frame to finish.
+    // The GPU counts in the tail of the fog parameter buffer while the CPU reads the last batch.
     struct FogCounters {
-        std::unique_ptr<RtBuffer> device, readback;
+        std::unique_ptr<RtBuffer> readback;
         std::array<u32, StatsWords> totals{};
         u64 tick = 0;
         u32 frames = 0, pending = 0;
         u32 area = 0;
-        bool active = false, failed = false, slow = false, local = false;
+        u32 physics_area = 0;
+        bool slow = false;
         bool air = false, flow = false, mist = false;
     } fog_counters;
     u32 BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, bool air, bool flow,

@@ -338,7 +338,8 @@ constexpr std::array<u32, 3> FogAirCells{96, 32, 96};
 constexpr float FogAirCellSize = 1.0f;
 constexpr std::array<s32, 3> FogAirCellsBelow{48, 12, 48};
 constexpr u64 FogAirCellCount = u64(FogAirCells[0]) * FogAirCells[1] * FogAirCells[2];
-constexpr u32 FogAirRays = 160, FogAirEveryShown = 1, FogAirEveryElse = 4;
+constexpr u32 FogAirRays = 160, FogAirEveryShown = 1, FogAirEveryElse = 4, FogAirEveryStable = 16;
+static_assert(FogAirEveryStable % FogAirEveryElse == 0); // stable cells skip scheduled turns
 constexpr s32 FogAirStageScan = 0, FogAirStageRays = 1;
 /// The grid starts afresh after this long without a run (s), such as a load or another map.
 constexpr float FogAirForgetAfter = 0.5f;
@@ -347,7 +348,7 @@ constexpr float FogAirForgetAfter = 0.5f;
 constexpr u32 FogBeamMapSize = 128;
 constexpr u64 FogBeamMapBytes =
     u64(RtBounce::MaxWindowLights) * FogBeamMapSize * FogBeamMapSize * 2 * sizeof(float);
-/// The fog's flow (FOG_FLOW in rt_bounce.comp): the air grid's cells (x, y, z), a cell's size
+/// The fog's flow (FOG_FLOW in rt_bounce.comp): the largest grid (x, y, z), a cell's size
 /// (m) and the cells below the camera's on each axis (16 m to each side, 5.5 m below, 2.5 m
 /// above). The flow eases out over the outer 2 m; the room below keeps the ground mist out of
 /// that margin when the camera looks down from above the hunter. The pressure solve's Jacobi
@@ -357,10 +358,15 @@ constexpr float FogFlowCellSize = 0.25f;
 constexpr s32 FogFlowCellsBelow = 22;
 constexpr u64 FogFlowCellCount = u64(FogFlowCells[0]) * FogFlowCells[1] * FogFlowCells[2];
 #ifndef BB_PT_PUBLIC
-constexpr std::array<u32, 3> FogLocalFlowCells{80, FogFlowCells[1], 80};
-static_assert(FogLocalFlowCells[0] <= FogFlowCells[0] &&
-              FogLocalFlowCells[2] <= FogFlowCells[2]);
-static_assert(FogLocalFlowCells[0] % 2 == 0 && FogLocalFlowCells[2] % 2 == 0);
+// Keep the allocation fixed and dispatch just the selected width. Four cells per metre keep
+// even the odd metre widths centred and preserve the grid's height and resolution.
+constexpr std::array<u32, 3> FogFlowGrid(u32 metres) {
+    const u32 side = std::clamp<u32>(metres, BbSettings::FogPhysicsMin, BbSettings::FogPhysicsMax) * 4u;
+    return {side, FogFlowCells[1], side};
+}
+static_assert(FogFlowCellSize * 4.0f == 1.0f && FogFlowGrid(32) == FogFlowCells);
+static_assert(FogFlowGrid(4)[0] == 64 && FogFlowGrid(16)[0] == 64 && FogFlowGrid(17)[0] == 68);
+static_assert(FogFlowGrid(20)[0] == 80 && FogFlowGrid(33) == FogFlowCells);
 #endif
 constexpr s32 FogFlowIterations = 12;
 static_assert(FogFlowIterations % 2 == 0);
@@ -453,8 +459,8 @@ u32 FogNearLayerPairs(u32 layers, float distance) {
     const double pairs = std::log(last_depth / FogNear) / log_pair_ratio;
     return u32(std::clamp(pairs, 0.0, double(layers / 2)));
 }
-#endif
 
+#endif
 /// FogParams in rt_bounce.comp (binding 50).
 struct FogParams {
     std::array<float, 4> a, b, c;
@@ -477,7 +483,7 @@ struct FogParams {
     std::array<float, 4> air_step;
     std::array<float, 4> beams;
     std::array<float, 2> punches;
-    std::array<u32, 2> counter_address; // last two words of fog_punches, zero for direct writes
+    std::array<u32, 2> counter_address; // the counter storage follows the mist map
     std::array<std::array<float, 4>, 4 * FogPunchesMost> punch;
 };
 /// The mist hints' map follows FogParams in the buffer (fog_level_map in rt_bounce.comp, which
@@ -490,6 +496,7 @@ constexpr s32 FogMistCells = 256;
 constexpr u64 FogMistBytes = u64(FogMistCells) * FogMistCells * 2 * 4 * 4;
 constexpr s32 FogShapeStepMist = 7;
 constexpr u64 MistLevelMapBytes = u64(MistLevelMapTiles) * sizeof(RtMistLevels::MapTile);
+constexpr u64 FogCounterOffset = sizeof(FogParams) + MistLevelMapBytes;
 static_assert(MistLevelMapTiles == 2304, "rt_bounce.comp: fog_level_map's size");
 static_assert(sizeof(FogParams) % 16 == 0 && MistLevelMapBytes <= 65536);
 static_assert(offsetof(FogParams, counter_address) == 36 * 16 + 8);
@@ -3744,9 +3751,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
          (options.fog.distance != fog_options.distance || options.fog.quality != fog_options.quality))) {
         fog_history_valid = false;
     }
-    // The two grid sizes have different buffer offsets and leave different density in the froxels.
+    // A new grid size changes both the buffer offsets and the density left in the froxels.
     // Invalidate both histories before any early return or fog lighting reads the old density.
-    if (options.fog.PhysicsActive() && fog_options.local_flow != options.fog.local_flow) {
+    if (options.fog.PhysicsActive() && fog_options.physics_area != options.fog.physics_area) {
         fog_flow_ran = false;
         fog_history_valid = false;
     }
@@ -5720,7 +5727,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         std::printf("RT path: marked glass only %s, selective ray origins %s\n",
                     use_marks ? "on" : "off", select_origins ? "on" : "off");
     }
-    const bool manual_foliage = path && settings.rt_debug_manual_static_foliage.load();
+    const bool manual_foliage = path && settings.rt_manual_static_foliage.load();
     if (manual_static_foliage != manual_foliage) {
         // Leaf transmission changes both direct shadows and cached light. Drop the old
         // lighting on a mode change while preserving exposure and mist movement.
@@ -5730,7 +5737,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         reflect_history_valid = final_history_available = false;
         fog_history_valid = fog_air_ran = false;
         std::printf("RT path: static foliage classification %s\n",
-                    manual_foliage ? "manual" : "automatic");
+                    manual_foliage ? "marks only" : "automatic");
     }
     const IndirectLighting gains{
         .strength = std::clamp(settings.rt_debug_indirect_strength.load(), 0.0f, 3.0f),
@@ -10778,55 +10785,28 @@ void RtBounce::ReportFogProbe(const std::array<s32, 2>& pixel) {
 u32 RtBounce::BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, bool air,
                                bool flow, bool mist) {
     auto& c = fog_counters;
-    if (fog.gpu_counters && !c.device && !c.failed) {
-        const auto dst = vk::BufferUsageFlagBits::eTransferDst;
-        c.device = RtBuffer::Create(instance, StatsWords * sizeof(u32),
-                                    dst | vk::BufferUsageFlagBits::eTransferSrc,
-                                    RtBuffer::Memory::Device);
-        c.readback = RtBuffer::Create(instance, StatsWords * sizeof(u32), dst,
-                                      RtBuffer::Memory::Readback);
-        c.failed = !c.device || !c.readback;
-        if (c.failed) {
-            std::printf("RT fog: GPU counter allocation failed, using direct counters\n");
-        }
-    }
-    const bool active = fog.gpu_counters && !c.failed;
-    const bool changed = c.area != fog.area || c.air != air || c.flow != flow ||
-                         c.mist != mist || c.slow != fog.slow_offscreen_light ||
-                         c.local != fog.local_flow;
-    if (active != c.active || (active && changed)) {
-        if (active != c.active) {
-            std::printf("RT fog: diagnostics %s\n", active ? "GPU-local" : "direct");
-        }
-        c.active = active;
+    if (c.area != fog.area || c.air != air || c.flow != flow || c.mist != mist ||
+        c.slow != fog.slow_offscreen_light || c.physics_area != fog.physics_area) {
         c.area = fog.area;
         c.air = air;
         c.flow = flow;
         c.mist = mist;
         c.slow = fog.slow_offscreen_light;
-        c.local = fog.local_flow;
+        c.physics_area = fog.physics_area;
         // Retain the tick until the copy completes, but discard results for the old grid.
         c.frames = c.pending = 0;
         c.totals = {};
-        auto* base = active ? c.totals.data() : static_cast<u32*>(stats->mapped);
-        fog_flow_moving_read = base[StatsFlowMoving];
-        fog_flow_still_read = base[StatsFlowStill];
-        std::copy_n(base + StatsFogAir, FogAirWords, fog_air_read.begin());
-        std::copy_n(base + StatsMistColumns, 3, fog_mist_columns_read.begin());
-        fog_mist_held_read = base[StatsMistHeld];
+        fog_flow_moving_read = fog_flow_still_read = fog_mist_held_read = 0;
+        fog_air_read = {};
+        fog_mist_columns_read = {};
         fog_air_sums = {};
         fog_flow_moving = fog_flow_still = 0;
         fog_flow_fastest = fog_flow_furthest = fog_flow_highest = fog_flow_stirred = 0.0f;
         fog_air_frames = fog_flow_samples = fog_mist_frames = 0;
-        fog_air_stats_slow_offscreen = fog.slow_offscreen_light;
-        fog_air_stats_skip = active ? 0 : 8;
-    }
-    if (!active) {
-        return 1;
     }
     // ApplyFog orders this clear after the previous copy and before the simulation.
     if (!c.frames) {
-        cmd.fillBuffer(c.device->buffer, 0, VK_WHOLE_SIZE, 0);
+        cmd.fillBuffer(fog_params->buffer, FogCounterOffset, VK_WHOLE_SIZE, 0);
     }
     if (!c.tick || !scheduler.IsFree(c.tick)) {
         return 0;
@@ -10854,14 +10834,15 @@ u32 RtBounce::BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, b
 void RtBounce::EndFogCounters(vk::CommandBuffer cmd) {
     auto& c = fog_counters;
     constexpr u32 batch_frames = 30;
-    if (!c.active || ++c.frames < batch_frames || c.tick) {
+    if (!c.readback || ++c.frames < batch_frames || c.tick) {
         return;
     }
     // The final fog barrier makes the counters available for transfer. Copy the span from
     // airflow through ambient lighting only. No CPU access until this submission retires.
     constexpr u64 offset = StatsFogFlow * sizeof(u32);
     constexpr u64 bytes = (StatsFogAir + FogAirWords - StatsFogFlow) * sizeof(u32);
-    cmd.copyBuffer(c.device->buffer, c.readback->buffer, vk::BufferCopy{offset, offset, bytes});
+    cmd.copyBuffer(fog_params->buffer, c.readback->buffer,
+                   vk::BufferCopy{FogCounterOffset + offset, offset, bytes});
     const vk::MemoryBarrier2 ready{
         .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -10872,8 +10853,8 @@ void RtBounce::EndFogCounters(vk::CommandBuffer cmd) {
     c.pending = std::exchange(c.frames, 0u);
     c.tick = scheduler.CurrentTick();
 }
-#endif
 
+#endif
 void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const Options::Fog& fog = fog_options;
     if (problem || !recorded || !late.valid || !picture_id || !fog_volume_pipeline ||
@@ -10908,11 +10889,10 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const u32 tile = froxel_grid.tile;
     const std::array<u32, 3>& grid = froxel_grid.size;
     const float far_depth = std::max(fog.distance, FogNear * 4.0f);
-    u32 near_layer_pairs = 0;
 #ifndef BB_PT_PUBLIC
-    if (fog.pair_near_layers) {
-        near_layer_pairs = FogNearLayerPairs(grid[2], fog.distance);
-    }
+    const u32 near_layer_pairs = fog.pair_near_layers ? FogNearLayerPairs(grid[2], fog.distance) : 0;
+#else
+    constexpr u32 near_layer_pairs = 0;
 #endif
     const u64 froxels = u64(grid[0]) * grid[1] * grid[2];
     if (grid != fog_grid || !fog_froxels[0] || !fog_froxels[1] || !fog_ages[0] || !fog_ages[1] ||
@@ -10934,9 +10914,24 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_tiles = RtBuffer::Create(instance, u64(grid[0]) * grid[1] * 16, {},
                                      RtBuffer::Memory::Device);
         if (!fog_params) {
+#ifndef BB_PT_PUBLIC
+            // Reserve a separate counter range so the shader never needs a host-write fallback.
+            const auto dst = vk::BufferUsageFlagBits::eTransferDst;
+            fog_params = RtBuffer::Create(instance, FogCounterOffset + StatsWords * sizeof(u32),
+                                          dst | vk::BufferUsageFlagBits::eTransferSrc,
+                                          RtBuffer::Memory::Device);
+            if (fog_params) {
+                fog_counters.readback = RtBuffer::Create(instance, StatsWords * sizeof(u32), dst,
+                                                         RtBuffer::Memory::Readback);
+                if (!fog_counters.readback) {
+                    std::printf("RT fog: counter readback unavailable, skipping reports\n");
+                }
+            }
+#else
             fog_params = RtBuffer::Create(instance, sizeof(FogParams) + MistLevelMapBytes,
                                           vk::BufferUsageFlagBits::eTransferDst,
                                           RtBuffer::Memory::Device);
+#endif
         }
         if (!fog_froxels[0] || !fog_froxels[1] || !fog_ages[0] || !fog_ages[1] ||
             !fog_integrated || !fog_tiles || !fog_params || !fog_light) {
@@ -11006,11 +11001,11 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     if (!fog_flow_pressure) {
         flow = 0.0f;
     }
-    const auto& flow_cells =
 #ifndef BB_PT_PUBLIC
-        flow > 0.0f && fog.local_flow ? FogLocalFlowCells :
+    const auto flow_cells = FogFlowGrid(fog.physics_area);
+#else
+    const auto& flow_cells = FogFlowCells;
 #endif
-        FogFlowCells;
     const std::array<s32, 3> flow_cells_below{
         s32(flow_cells[0] / 2), FogFlowCellsBelow, s32(flow_cells[2] / 2)};
     // Fog a moving body swept away fills back in over this many seconds (by e).
@@ -11068,7 +11063,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const bool air = RtTuning::FogAirLight && fog_air_pipeline && fog_air && fog_air_state &&
                      fog_air_due;
 #ifndef BB_PT_PUBLIC
-    const float offscreen_air_interval = fog.slow_offscreen_light ? 16.0f : 0.0f;
+    const float offscreen_air_interval = fog.slow_offscreen_light ? float(FogAirEveryStable) : 0.0f;
 #else
     constexpr float offscreen_air_interval = 0.0f;
 #endif
@@ -11321,16 +11316,14 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                          vk::AccessFlagBits2::eShaderWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
-    auto* diagnostics = static_cast<u32*>(stats->mapped);
 #ifndef BB_PT_PUBLIC
     const u32 sampled_frames = BeginFogCounters(cmdbuf, fog, air, flow > 0.0f, ground_mist);
-    if (fog_counters.active) {
-        const u64 address = fog_counters.device->address;
-        params.counter_address = {u32(address), u32(address >> 32)};
-        diagnostics = fog_counters.totals.data();
-    }
+    const u64 address = fog_params->address + FogCounterOffset;
+    params.counter_address = {u32(address), u32(address >> 32)};
+    auto* diagnostics = fog_counters.totals.data();
 #else
     constexpr u32 sampled_frames = 1;
+    auto* diagnostics = static_cast<u32*>(stats->mapped);
 #endif
     cmdbuf.updateBuffer(fog_params->buffer, 0, sizeof(params), &params);
     if (level_map_changed) {
@@ -11372,7 +11365,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     BindLateBuffer(pass, 48, {fog_froxels[written]->buffer, 0, VK_WHOLE_SIZE});
     BindLateBuffer(pass, 56, {fog_ages[fog_half]->buffer, 0, VK_WHOLE_SIZE});
     BindLateBuffer(pass, 57, {fog_ages[written]->buffer, 0, VK_WHOLE_SIZE});
-    BindLateBuffer(pass, 50, {fog_params->buffer, 0, VK_WHOLE_SIZE});
+    BindLateBuffer(pass, 50, {fog_params->buffer, 0, FogCounterOffset});
     BindLateBuffer(pass, 51,
                    volume ? vk::DescriptorBufferInfo{particle_grid->buffer,
                                                      PresenceHalvesOffset +
@@ -11573,27 +11566,10 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         // ambient light: the scan lists the cells due, then a lane per listed cell.
         const RtProfileScope stage{"RT fog: air's light"};
         auto* st = diagnostics;
-#ifndef BB_PT_PUBLIC
-        if (fog.slow_offscreen_light != fog_air_stats_slow_offscreen) {
-            fog_air_stats_slow_offscreen = fog.slow_offscreen_light;
-            fog_air_sums = {};
-            fog_air_frames = 0;
-            // Let in-flight GPU counters settle before logging the new cadence.
-            fog_air_stats_skip = 8;
-        }
-        const bool count_air = fog_air_stats_skip == 0;
-        fog_air_stats_skip -= !count_air;
-#else
-        constexpr bool count_air = true;
-#endif
         for (u32 k = 0; k < FogAirWords; ++k) {
-            const u32 delta =
-                st[StatsFogAir + k] - std::exchange(fog_air_read[k], st[StatsFogAir + k]);
-            if (count_air) {
-                fog_air_sums[k] += delta;
-            }
+            fog_air_sums[k] += st[StatsFogAir + k] - std::exchange(fog_air_read[k], st[StatsFogAir + k]);
         }
-        fog_air_frames += count_air ? sampled_frames : 0;
+        fog_air_frames += sampled_frames;
         auto air_pass = *fog_air_pipeline;
 #ifdef BB_SHARC
         if (late.shared_cache) {
