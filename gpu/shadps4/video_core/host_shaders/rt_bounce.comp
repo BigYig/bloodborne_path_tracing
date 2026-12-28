@@ -32,6 +32,12 @@
 //             an edge-aware filter, and the sum replaces the game's diffuse light.
 // The reflection, water and fog variants are described with their code further down.
 #version 460
+// The specialized trace is selected only when the frame matches these fixed values.
+#ifdef RR_LOBE_FAST_TRACE
+#define RR_TRACE_VALUE(value, fixed) fixed
+#else
+#define RR_TRACE_VALUE(value, fixed) value
+#endif
 #if defined(TRACE) || defined(CACHE) || defined(REFLECT) || defined(REFLECT_FINAL) || \
     defined(ALBEDO_DEBUG) || defined(LEARN_ALBEDO)
 #extension GL_EXT_ray_query : require
@@ -4665,7 +4671,7 @@ vec3 PathDirect(vec3 p, vec3 n, vec3 ng, float offset, inout vec3 unshadowed,
 #if defined(SOLID_MOON_FIRST)
                 moon_shadow = true;
 #endif
-                const vec3 through = (test & PathTestNoMoonRay) != 0u
+                const vec3 through = RR_TRACE_VALUE((test & PathTestNoMoonRay) != 0u, false)
                                          ? vec3(1.0)
                                          : PathShadow(origin, direction, sun.w);
 #if defined(SOLID_MOON_FIRST)
@@ -4910,7 +4916,7 @@ void main() {
 #else
     SpanBegin();
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    const bool half_bounce = (flags & FlagHalfBounce) != 0u;
+    const bool half_bounce = RR_TRACE_VALUE((flags & FlagHalfBounce) != 0u, true);
     if (half_bounce || (test & PathTestHalfLayout) != 0u) {
         // Two workgroups side by side share 16 x 8 pixels, one checkerboard half each, so the
         // skipped half's workgroups skip the bounce whole and free their place on the GPU.
@@ -5004,12 +5010,12 @@ void main() {
     TimingStart(pixel);
 
     // Use the same depth-matched hit to verify animated geometry and to classify leaves.
-    const bool no_direct = ((test | ForcedTest) & PathTestNoDirect) != 0u;
+    const bool no_direct = RR_TRACE_VALUE(((test | ForcedTest) & PathTestNoDirect) != 0u, false);
     uint camera_material = ~0u;
     const uint camera_row = no_direct ? 0u : CameraLightRow(pixel, camera_material);
     const bool leaves = (flags & FlagLeafThrough) != 0u;
     // Skipped pixels have no bounced light. Avoid a camera lookup just for their ray origin.
-    const bool skip_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u ||
+    const bool skip_bounce = RR_TRACE_VALUE(((test | ForcedTest) & PathTestNoBounce) != 0u, false) ||
                              (half_bounce && ((uint(pixel.x + pixel.y) + frame) & 1u) != 0u);
 #ifdef RR_LOBE
     const bool need_leaf_hit = true; // also classify the pixels sitting out this frame
@@ -5098,7 +5104,7 @@ void main() {
         bounce_guides[index] = uvec2(0u, GuideTransmission);
     } else if (skip_bounce) {
         // Untraced checkerboard pixels can still carry matching history.
-        const bool no_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u;
+        const bool no_bounce = RR_TRACE_VALUE(((test | ForcedTest) & PathTestNoBounce) != 0u, false);
         bounce_guides[index] = uvec2(0u, no_bounce ? GuideNoSample : GuideHole);
     }
 #endif
@@ -5111,7 +5117,8 @@ void main() {
     // glows in its texture's tint when lit from outside. One PathDirect call in a loop over
     // the sides: the driver inlines every call site, and a second site would make the pass
     // larger and slower. The subgroup runs the back side's shadow rays as a second round.
-    const uint sides = no_direct ? 0u : leaf && (test & PathTestNoLeafBack) == 0u ? 2u : 1u;
+    const uint sides =
+        no_direct ? 0u : leaf && RR_TRACE_VALUE((test & PathTestNoLeafBack) == 0u, true) ? 2u : 1u;
     const float front_power = spec_power;
     vec3 direct = vec3(0.0);
     [[dont_unroll]] for (uint s = 0u; s < sides; ++s) {
@@ -5217,7 +5224,7 @@ void main() {
         !use_origin && !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
     // Search twice the bias so the origin can always keep half the gap to a detected floor.
     const float floor_reach = 2.0 * offset;
-    const bool reject_self_floor = (test & PathTestRejectSelfFloor) != 0u;
+    const bool reject_self_floor = RR_TRACE_VALUE((test & PathTestRejectSelfFloor) != 0u, false);
     const float identity_limit = reject_self_floor || path_probing ? min(0.005, 0.5 * offset) : 0.0;
     uvec4 floor_triangle;
     float floor_t = check_floor
@@ -5281,7 +5288,8 @@ void main() {
     // reports on (the probe, the noise measurement).
     const bool list_close =
         (flags & FlagCloseQueue) != 0u && !path_probing &&
-        !((flags & FlagPathNoise) != 0u && (pixel.x & 7) == 3 && (pixel.y & 7) == 5);
+        !(RR_TRACE_VALUE((flags & FlagPathNoise) != 0u, false) &&
+          (pixel.x & 7) == 3 && (pixel.y & 7) == 5);
 #endif // BB_SHARC_UPDATE
 #endif // PATH_CLOSE
 #ifndef BB_SHARC_UPDATE
@@ -5507,8 +5515,10 @@ void main() {
                     window_hit = WindowEntry(min(hit_entry, SurfaceEntries));
                     throughput *= min(BounceAlbedo(albedo) * HitThroughOf(), vec3(0.95)) *
                                   (cloth_hit ? (1.0 - ClothBeam) / cross : 2.0);
-                    kind = window_hit || (use_cache && (flags & FlagLeafChain) == 0u) ? HitLeafEnd
-                                                                                      : HitLeafOn;
+                    kind = window_hit ||
+                                   (use_cache && RR_TRACE_VALUE((flags & FlagLeafChain) == 0u, true))
+                               ? HitLeafEnd
+                               : HitLeafOn;
                 } else {
                     throughput *= 1.0 / (1.0 - cross); // the share that reflects
                 }
@@ -5796,7 +5806,8 @@ void main() {
     const uvec4 packed =
         uvec4(packHalf2x16(unshadowed.rg), packHalf2x16(vec2(unshadowed.b, indirect.b)),
               packHalf2x16(indirect.rg), PackLit(lit));
-    if ((flags & FlagPathNoise) != 0u && (pixel.x & 7) == 3 && (pixel.y & 7) == 5) {
+    if (RR_TRACE_VALUE((flags & FlagPathNoise) != 0u, false) &&
+        (pixel.x & 7) == 3 && (pixel.y & 7) == 5) {
         StatsAdd(StatsNoise + 6, 1u);
         StatsAdd(StatsNoise + 7, noise_lamps);
         StatsAdd(StatsNoise + 8, noise_lamp_rays);

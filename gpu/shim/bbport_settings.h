@@ -927,6 +927,8 @@ struct Values {
     // Stabilize rough reflection samples. Saved and independent of quality presets.
     std::atomic<bool> rt_stable_reflections{false};
 #ifndef BB_PT_PUBLIC
+    // Compare a shader specialized for the usual half-rate Probabilistic trace.
+    std::atomic<bool> rt_debug_fast_probabilistic_trace{false};
     // Compare reserving precise ray origins for edges and uncertain surfaces.
     std::atomic<bool> rt_debug_selective_origins{false};
     // Compare the diffuse bounce's floor search during the current session.

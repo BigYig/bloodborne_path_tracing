@@ -145,6 +145,7 @@ int main() {
     constexpr const char* pt_water = "PT Water##pt";
     constexpr const char* stabilize = "Stabilize rough reflections";
     constexpr const char* light_sampling = "Light sampling";
+    constexpr const char* fast_probabilistic_trace = "Fast Probabilistic trace";
 #ifndef BB_PT_PUBLIC
     constexpr const char* experimental_sampling = "Experimental light sampling";
 #endif
@@ -479,6 +480,7 @@ int main() {
     assert(text.find("Overall indirect strength") == std::string::npos);
     assert(text.find("Reset indirect lighting") == std::string::npos);
 #ifdef BB_PT_PUBLIC
+    assert(text.find(fast_probabilistic_trace) == std::string::npos);
     assert(text.find("World Editor") == std::string::npos);
     assert(text.find("Bounce colour retention") == std::string::npos);
     assert(text.find("Show RT geometry") == std::string::npos);
@@ -572,6 +574,8 @@ int main() {
     const auto active_sampling = s.rt_active_light_sampling.load();
     const auto active_denoiser = s.rt_active_denoiser.load();
     s.rt_active_denoiser = ActiveDenoiser::RayReconstruction;
+    const bool saved_half_bounce = s.rt_half_bounce;
+    s.rt_half_bounce = true;
     for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
                             LightSampling::RestirGi, LightSampling::Probabilistic}) {
         s.rt_light_sampling = s.rt_active_light_sampling = mode;
@@ -582,7 +586,20 @@ int main() {
                                   reset_indirect}) {
             assert(text.find(label) != std::string::npos);
         }
+        assert(text.find(fast_probabilistic_trace) != std::string::npos);
+        assert(!s.rt_debug_fast_probabilistic_trace);
+        activate(fast_probabilistic_trace);
+        assert(s.rt_debug_fast_probabilistic_trace == (mode == LightSampling::Probabilistic));
+        if (s.rt_debug_fast_probabilistic_trace) {
+            activate(fast_probabilistic_trace);
+            assert(!s.rt_debug_fast_probabilistic_trace);
+            s.rt_half_bounce = false;
+            activate(fast_probabilistic_trace);
+            assert(!s.rt_debug_fast_probabilistic_trace);
+            s.rt_half_bounce = true;
+        }
     }
+    s.rt_half_bounce = saved_half_bounce;
     s.rt_light_sampling = saved_sampling;
     s.rt_active_light_sampling = active_sampling;
     s.rt_active_denoiser = active_denoiser;

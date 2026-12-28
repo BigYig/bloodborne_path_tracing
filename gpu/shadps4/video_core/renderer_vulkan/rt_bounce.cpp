@@ -60,6 +60,7 @@
 #include "video_core/host_shaders/rt_sharc_shared_update_comp.h"
 #include "video_core/host_shaders/rt_sharc_shared_water_comp.h"
 #endif
+#include "video_core/host_shaders/rt_bounce_path_lobe_fast_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
@@ -1494,7 +1495,7 @@ vk::Pipeline RtBounce::SamplingPass::Get(vk::Device device, vk::PipelineLayout l
         }
         if (!pipeline) {
             failed = true;
-            std::printf("RT path: optional light sampling pipeline unavailable, using Standard\n");
+            std::printf("RT path: optional light sampling pipeline unavailable\n");
             return {};
         }
     }
@@ -6512,6 +6513,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     const bool valid_camera = view.valid && frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
                               frame.proj[3] < 0.0f;
     vk::Pipeline lobe_trace{}, lobe_reflect{}, lobe_composite{};
+#ifndef BB_PT_PUBLIC
+    bool fast_probabilistic_trace = false;
+#endif
     // The probabilistic raw path can reuse filter scratch if it fits one distance per
     // reflection cell and three floats per scene pixel.
     const vk::DeviceSize lobe_bytes =
@@ -6537,11 +6541,33 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             } else
 #endif
             {
-                lobe_trace = rr_lobe_trace.Get(device, *path_pipeline_layout,
-                                              RT_BOUNCE_PATH_LOBE_COMP);
+#ifndef BB_PT_PUBLIC
+                // Keep comparison modes on the general trace so their flags still take effect.
+                constexpr u32 diagnostic_tests = PathTestNoDirect | PathTestNoBounce |
+                                                 PathTestNoLeafBack | PathTestNoMoonRay |
+                                                 PathTestRejectSelfFloor;
+                if (settings.rt_debug_fast_probabilistic_trace &&
+                    (frame.test & diagnostic_tests) == 0 &&
+                    (frame.flags & (FlagHalfBounce | FlagPathNoise | FlagLeafChain)) ==
+                        FlagHalfBounce) {
+                    lobe_trace = rr_lobe_fast_trace.Get(device, *path_pipeline_layout,
+                                                       RT_BOUNCE_PATH_LOBE_FAST_COMP);
+                    fast_probabilistic_trace = bool(lobe_trace);
+                }
+#endif
+                if (!lobe_trace) {
+                    lobe_trace = rr_lobe_trace.Get(device, *path_pipeline_layout,
+                                                  RT_BOUNCE_PATH_LOBE_COMP);
+                }
             }
         }
     }
+#ifndef BB_PT_PUBLIC
+    if (std::exchange(rr_lobe_fast_active, fast_probabilistic_trace) != fast_probabilistic_trace) {
+        std::printf("RT path: fast Probabilistic trace %s\n",
+                    fast_probabilistic_trace ? "on" : "off");
+    }
+#endif
     if (bool(lobe_trace) != rr_lobe_active) {
         reflect_history_valid = final_history_available = false;
     }

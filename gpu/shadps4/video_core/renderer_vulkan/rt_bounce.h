@@ -2121,6 +2121,10 @@ private:
         vk::Pipeline Get(vk::Device device, vk::PipelineLayout layout, std::span<const u32> code);
     };
     SamplingPass rr_lobe_trace, rr_lobe_reflect, rr_lobe_composite;
+#ifndef BB_PT_PUBLIC
+    SamplingPass rr_lobe_fast_trace;
+    bool rr_lobe_fast_active = false;
+#endif
     bool rr_lobe_active = false;
     BbSettings::LightSampling sampling_used{};
     bool manual_static_foliage = false; ///< Last classification used for lighting history.

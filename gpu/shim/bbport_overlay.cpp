@@ -1263,6 +1263,16 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
              "The sky image, lamps and fog have separate controls. Use 1x as the baseline.");
     }
     ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(denoiser != 1 || requested != LightSampling::Probabilistic ||
+                         !s.rt_half_bounce);
+    bool fast_trace = s.rt_debug_fast_probabilistic_trace;
+    if (ImGui::Checkbox("Fast Probabilistic trace", &fast_trace)) {
+        s.rt_debug_fast_probabilistic_trace = fast_trace;
+    }
+    Hint("Compares a faster shader for Probabilistic sampling. Requires Ray Reconstruction and "
+         "Bounced light at half rate. Probes use the regular shader. Applies for this session.");
+    ImGui::EndDisabled();
 }
 #endif
 
