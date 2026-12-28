@@ -1728,6 +1728,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const RtCpuScope cpu{RtCpuProfile::CacheFrameStart};
             rt_cache->OnFrameStart();
         }
+#ifndef BB_PT_PUBLIC
+        // A map change can replace the geometry cache. Set both schedules after that reset.
+        const bool stagger_indices =
+            rt_cache->Active() && settings.rt_path && settings.rt_debug_stagger_indices;
+        rt_cache->StaggerIndexChecks(stagger_indices);
+        object_motion->StaggerIndexChecks(stagger_indices);
+#endif
         // A change of light set can keep the geometry cache. Refresh hidden meshes and
         // glass before building the scene and drawing the first frame in the new area.
         const bool scope_changed = rt_marks && rt_marks->UpdateScope();

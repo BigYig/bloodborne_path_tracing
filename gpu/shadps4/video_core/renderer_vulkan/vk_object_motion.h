@@ -55,6 +55,9 @@ public:
 
     /// Start of a frame (display pass).
     void OnFrameStart();
+#ifndef BB_PT_PUBLIC
+    void StaggerIndexChecks(bool enabled) { index_ranges.SetStaggered(enabled); }
+#endif
     void InvalidateHistory() { history.NextFrame(); history.NextFrame(); }
 
     /// The motion image for the compose pass (layout General after this call) and whether it

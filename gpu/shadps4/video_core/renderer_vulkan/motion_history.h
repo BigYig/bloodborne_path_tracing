@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -72,11 +73,22 @@ public:
         uint64_t hits{}, scans{}, stale{};
     } stats;
 
+    void SetStaggered(bool enabled) { staggered = enabled; }
+
     template <class Scan>
     Result Get(const Key& key, uint64_t frame, Scan&& scan) {
-        auto& entry = entries[key];
+        auto [pos, inserted] = entries.try_emplace(key);
+        auto& entry = pos->second;
+        if (inserted) {
+            entry.phase = AssignPhase(IndexBytes(key));
+            entry.original_phase = uint8_t(frame % Revalidate);
+        }
         entry.last_use = frame;
-        if (entry.valid && frame - entry.verified < Revalidate) {
+        // Pick the next occurrence after the last scan so a toggle keeps the result
+        // fresh for at most Revalidate frames and preserves same-frame reuse.
+        const uint64_t phase = staggered ? entry.phase : entry.original_phase;
+        const uint64_t interval = (phase - entry.verified - 1) % Revalidate + 1;
+        if (entry.valid && frame - entry.verified < interval) {
             ++stats.hits;
             return entry.result;
         }
@@ -89,10 +101,19 @@ public:
         entry.result = fresh;
         entry.verified = frame;
         entry.valid = true;
+        if (!staggered) {
+            entry.original_phase = uint8_t(frame % Revalidate);
+        }
         return entry.result;
     }
     void Trim(uint64_t frame) {
-        std::erase_if(entries, [frame](const auto& e) { return frame - e.second.last_use > Unused; });
+        std::erase_if(entries, [this, frame](const auto& e) {
+            if (frame - e.second.last_use <= Unused) {
+                return false;
+            }
+            phase_bytes[e.second.phase] -= IndexBytes(e.first);
+            return true;
+        });
     }
     size_t Size() const { return entries.size(); }
 
@@ -100,6 +121,7 @@ private:
     struct Entry {
         Result result;
         uint64_t verified{}, last_use{};
+        uint8_t phase{}, original_phase{};
         bool valid{};
     };
     struct KeyHash {
@@ -110,7 +132,26 @@ private:
             return size_t(h);
         }
     };
+    static uint64_t IndexBytes(const Key& key) { return uint64_t(key.count) * key.index_size; }
+
+    // Estimate the scan cost by index bytes. Rotate the starting bucket to spread ties.
+    uint8_t AssignPhase(uint64_t bytes) {
+        uint8_t best = next_phase;
+        for (uint64_t i = 1; i < Revalidate; ++i) {
+            const auto phase = uint8_t((next_phase + i) % Revalidate);
+            if (phase_bytes[phase] < phase_bytes[best]) {
+                best = phase;
+            }
+        }
+        phase_bytes[best] += bytes;
+        next_phase = uint8_t((best + 1) % Revalidate);
+        return best;
+    }
+
     std::unordered_map<Key, Entry, KeyHash> entries;
+    std::array<uint64_t, Revalidate> phase_bytes{};
+    uint8_t next_phase{};
+    bool staggered{};
 };
 
 // Open-addressing map for the per-frame tables of History: entries are keyed per draw and

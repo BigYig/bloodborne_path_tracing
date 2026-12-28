@@ -3939,6 +3939,13 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Optionally smooths rough reflections across frames and starts off each launch. "
              "With Probabilistic sampling, it can cause bright flicker in motion.");
         ImGui::EndDisabled();
+        bool stagger_indices = s.rt_debug_stagger_indices;
+        if (ImGui::Checkbox("Stagger mesh index checks", &stagger_indices)) {
+            LogToggle("Stagger mesh index checks", stagger_indices);
+            s.rt_debug_stagger_indices = stagger_indices;
+        }
+        Hint("Checks mesh indices on first use and spreads repeat checks across frames. "
+             "Each repeat check is due within 32 frames. Applies for this session.");
         bool reject_self_floor = s.rt_debug_reject_self_floor;
         if (ImGui::Checkbox("Ignore false floor hits", &reject_self_floor)) {
             LogToggle("Ignore false floor hits", reject_self_floor);

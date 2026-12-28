@@ -532,6 +532,7 @@ void Load() {
     v.rt_debug_manual_static_foliage = false;
     v.rt_debug_combined_lamp_core = false;
     v.rt_debug_stable_reflections = false;
+    v.rt_debug_stagger_indices = defaults.rt_debug_stagger_indices.load();
     v.ResetIndirectLighting();
 #ifdef BB_SHARC
     v.rt_debug_sharc = false;
