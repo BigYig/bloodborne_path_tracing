@@ -127,6 +127,8 @@ bool ReadFogPreferences(Values& v, std::string_view key, const std::string& valu
         v.rt_fog_pair_near_layers = std::strtoll(value.c_str(), nullptr, 10) != 0;
     } else if (key == "rt_fog_parallel_filter") {
         v.rt_fog_parallel_filter = std::strtoll(value.c_str(), nullptr, 10) != 0;
+    } else if (key == "rt_fog_rest") {
+        v.rt_fog_rest = std::strtoll(value.c_str(), nullptr, 10) != 0;
     } else {
         return false;
     }
@@ -184,6 +186,7 @@ void ReadPost(PostSettings& post, std::string_view key, std::string_view value) 
 }
 
 void Set(Values& v, const std::string& key, const std::string& value) {
+    if (ReadFogPreferences(v, key, value)) return;
     if (key.starts_with("post_")) {
         ReadPost(v.post, key, value);
         return;
@@ -294,8 +297,6 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.rt_fog_g = Clamp(f, 0.0f, 1.0f);
     } else if (key == "rt_fog_colour_b") {
         v.rt_fog_b = Clamp(f, 0.0f, 1.0f);
-    } else if (key == "rt_fog_rest") {
-        v.rt_fog_rest = i != 0; // set by BB_RT_FOG_REST or tests, never saved
     } else if (key == "rt_fog_smoke_amount") {
         v.rt_fog_smoke_amount = Clamp(f, 0.0f, 4.0f);
     } else if (key == "rt_fog_window_beam") {
@@ -565,6 +566,7 @@ void Load() {
     v.rt_fog_slow_offscreen = defaults.rt_fog_slow_offscreen.load();
     v.rt_fog_pair_near_layers = defaults.rt_fog_pair_near_layers.load();
     v.rt_fog_parallel_filter = defaults.rt_fog_parallel_filter.load();
+    v.rt_fog_rest = defaults.rt_fog_rest.load();
     v.rt_manual_static_foliage = defaults.rt_manual_static_foliage.load();
     v.rt_precise_ray_origins = defaults.rt_precise_ray_origins.load();
     v.rt_precise_reflection_origins = defaults.rt_precise_reflection_origins.load();
@@ -1115,9 +1117,10 @@ void Save() {
                  int(saved_pt.rt_extra_indirect), int(saved_pt.rt_extra_rough),
                  saved_pt.rt_fog_quality);
     std::fprintf(file, "rt_fog_physics_area=%d\nrt_fog_slow_offscreen=%d\n"
-                       "rt_fog_pair_near_layers=%d\nrt_fog_parallel_filter=%d\n",
+                       "rt_fog_pair_near_layers=%d\nrt_fog_parallel_filter=%d\nrt_fog_rest=%d\n",
                  v.rt_fog_physics_area.load(), int(v.rt_fog_slow_offscreen.load()),
-                 int(v.rt_fog_pair_near_layers.load()), int(v.rt_fog_parallel_filter.load()));
+                 int(v.rt_fog_pair_near_layers.load()), int(v.rt_fog_parallel_filter.load()),
+                 int(v.rt_fog_rest.load()));
     std::fprintf(file, "rt_stable_reflections=%d\n", int(v.rt_stable_reflections.load()));
     std::fprintf(file, "rt_manual_static_foliage=%d\n", int(v.rt_manual_static_foliage.load()));
     if (saved_light_sampling) {

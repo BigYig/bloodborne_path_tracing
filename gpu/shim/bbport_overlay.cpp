@@ -2008,11 +2008,6 @@ void FogAppearanceControls(BbSettings::Values& s) {
              "4 m/s), red where the fog is swept away, blue where a moving body grips the "
              "air or things shelter it from the wind, nothing where the air is still.");
     }
-    Checkbox("Test: settled fog every other frame##pt", s.rt_fog_rest);
-    Hint("On (the default): a settled fog cell (still air, a full history) takes a new "
-         "sample every other frame, alternating with its neighbours, and keeps its last "
-         "value between; each sample counts double, so the fog follows the light as fast. "
-         "Off: every cell every frame, for comparing. Not saved.");
     ImGui::EndDisabled();
 }
 
@@ -2071,6 +2066,10 @@ void VolumetricFogControls(BbSettings::Values& s) {
     Hint("Sets how far fog reacts to movement. A 20 m area reaches about 10 m to each side "
          "of the camera. Smaller areas can improve frame rate without reducing nearby detail.");
     ImGui::EndDisabled();
+    Checkbox("Update still fog every other frame", s.rt_fog_rest);
+    Hint("Can improve frame rate by reusing the last sample in areas where the fog is still. "
+         "Fast-moving fog and fog disturbed by gunshots still update every frame. "
+         "Turn this off to update still fog every frame.");
     Checkbox("Update offscreen fog lighting less often", s.rt_fog_slow_offscreen);
     Hint("Saves work by updating lighting in settled fog outside your view every 16 frames "
          "instead of 4. Fog in view still updates at the usual speed.");

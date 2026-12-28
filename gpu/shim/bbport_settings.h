@@ -755,13 +755,12 @@ struct Values {
     std::atomic<bool> rt_fog_slow_offscreen{false}; // Refresh every 16 frames instead of 4.
     std::atomic<bool> rt_fog_pair_near_layers{false};
     std::atomic<bool> rt_fog_parallel_filter{false};
+    /// Settled fog samples every other frame to reduce lighting work. Saved, live.
+    std::atomic<bool> rt_fog_rest{true};
     std::atomic<float> rt_fog_density{0.015f}, rt_fog_height{3.0f}, rt_fog_wind{0.5f},
         rt_fog_forward{0.4f}, rt_fog_ambient{1.0f}, rt_fog_sun{1.0f}, rt_fog_lamps{1.0f},
         rt_fog_distance{64.0f}, rt_fog_r{1.0f}, rt_fog_g{1.0f}, rt_fog_b{1.0f};
     std::atomic<int> rt_fog_view{0};
-    /// A settled cell of the fog takes a new sample every other frame (test switch, not saved;
-    /// BB_RT_FOG_REST=0: off).
-    std::atomic<bool> rt_fog_rest{true};
     /// Relit smoke (sprites of a texture marked relit) leaves fog of its own where it
     /// floats: times its sprites' opacity per metre (0-4; 0: none, 1: about as thick as the
     /// smoke itself). Separate from the marked mist's fog and its controls. Saved, live.

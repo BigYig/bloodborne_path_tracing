@@ -77,6 +77,7 @@ int main() {
         ~RemoveIni() { std::remove(path.c_str()); }
     } remove_ini{path};
     Environment("BB_CONFIG", path.c_str());
+    Environment("BB_RT_FOG_REST", nullptr);
     Environment("BB_RT_PATH_DENOISER", nullptr);
 
     // An empty settings file selects High without enabling path tracing.
@@ -524,25 +525,38 @@ int main() {
         const bool slow = (area & 1) != 0;
         const bool pair = (area & 2) != 0;
         const bool parallel = (area & 4) != 0;
+        const bool rest = (area & 8) != 0;
         std::ofstream(path) << "rt_fog_physics_area=" << area << '\n'
                             << "rt_fog_slow_offscreen=" << slow << '\n'
                             << "rt_fog_pair_near_layers=" << pair << '\n'
-                            << "rt_fog_parallel_filter=" << parallel << '\n';
+                            << "rt_fog_parallel_filter=" << parallel << '\n'
+                            << "rt_fog_rest=" << rest << '\n';
         Load();
         Check(High, high);
         check_fog_preferences(area, slow, pair, parallel);
+        Expect(v.rt_fog_rest == rest, "load settled fog preference");
         SelectPtQuality(Low);
         Check(Low, low);
         check_fog_preferences(area, slow, pair, parallel);
+        Expect(v.rt_fog_rest == rest, "settled fog preference survives quality changes");
         Save();
         Load();
         Check(Low, low);
         check_fog_preferences(area, slow, pair, parallel);
+        Expect(v.rt_fog_rest == rest, "restore saved settled fog preference");
     }
+
+    std::ofstream(path) << "rt_fog_rest=1\n";
+    Environment("BB_RT_FOG_REST", "0");
+    Load();
+    Check(High, high);
+    Expect(!v.rt_fog_rest, "environment overrides the settled fog preference");
+    Environment("BB_RT_FOG_REST", nullptr);
     for (int old_area : {4, 15}) {
         std::ofstream(path) << "rt_fog_physics_area=" << old_area << '\n';
         Load();
         check_fog_preferences(16, false, false, false);
+        Expect(v.rt_fog_rest, "older settings default to settled fog optimization");
         Save();
         std::ifstream in(path);
         const std::string ini{std::istreambuf_iterator<char>(in), {}};

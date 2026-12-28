@@ -497,6 +497,8 @@ int main() {
     }
     assert(editor.find("Fog appearance") < editor.find("The game's sprites and overlays"));
     assert(editor.find("Fog optimization") == std::string::npos);
+    assert(editor.find("Update still fog every other frame") == std::string::npos);
+    assert(editor.find("Test: settled fog") == std::string::npos);
     assert(editor.find("Fog quality") == std::string::npos);
     assert(editor.find("Reset indirect lighting") == std::string::npos);
     constexpr const char* highlight = "Highlight the picked mesh##pt";
@@ -796,10 +798,11 @@ int main() {
     constexpr const char* pair_layers = "Fewer nearby fog layers";
     constexpr const char* parallel_filter = "Parallel fog filter";
     constexpr const char* physics_area = "Fog physics area";
+    constexpr const char* still_updates = "Update still fog every other frame";
     constexpr const char* offscreen_updates = "Update offscreen fog lighting less often";
     text = tab(fog_tab);
-    for (const char* label : {"Fog optimization", physics_area, offscreen_updates, pair_layers,
-                              parallel_filter, "Close", "Quit game"}) {
+    for (const char* label : {"Fog optimization", physics_area, still_updates, offscreen_updates,
+                              pair_layers, parallel_filter, "Close", "Quit game"}) {
         assert(text.find(label) != std::string::npos);
     }
 #ifndef BB_PT_PUBLIC
@@ -810,10 +813,11 @@ int main() {
     assert(text.find("The game's sprites and overlays") == std::string::npos);
     check_disabled_combo(fog_quality);
     activate(keep_game_fog);
+    activate(still_updates);
     activate(offscreen_updates);
     activate(pair_layers);
     activate(parallel_filter);
-    assert(!s.rt_keep_game_fog && !s.rt_fog_slow_offscreen &&
+    assert(!s.rt_keep_game_fog && s.rt_fog_rest && !s.rt_fog_slow_offscreen &&
            !s.rt_fog_pair_near_layers && !s.rt_fog_parallel_filter);
     activate("Volumetric fog##pt");
     assert(s.rt_fog);
@@ -829,9 +833,10 @@ int main() {
     assert(tab("World Editor").find("Keep game's own fog overrides") == std::string::npos);
     tab(fog_tab);
 #endif
+    activate(still_updates);
     activate(pair_layers);
     activate(parallel_filter);
-    assert(s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
+    assert(!s.rt_fog_rest && s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
     // Injected activation bypasses keyboard focus rules for disabled sliders. Check that
     // changing the other fog options preserves the area, then focus it after enabling physics.
     assert(!s.rt_fog_physics && s.rt_fog_physics_area == 21);
@@ -883,7 +888,7 @@ int main() {
     activate(offscreen_updates);
     activate(pair_layers);
     activate(parallel_filter);
-    assert(!s.rt_keep_game_fog && s.rt_fog_slow_offscreen &&
+    assert(!s.rt_keep_game_fog && !s.rt_fog_rest && s.rt_fog_slow_offscreen &&
            s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
     tab("Path tracing");
     // These families work with neither fog nor reflections enabled.
@@ -973,6 +978,7 @@ int main() {
     assert(config.find("rt_light_sampling=probabilistic") != std::string::npos);
     assert(config.find("rt_manual_static_foliage=1") != std::string::npos);
     assert(config.find("rt_fog_physics_area=21") != std::string::npos);
+    assert(config.find("rt_fog_rest=0") != std::string::npos);
     assert(config.find("rt_fog_slow_offscreen=1") != std::string::npos);
     assert(config.find("rt_fog_pair_near_layers=1") != std::string::npos);
     assert(config.find("rt_fog_parallel_filter=1") != std::string::npos);
@@ -1066,10 +1072,11 @@ int main() {
     tab(fog_tab);
     check_disabled_combo(fog_quality);
     activate(keep_game_fog);
+    activate(still_updates);
     activate(offscreen_updates);
     activate(pair_layers);
     activate(parallel_filter);
-    assert(!s.rt_keep_game_fog && s.rt_fog_slow_offscreen &&
+    assert(!s.rt_keep_game_fog && !s.rt_fog_rest && s.rt_fog_slow_offscreen &&
            s.rt_fog_pair_near_layers && s.rt_fog_parallel_filter);
     tab("Path tracing");
     assert(!s.rt_water);

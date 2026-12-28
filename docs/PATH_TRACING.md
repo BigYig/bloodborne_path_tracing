@@ -17,9 +17,12 @@ to adjust bounce count, reflection rays, fog quality and foliage separately.
 - Under **Custom**, **Foliage classification** defaults to Automatic. **Marks only** limits
   static foliage to marked meshes and can miss plants in areas with incomplete marks.
 - The **Volumetric fog** tab contains fog quality and physics. Its optimization settings
-  apply across presets. The physics area spans 16 to 32 metres around the camera. Smaller
-  areas shorten the reach of wakes while preserving the same detail nearby. You can also
-  update settled offscreen lighting less often, reduce nearby layers or filter in parallel.
+  apply across presets. **Update still fog every other frame** is on by default and saved.
+  Settled fog cells alternate lighting samples and reuse the prior frame's result between
+  samples. Fast-moving fog and newly visible fog without a history update every frame.
+  The physics area spans 16 to 32 metres around the camera. Smaller areas shorten the reach
+  of wakes while preserving the same detail nearby. The other optimization options, for
+  offscreen lighting, nearby layers and parallel filtering, default to off.
 - **Post-processing** includes sharpening and color presets. Choose **Original** for the
   default colors, press **Hold for Original** to preview them or use **Split grade** to
   compare both looks side by side.

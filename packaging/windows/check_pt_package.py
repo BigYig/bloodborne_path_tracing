@@ -68,6 +68,7 @@ def check(root, msys2_root=None):
                    b'Exposure compensation##pt', b'Depth-aware local exposure', b'Glare##pt',
                    b'Light sampling', b'Probabilistic', b'Stabilize rough reflections',
                    b'Foliage classification', b'Fog physics area', b'Fewer nearby fog layers',
+                   b'Update still fog every other frame', b'rt_fog_rest=',
                    b'Update offscreen fog lighting less often', b'Parallel fog filter',
                    b'Post-processing', b'Hold for Original'):
         if marker not in probe:
