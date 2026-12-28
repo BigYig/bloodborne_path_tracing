@@ -5236,11 +5236,17 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     if (options.reflect && options.sharp) {
         frame.flags |= FlagSharp;
     }
-    // Last frame's picture, when it was captured right after the last Record at this size: for
-    // the bounce (RtTuning::LightFromPicture) and RT reflections.
+    // Diffuse reuse can be switched independently of the picture shared with reflections.
+#ifndef BB_PT_PUBLIC
+    const bool diffuse_picture = RtTuning::LightFromPicture &&
+                                 BbSettings::Get().rt_debug_diffuse_picture.load();
+#else
+    constexpr bool diffuse_picture = RtTuning::LightFromPicture;
+#endif
+    // Last frame's picture, when it was captured right after the last Record at this size.
     const bool picture = scene_valid && scene_frame + 1 == frame.frame && scene_width == width &&
                          scene_height == height;
-    const bool screen = RtTuning::LightFromPicture && picture;
+    const bool screen = diffuse_picture && picture;
     // The picture before the effects, from that same frame (for FireDrawn).
     const bool effects_known = picture && pre_effects && pre_effects_frame == scene_frame;
     if (effects_known) {
@@ -5330,7 +5336,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         }
         if (cache_keys && cache_entries && cache_due) {
             frame.flags |= FlagCache;
-            const u32 light_flags = (frame.flags & (FlagSky | FlagSun)) | (RtTuning::LightFromPicture ? 8u : 0u) |
+            const u32 light_flags = (frame.flags & (FlagSky | FlagSun)) |
+                                    (diffuse_picture ? 8u : 0u) |
                                     (frame.params[2] > 1.0f ? 64u : 0u) |
                                     ((frame.flags & FlagGiSkyMap) ? 128u : 0u) |
                                     ((frame.flags & FlagTextures) ? 256u : 0u);
@@ -5381,7 +5388,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         u32(std::lround(std::clamp(options.moon_size, 0.0f, 20.0f) * 100.0f)),
         (frame.flags & (FlagSky | FlagSun)) | ((frame.flags & FlagLeafThrough) ? 8u : 0u) |
             (RtTuning::PathSpecular ? 16u : 0u),
-        (RtTuning::LightFromPicture ? 1u : 0u) | ((frame.flags & FlagCache) ? 2u : 0u),
+        (diffuse_picture ? 1u : 0u) | ((frame.flags & FlagCache) ? 2u : 0u),
         options.path_view | (options.path_raw ? 0x100u : 0u)};
     if (path_settings != path_logged) {
         path_logged = path_settings;
@@ -5391,7 +5398,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                         "through leaves %.2f, specular %d\n",
                         width, height, path_settings[3], path_settings[4] / 100.0, count,
                         (frame.flags & FlagSun) ? 1 : 0, (frame.flags & FlagSky) ? 1 : 0,
-                        RtTuning::LightFromPicture ? 1 : 0, (frame.flags & FlagCache) ? 1 : 0, options.path_view,
+                        diffuse_picture ? 1 : 0, (frame.flags & FlagCache) ? 1 : 0,
+                        options.path_view,
                         options.path_raw ? "DLSS Ray Reconstruction (raw light out)" : "ours",
                         frame.leaf[0], RtTuning::PathSpecular ? 1 : 0);
         } else {

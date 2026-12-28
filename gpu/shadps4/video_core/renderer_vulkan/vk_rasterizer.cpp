@@ -2442,7 +2442,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .lamps = true,
                      .sun = rt_sun_valid,
                      .sky = true,
+#ifndef BB_PT_PUBLIC
+                     .sky_by_direction =
+                         RtTuning::SkyByDirection && settings.rt_debug_directional_sky.load(),
+#else
                      .sky_by_direction = RtTuning::SkyByDirection,
+#endif
                      .sun_direction = rt_sun_traced.direction,
                      .sun_brightness = rt_sun_traced.brightness,
                      .sky_light = {RtBounce::SkyLight[0] * sky * rt_sky.brightness,

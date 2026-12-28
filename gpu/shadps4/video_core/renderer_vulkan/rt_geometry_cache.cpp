@@ -30,6 +30,16 @@ namespace {
 constexpr u32 BytesPerClip = 16;  // vec4
 constexpr u32 BytesPerWorld = 12; // float3, vertex stride of the BLAS input
 
+#ifndef BB_PT_PUBLIC
+bool LayoutStatsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_PT_LAYOUT_STATS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+#endif
+
 struct ConvertPush {
     std::array<float, 12> clip_to_world;
     u64 source;
@@ -512,6 +522,24 @@ void RtGeometryCache::OnFrameStart() {
     params_used = 0;
     clip_used = 0;
     attr_used = 0;
+#ifndef BB_PT_PUBLIC
+    retry_alpha = BbSettings::Get().rt_debug_retry_alpha.load(std::memory_order_relaxed);
+    if (!alpha_retry_pending.empty()) {
+        if (!retry_alpha) {
+            alpha_retry_cancelled += alpha_retry_pending.size();
+            alpha_retry_pending.clear();
+        } else {
+            std::erase_if(alpha_retry_pending, [&](const auto& pending) {
+                const auto& attempt = pending.second;
+                if (frame - attempt.last <= AlphaRetryFrames) {
+                    return false;
+                }
+                ++(attempt.first == attempt.last ? alpha_retry_unseen : alpha_retry_expired);
+                return true;
+            });
+        }
+    }
+#endif
     // Animated draws are converted at the trace point; any not converted last frame are dropped.
     dynamic_captures.clear();
     dynamic_vertices = 0;
@@ -520,6 +548,11 @@ void RtGeometryCache::OnFrameStart() {
     live_pose_draws.swap(previous_live_pose_draws);
     live_pose_draws.clear();
     dynamic_topology = 0;
+#ifndef BB_PT_PUBLIC
+    if (LayoutStatsEnabled()) {
+        layout_stats.draws.clear();
+    }
+#endif
     dynamic_alpha_parts.clear();
     dynamic_alpha_vertices = 0;
     dynamic_alpha_indices = 0;
@@ -648,8 +681,79 @@ void RtGeometryCache::RecordConversion() {
     });
 }
 
+#ifndef BB_PT_PUBLIC
+void RtGeometryCache::RecordLayoutStats(bool refit_enabled, bool update) {
+    auto& stats = layout_stats;
+    if (stats.map != map || stats.loads != map_loads || stats.time != map_time) {
+        // A load or light-set change ends the comparison window. The acceleration structure
+        // can still have a live build across changes that do not drop the geometry cache.
+        stats.map = map;
+        stats.loads = map_loads;
+        stats.time = map_time;
+        stats.previous_frame = 0;
+        stats.records = stats.updates = stats.refresh = stats.refit_off = stats.no_prior = 0;
+        stats.counts = stats.topology = stats.unordered = stats.unordered_with_key = 0;
+    }
+    if (!dynamic_vertices) {
+        stats.previous_vertices = stats.previous_indices = 0;
+        stats.previous_frame = 0;
+        return;
+    }
+    // Sorting keeps duplicate draw fingerprints in the comparison.
+    std::ranges::sort(stats.draws);
+    if (stats.records++ == 0) {
+        stats.first_frame = frame;
+    }
+    const bool same_counts =
+        dynamic_vertices == stats.previous_vertices && dynamic_indices == stats.previous_indices;
+    const bool refresh_due = dynamic_updates >= DynamicUpdatesAtMost;
+    if (update && same_counts) {
+        ++stats.updates;
+    } else if (!refit_enabled) {
+        ++stats.refit_off;
+    } else if (!stats.previous_vertices) {
+        ++stats.no_prior;
+    } else if (!same_counts) {
+        ++stats.counts;
+    } else if (refresh_due && dynamic_topology == dynamic_recorded_topology) {
+        ++stats.refresh;
+    } else {
+        ++stats.topology;
+        if (!refresh_due && refit_held && stats.previous_frame && stats.previous_frame + 1 == frame &&
+            std::ranges::equal(stats.draws, stats.previous_draws, [](const auto& a, const auto& b) {
+                return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+            })) {
+            // An unordered match bounds possible savings. Stable ownership and coherent surface
+            // rows would still have to be proven before reordering any input to the BLAS.
+            ++stats.unordered;
+            stats.unordered_with_key += stats.draws == stats.previous_draws;
+        }
+    }
+    stats.draws.swap(stats.previous_draws);
+    stats.previous_vertices = dynamic_vertices;
+    stats.previous_indices = dynamic_indices;
+    stats.previous_frame = frame;
+    if (stats.records == 300) {
+        std::printf("RT layout stats: map %u time %d frames %llu-%llu opaque %u updates %u "
+                    "builds %u (refresh %u, refit off %u, no prior %u, counts %u, other %u); "
+                    "unordered candidates %u, with stable draw key %u\n",
+                    map, map_time, static_cast<unsigned long long>(stats.first_frame),
+                    static_cast<unsigned long long>(frame), stats.records, stats.updates,
+                    stats.records - stats.updates, stats.refresh, stats.refit_off, stats.no_prior,
+                    stats.counts, stats.topology, stats.unordered, stats.unordered_with_key);
+        stats.records = stats.updates = stats.refresh = stats.refit_off = stats.no_prior = 0;
+        stats.counts = stats.topology = stats.unordered = stats.unordered_with_key = 0;
+    }
+}
+#endif
+
 RtDynamicGeometry RtGeometryCache::RecordDynamic() {
     if (dynamic_captures.empty() && refit_captures.empty() && held.empty()) {
+#ifndef BB_PT_PUBLIC
+        if (LayoutStatsEnabled()) {
+            RecordLayoutStats(false, false);
+        }
+#endif
         return {};
     }
     // The index arena and table regions of this slot were last read FrameSlots frames ago
@@ -696,6 +800,11 @@ RtDynamicGeometry RtGeometryCache::RecordDynamic() {
     const bool dynamic_update = dynamic_refit && refit_held && dynamic_vertices &&
                                 dynamic_topology == dynamic_recorded_topology &&
                                 dynamic_updates < DynamicUpdatesAtMost;
+#ifndef BB_PT_PUBLIC
+    if (LayoutStatsEnabled()) {
+        RecordLayoutStats(dynamic_refit, dynamic_update);
+    }
+#endif
     dynamic_updates = dynamic_update ? dynamic_updates + 1 : 0;
     dynamic_recorded_topology = dynamic_vertices ? dynamic_topology : 0;
     tree_match_frame = frame;
@@ -1347,6 +1456,13 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
     // Alpha entries also capture two outputs per vertex (all of the draw's instances).
     const bool alpha_wanted = draw.alpha && draw.alpha_tested && attributes &&
                               attr_used + total_vertices <= AlphaCaptureVertices;
+#ifndef BB_PT_PUBLIC
+    const bool supported_alpha = draw.alpha && draw.alpha_tested;
+    const u64 alpha_draw_vertices = u64(draw.vertices.count) * draw.key.instances;
+    const bool temporary_alpha_cap =
+        supported_alpha && attributes && alpha_draw_vertices <= AlphaCaptureVertices &&
+        alpha_draw_vertices + attr_used > AlphaCaptureVertices;
+#endif
     // So do opaque entries with a known albedo (their texture coordinates). Without room in the
     // capture this frame, new ones wait for a later frame rather than lose their texture.
     const bool surface_wanted =
@@ -1395,6 +1511,30 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
         }
         // Alpha entries keep their world positions; opaque ones need room in the ring.
         const u64 part_vertices = u64(draw.vertices.count) * part.key.instances;
+#ifndef BB_PT_PUBLIC
+        auto alpha_retry = alpha_retry_pending.end();
+        if (retry_alpha && supported_alpha && !movable && !pane && count >= 3) {
+            alpha_retry = alpha_retry_pending.find(part.key);
+            const bool retry_pressure = temporary_alpha_cap &&
+                                        part_vertices <= alpha_space.Capacity() - alpha_space.Used();
+            if (retry_pressure && alpha_retry == alpha_retry_pending.end()) {
+                if (alpha_retry_pending.size() < AlphaRetryKeys) {
+                    alpha_retry =
+                        alpha_retry_pending.emplace(part.key, AlphaRetry{frame, frame}).first;
+                    ++alpha_retry_started;
+                } else {
+                    ++alpha_retry_full;
+                }
+            }
+            if (alpha_retry != alpha_retry_pending.end()) {
+                alpha_retry->second.last = frame;
+                // Wait for a fresh draw without holding capture memory or creating a partial row.
+                if (retry_pressure && frame - alpha_retry->second.first < AlphaRetryFrames) {
+                    continue;
+                }
+            }
+        }
+#endif
         const auto alpha_offset =
             alpha_wanted ? alpha_space.Allocate(part_vertices) : std::nullopt;
         const bool as_alpha = alpha_offset.has_value();
@@ -1428,6 +1568,31 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
             continue;
         }
         auto& entry = policy.Entries()[entry_index];
+#ifndef BB_PT_PUBLIC
+        if (supported_alpha && !as_alpha) {
+            if (movable_offset) {
+                ++alpha_cap_movable;
+            } else if (!attributes) {
+                ++alpha_cap_resource;
+            } else if (alpha_draw_vertices > AlphaCaptureVertices) {
+                ++alpha_cap_oversize;
+            } else if (temporary_alpha_cap) {
+                ++alpha_cap_transient;
+            } else {
+                ++alpha_cap_arena;
+            }
+        }
+        if (alpha_retry != alpha_retry_pending.end()) {
+            if (as_alpha) {
+                ++alpha_retry_recovered;
+            } else if (temporary_alpha_cap && frame - alpha_retry->second.first >= AlphaRetryFrames) {
+                ++alpha_retry_timed_out;
+            } else {
+                ++alpha_retry_other_fallback;
+            }
+            alpha_retry_pending.erase(alpha_retry);
+        }
+#endif
         entry.alpha_tested = draw.alpha_tested;
         // Back faces culled (and not front faces: then nothing would show), and the winding.
         entry.raster = ((draw.cull & 3u) == 1u ? Rt::RasterCullBack : 0) |
@@ -2161,6 +2326,19 @@ u32 RtGeometryCache::PrepareDynamic(const DrawInfo& draw, Rt::Skip& outcome) {
             hash = (hash ^ value) * 0x100000001b3ull;
         }
         dynamic_topology = hash;
+#ifndef BB_PT_PUBLIC
+        if (LayoutStatsEnabled()) {
+            // Local CPU indices omit this draw's aggregate vertex offset, which depends on order.
+            u64 local = 0xcbf29ce484222325ull;
+            for (u32 i = 0; i < count; ++i) {
+                local = (local ^ rebased[i]) * 0x100000001b3ull;
+            }
+            Rt::DrawKey key = draw.key;
+            key.placement = 0; // the animation palette changes with the pose
+            layout_stats.draws.push_back(
+                {local, (u64(total_vertices) << 32) | count, instances, Rt::DrawKeyHash{}(key)});
+        }
+#endif
     }
     const u32 store_base = clip_used;
     DynamicCapture capture{store_base, dynamic_vertices, total_vertices, last_matrix, last_use_w};
@@ -2881,6 +3059,10 @@ void RtGeometryCache::Recapture(u32 entry) {
 }
 
 void RtGeometryCache::Drop(const char* reason) {
+#ifndef BB_PT_PUBLIC
+    alpha_retry_cancelled += alpha_retry_pending.size();
+    alpha_retry_pending.clear();
+#endif
     if (policy.Entries().empty() && captures.empty()) {
         return;
     }
@@ -2919,6 +3101,12 @@ void RtGeometryCache::Drop(const char* reason) {
     ring.clear();
     ring_head = 0;
     ++generation;
+#ifndef BB_PT_PUBLIC
+    if (LayoutStatsEnabled()) {
+        layout_stats.previous_vertices = layout_stats.previous_indices = 0;
+        layout_stats.previous_frame = 0;
+    }
+#endif
     report_entries = 0;
 }
 
@@ -2993,7 +3181,22 @@ void RtGeometryCache::EvictStale() {
         }
     }
     // Surface trim: farthest stale entries lose their texcoords, nothing else changes.
+#ifndef BB_PT_PUBLIC
+    const bool keep_near_uv = BbSettings::Get().rt_debug_keep_near_uv.load();
+    static thread_local int logged_keep_near_uv = -1;
+    if (logged_keep_near_uv != int(keep_near_uv)) {
+        logged_keep_near_uv = int(keep_near_uv);
+        std::printf("RT cache: keep nearby surface textures %s\n", keep_near_uv ? "on" : "off");
+    }
+    size_t trimmed_near = 0, trimmed_far = 0;
+#endif
     for (size_t n = 0; n < order.entries.size() && surface_fill() > EvictLow; ++n) {
+#ifndef BB_PT_PUBLIC
+        // Leave nearby ray-hit textures cached until their arena needs the space.
+        if (keep_near_uv && n >= distant && surface_fill() <= EvictNearFill) {
+            break;
+        }
+#endif
         const u32 i = order.entries[n];
         auto& entry = entries[i];
         if (entry.evicted || !entry.surface_count) {
@@ -3005,9 +3208,23 @@ void RtGeometryCache::EvictStale() {
         surface_cooling.push_back({entry.surface_offset, entry.surface_count, tick});
         surface -= entry.surface_count;
         ++surface_trimmed;
+#ifndef BB_PT_PUBLIC
+        ++(n >= distant ? trimmed_near : trimmed_far);
+#endif
         entry.surface_offset = 0;
         entry.surface_count = 0;
     }
+#ifndef BB_PT_PUBLIC
+    static thread_local std::array<unsigned, 2> trim_reports{};
+    auto& reports = trim_reports[keep_near_uv];
+    if ((trimmed_near || trimmed_far) && reports < 16) {
+        ++reports;
+        std::printf("RT cache: surface trim frame %llu, keep nearby %s, %zu near, %zu far or inactive, "
+                    "%.1f%% arena fill after cooling, %llu total trims\n",
+                    (unsigned long long)frame, keep_near_uv ? "on" : "off", trimmed_near,
+                    trimmed_far, 100.0 * surface_fill(), (unsigned long long)surface_trimmed);
+    }
+#endif
 }
 
 void RtGeometryCache::EvictEntry(u32 i, u64 tick) {
@@ -3503,6 +3720,26 @@ void RtGeometryCache::Report() {
                         (unsigned long long)alpha_full, ring.size(), (unsigned long long)ring_waits,
                         (unsigned long long)shape_sheets, leaf_shape_rule ? "" : ", rule off",
                         (unsigned long long)shape_others);
+#ifndef BB_PT_PUBLIC
+            std::printf("RT cache: supported cutout fallback totals: shared cap %llu, oversize %llu, "
+                        "resources %llu, persistent arena %llu; extra movable-storage admissions "
+                        "%llu\n",
+                        (unsigned long long)alpha_cap_transient,
+                        (unsigned long long)alpha_cap_oversize,
+                        (unsigned long long)alpha_cap_resource,
+                        (unsigned long long)alpha_cap_arena,
+                        (unsigned long long)alpha_cap_movable);
+            std::printf("RT cache: retry cutout capture %s: started %llu, pending %zu, recovered "
+                        "%llu, timed out %llu, other fallbacks %llu, expired unseen %llu, expired "
+                        "after redraw %llu, cancelled %llu, table full (attempts) %llu\n",
+                        retry_alpha ? "on" : "off", (unsigned long long)alpha_retry_started,
+                        alpha_retry_pending.size(), (unsigned long long)alpha_retry_recovered,
+                        (unsigned long long)alpha_retry_timed_out,
+                        (unsigned long long)alpha_retry_other_fallback,
+                        (unsigned long long)alpha_retry_unseen, (unsigned long long)alpha_retry_expired,
+                        (unsigned long long)alpha_retry_cancelled,
+                        (unsigned long long)alpha_retry_full);
+#endif
             std::printf("RT cache: %llu entries with textures at ray hits (%.1f MiB of texture "
                         "coordinates), %llu without (budget), %llu captures put off (capture full), "
                         "%llu trimmed (arena pressure); "

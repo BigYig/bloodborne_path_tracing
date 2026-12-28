@@ -3709,6 +3709,35 @@ void Menu() {
         }
         Hint("When a diffuse bounce would count the visible triangle as a floor, it searches "
              "behind it for a real floor. Applies for this session.");
+        bool diffuse_picture = s.rt_debug_diffuse_picture;
+        if (ImGui::Checkbox("Use the previous frame for diffuse bounces", &diffuse_picture)) {
+            LogToggle("Use the previous frame for diffuse bounces", diffuse_picture);
+            s.rt_debug_diffuse_picture = diffuse_picture;
+        }
+        Hint("Uses lighting from the previous frame when a diffuse ray hits a visible surface. "
+             "Applies for this session.");
+        bool keep_near_uv = s.rt_debug_keep_near_uv;
+        if (ImGui::Checkbox("Keep nearby surface textures", &keep_near_uv)) {
+            LogToggle("Keep nearby surface textures", keep_near_uv);
+            s.rt_debug_keep_near_uv = keep_near_uv;
+        }
+        Hint("Skips texture-only trimming within 100 m when the texture arena is at most 90% full. "
+             "Already released textures stay unavailable until recaptured. Applies for this session.");
+        bool retry_alpha = s.rt_debug_retry_alpha;
+        if (ImGui::Checkbox("Retry cutout capture", &retry_alpha)) {
+            LogToggle("Retry cutout capture", retry_alpha);
+            s.rt_debug_retry_alpha = retry_alpha;
+        }
+        Hint("Lets newly drawn static cutouts retry when this frame's capture space is full. "
+             "Applies for this session.");
+        bool directional_sky = s.rt_debug_directional_sky;
+        if (ImGui::Checkbox("Use directional sky lighting", &directional_sky)) {
+            LogToggle("Use directional sky lighting", directional_sky);
+            s.rt_debug_directional_sky = directional_sky;
+        }
+        Hint("Uses the sky map for diffuse bounces and sky lighting in fog. Switch off to use "
+             "uniform sky lighting for those effects. Reflections still use their sky map. "
+             "Applies for this session.");
 #endif
         {
             static const char* views[] = {"All light", "Direct light only",

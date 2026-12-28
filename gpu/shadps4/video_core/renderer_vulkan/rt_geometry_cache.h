@@ -837,6 +837,20 @@ private:
     static constexpr u32 DynamicUpdatesAtMost = 15;
     u64 dynamic_topology = 0, dynamic_recorded_topology = 0;
     u32 dynamic_updates = 0;
+#ifndef BB_PT_PUBLIC
+    void RecordLayoutStats(bool refit_enabled, bool update);
+    struct DynamicLayoutStats {
+        // Per-draw index fingerprint, vertex and index counts, instance count, and draw key.
+        using Draw = std::array<u64, 4>;
+        std::vector<Draw> draws, previous_draws;
+        u64 previous_frame = 0, first_frame = 0;
+        u32 previous_vertices = 0, previous_indices = 0;
+        u32 map = 0, loads = 0;
+        int time = -1;
+        u32 records = 0, updates = 0, refresh = 0, refit_off = 0, no_prior = 0, counts = 0;
+        u32 topology = 0, unordered = 0, unordered_with_key = 0;
+    } layout_stats;
+#endif
     // Report every 600 frames: draws and triangles captured, draws over the budget, alpha-tested
     // draws left out (they need the alpha test on hits).
     u64 dynamic_draws = 0, dynamic_triangles = 0, dynamic_capped = 0, dynamic_alpha = 0;
@@ -864,6 +878,20 @@ private:
     u32 attr_used = 0;          ///< this frame, output pairs
     Rt::RangeAllocator alpha_space{AlphaVertices}; ///< alpha vertex arena (evicted space reused)
     u64 alpha_entries = 0, alpha_full = 0; ///< report
+#ifndef BB_PT_PUBLIC
+    static constexpr u64 AlphaRetryFrames = 2;
+    static constexpr size_t AlphaRetryKeys = 256;
+    struct AlphaRetry {
+        u64 first, last;
+    };
+    std::unordered_map<Rt::DrawKey, AlphaRetry, Rt::DrawKeyHash> alpha_retry_pending;
+    bool retry_alpha = false;
+    u64 alpha_cap_transient = 0, alpha_cap_oversize = 0, alpha_cap_resource = 0;
+    u64 alpha_cap_arena = 0, alpha_cap_movable = 0;
+    u64 alpha_retry_started = 0, alpha_retry_recovered = 0, alpha_retry_timed_out = 0;
+    u64 alpha_retry_unseen = 0, alpha_retry_expired = 0, alpha_retry_cancelled = 0;
+    u64 alpha_retry_full = 0, alpha_retry_other_fallback = 0;
+#endif
     // Textures at ray hits: texture coordinates (float2 per vertex) of opaque entries whose
     // albedo is reproduced (DynamicPairs per vertex for a program's raw inputs), and the table
     // the RT passes read (SurfaceTable). A city area fills most of it (programs take

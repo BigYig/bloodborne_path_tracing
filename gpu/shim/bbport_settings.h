@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#ifndef BB_PT_PUBLIC
+#include <cstdlib>
+#endif
 
 namespace BbSettings {
 
@@ -891,6 +894,26 @@ struct Values {
     std::atomic<bool> rt_debug_stable_reflections{true};
     // Compare the diffuse bounce's floor search during the current session.
     std::atomic<bool> rt_debug_reject_self_floor{false};
+    // Use the previous frame for diffuse bounces unless disabled at startup.
+    std::atomic<bool> rt_debug_diffuse_picture{[] {
+        const char* value = std::getenv("BB_PT_DIFFUSE_PICTURE");
+        return !(value && value[0] == '0' && value[1] == '\0');
+    }()};
+    // Keep nearby ray-hit textures unless their arena is nearly full.
+    std::atomic<bool> rt_debug_keep_near_uv{[] {
+        const char* value = std::getenv("BB_PT_KEEP_NEAR_UV");
+        return value && value[0] == '1' && value[1] == '\0';
+    }()};
+    // Give a new cutout another draw when this frame's shared attribute space is full.
+    std::atomic<bool> rt_debug_retry_alpha{[] {
+        const char* value = std::getenv("BB_PT_RETRY_ALPHA");
+        return value && value[0] == '1' && value[1] == '\0';
+    }()};
+    // Compare directional and uniform sky lighting during the current session.
+    std::atomic<bool> rt_debug_directional_sky{[] {
+        const char* value = std::getenv("BB_PT_DIRECTIONAL_SKY");
+        return !(value && value[0] == '0' && value[1] == '\0');
+    }()};
 #endif
     /// Marked glass (window and door panes, lamp cases) lets the sun's and lamps' shadow rays
     /// and AO through. Off: it blocks them like any surface.
