@@ -526,6 +526,7 @@ void Load() {
     v.rt_debug_local_fog_flow = false;
     v.rt_debug_slow_offscreen_fog_light = false;
     v.rt_debug_parallel_fog_filter = false;
+    v.rt_debug_gpu_fog_counters = true;
     v.rt_debug_stable_reflections = false;
     v.ResetIndirectLighting();
 #ifdef BB_SHARC

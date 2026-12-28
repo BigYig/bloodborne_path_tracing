@@ -2580,6 +2580,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                  std::memory_order_relaxed),
                              .parallel_filter = settings.rt_debug_parallel_fog_filter.load(
                                  std::memory_order_relaxed),
+                             .gpu_counters = settings.rt_debug_gpu_fog_counters.load(
+                                 std::memory_order_relaxed),
 #endif
                              .density = rt_fog[BbSettings::FogLook::Density],
                              .puff_density =

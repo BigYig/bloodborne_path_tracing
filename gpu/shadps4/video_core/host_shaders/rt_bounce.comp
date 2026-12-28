@@ -3429,7 +3429,12 @@ void CacheStats(uint live, uint dropped) {
     const uvec4 sum = subgroupAdd(uvec4(live, cache_added, dropped, cache_full));
     if (subgroupElect()) {
         if (sum.x > 0u) {
+#ifdef CACHE_DEVICE_LIVE
+            // Combine live counts after the last possible due slot before updating the CPU.
+            atomicAdd(due[CacheSlots], sum.x);
+#else
             atomicAdd(stats[8], sum.x);
+#endif
         }
         if (sum.y > 0u) {
             atomicAdd(stats[9], sum.y);
@@ -5895,6 +5900,18 @@ void main() {
 // 4th frame, every 8th once settled) for CACHE_UPDATE.
 // Entries come only from the camera's rays (TRACE).
 void main() {
+#ifdef CACHE_DEVICE_LIVE
+    // Publish the completed count once without scanning slots again.
+    if (step.x == 1) {
+        if (all(equal(gl_GlobalInvocationID, uvec3(0u)))) {
+            const uint live = due[CacheSlots];
+            if (live > 0u) {
+                atomicAdd(stats[8], live);
+            }
+        }
+        return;
+    }
+#endif
     const uint slot = gl_GlobalInvocationID.y * 1024u + gl_GlobalInvocationID.x;
     uint live = 0u, dropped = 0u;
     bool due_now = false;
@@ -8581,7 +8598,12 @@ layout(binding = 50, std430) readonly buffer FogParams {
     // Gunshots and dust bursts punch the fog (RtBounce::FogPunch; FlowPunch, FogPunchFresh):
     // the flashes and bursts of the last moment, each a ball at a flash or a burst, or a
     // channel from a muzzle flash to its hit.
+#if defined(FOG_DEVICE_COUNTERS)
+    vec2 fog_punches;      // x how many (0 to FogPunchesMost), y 1 = they push the fog sideways
+    uvec2 fog_counter_address; // low and high words in the unused half of fog_punches
+#else
     vec4 fog_punches;      // x how many (0 to FogPunchesMost), y 1 = they push the fog sideways
+#endif
     // Four per punch: [0] xyz one end, w its radius (m); [1] xyz the other end (a channel) or
     // the push it gives the air (m/s; a ball), w 1 = a channel; [2] x seconds since it last
     // grew, y the share of the fog it takes away, z how far a ball shoves the fog round it
@@ -8593,6 +8615,49 @@ layout(binding = 50, std430) readonly buffer FogParams {
                               // (world, m) and its weight (0-1; 0: no level)
 };
 const float Pi = 3.14159265;
+
+#if defined(FOG_DEVICE_COUNTERS)
+// Keep these fog counters in device memory when available to avoid host-visible atomics.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FogDeviceCounters {
+    uint words[];
+};
+
+uint64_t FogCounterAddress() {
+    return uint64_t(fog_counter_address.x) | (uint64_t(fog_counter_address.y) << 32u);
+}
+
+void FogCounterAdd(int word, uint total) {
+    const uint64_t address = FogCounterAddress();
+    if (address != uint64_t(0)) {
+        atomicAdd(FogDeviceCounters(address).words[word], total);
+    } else {
+        atomicAdd(stats[word], total);
+    }
+}
+
+void FogStatsAdd(int word, uint n) {
+    const uint total = subgroupAdd(n);
+    if (subgroupElect() && total > 0u) {
+        FogCounterAdd(word, total);
+    }
+}
+
+void FogStatsMax(int word, float v) {
+    const float top = subgroupMax(v);
+    if (subgroupElect() && top > 0.0) {
+        const uint64_t address = FogCounterAddress();
+        if (address != uint64_t(0)) {
+            atomicMax(FogDeviceCounters(address).words[word], floatBitsToUint(top));
+        } else {
+            atomicMax(stats[word], floatBitsToUint(top));
+        }
+    }
+}
+#else
+#define FogCounterAdd(word, total) atomicAdd(stats[word], total)
+#define FogStatsAdd StatsAdd
+#define FogStatsMax StatsMax
+#endif
 
 uint FroxelIndex(ivec3 c) {
     return (uint(c.z) * fog_grid.y + uint(c.y)) * fog_grid.x + uint(c.x);
@@ -10044,13 +10109,13 @@ void main() {
     const uvec4 sum = subgroupAdd(counts);
     const uvec3 sum_more = subgroupAdd(more);
     if (subgroupElect() && sum.x > 0u) {
-        atomicAdd(stats[StatsFogAir], sum.x);
-        atomicAdd(stats[StatsFogAir + 1], sum.y);
-        atomicAdd(stats[StatsFogAir + 2], sum.z);
-        atomicAdd(stats[StatsFogAir + 3], sum.w);
-        atomicAdd(stats[StatsFogAir + 4], sum_more.x);
-        atomicAdd(stats[StatsFogAir + 5], sum_more.y);
-        atomicAdd(stats[StatsFogAir + 6], sum_more.z);
+        FogCounterAdd(StatsFogAir, sum.x);
+        FogCounterAdd(StatsFogAir + 1, sum.y);
+        FogCounterAdd(StatsFogAir + 2, sum.z);
+        FogCounterAdd(StatsFogAir + 3, sum.w);
+        FogCounterAdd(StatsFogAir + 4, sum_more.x);
+        FogCounterAdd(StatsFogAir + 5, sum_more.y);
+        FogCounterAdd(StatsFogAir + 6, sum_more.z);
     }
 }
 #elif defined(FOG_FLOW)
@@ -10163,8 +10228,8 @@ void FlowBodies(ivec3 c, uint now) {
         found_still = still > 0.5;
     }
     const bool body = FlowFilled(centre, MaskDynamic);
-    StatsAdd(StatsFlowStill, found_still ? 1u : 0u);
-    StatsAdd(StatsFlowMoving, body ? 1u : 0u);
+    FogStatsAdd(StatsFlowStill, found_still ? 1u : 0u);
+    FogStatsAdd(StatsFlowMoving, body ? 1u : 0u);
     flow_solid[FlowIndex(c, now)] = vec4(still, 0.0, 0.0, body ? 1.0 : 0.0);
 }
 
@@ -10762,14 +10827,14 @@ void FlowProject(ivec3 c, uint now) {
         return;
     }
     const float speed = length(velocity), carried = length(flow_moved[index].xyz);
-    StatsMax(StatsFlowFastest, speed > 0.05 ? speed : 0.0);
-    StatsMax(StatsFlowFurthest, carried > 0.05 ? carried : 0.0);
+    FogStatsMax(StatsFlowFastest, speed > 0.05 ? speed : 0.0);
+    FogStatsMax(StatsFlowFurthest, carried > 0.05 ? carried : 0.0);
     // ... and how far up the fog has been carried at most (what FlowSink pulls back).
     const float lifted = flow_moved[index].y;
-    StatsMax(StatsFlowLifted, lifted > 0.05 ? lifted : 0.0);
+    FogStatsMax(StatsFlowLifted, lifted > 0.05 ? lifted : 0.0);
     // ... and how far moving bodies pushed the ground's mist aside (flow_stir).
     const float aside = FlowWalls() ? length(flow_stir[index].xy) : 0.0;
-    StatsMax(StatsFlowStirred, aside > 0.05 ? aside : 0.0);
+    FogStatsMax(StatsFlowStirred, aside > 0.05 ? aside : 0.0);
 }
 
 void main() {
@@ -12102,15 +12167,15 @@ void MistMain() {
         depth += max(full - depth, 0.0) * (1.0 - exp(-dt / MistFill));
         own.y = NonFinite(vec3(depth)) || depth < 0.005 ? 0.0 : min(depth, MistMost());
         // For the log line `RT fog: the ground mist`: the columns with ground, fed, with mist.
-        StatsAdd(StatsMistColumns, 1u);
-        StatsAdd(StatsMistColumns + 1, fed > 0.05 ? 1u : 0u);
-        StatsAdd(StatsMistColumns + 2, own.y > 0.05 ? 1u : 0u);
-        StatsMax(StatsMistDeepest, own.y > 0.05 ? own.y : 0.0);
+        FogStatsAdd(StatsMistColumns, 1u);
+        FogStatsAdd(StatsMistColumns + 1, fed > 0.05 ? 1u : 0u);
+        FogStatsAdd(StatsMistColumns + 2, own.y > 0.05 ? 1u : 0u);
+        FogStatsMax(StatsMistDeepest, own.y > 0.05 ? own.y : 0.0);
         // Of those with mist, the columns whose wisps mostly stand (GroundMistAt).
-        StatsAdd(StatsMistHeld,
-                 own.y > 0.05 && MistHeldBack(own.w) > 0.5 * (MistHeldFrom + MistHeldFull)
-                     ? 1u
-                     : 0u);
+        FogStatsAdd(StatsMistHeld,
+                    own.y > 0.05 && MistHeldBack(own.w) > 0.5 * (MistHeldFrom + MistHeldFull)
+                        ? 1u
+                        : 0u);
     }
     ground_mist[MistIndex(g, part)] = own;
 }

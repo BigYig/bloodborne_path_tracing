@@ -496,6 +496,7 @@ public:
             bool local_flow = false; ///< use a narrower airflow grid at the same cell spacing
             bool slow_offscreen_light = false;
             bool parallel_filter = false;
+            bool gpu_counters = true; ///< batch fog diagnostics in device memory
 #endif
             [[nodiscard]] bool PhysicsActive() const {
                 return on && physics && RtTuning::FogFlow > 0.0f;
@@ -938,6 +939,7 @@ private:
     /// The entries due an update this frame (rt_bounce.comp CacheDue): the scan lists them and
     /// the update pass is dispatched indirectly over the list.
     std::unique_ptr<RtBuffer> cache_due;
+    static constexpr u64 CacheDueBytes = (4ull + CacheSlots) * sizeof(u32);
     std::unique_ptr<RtBuffer> eye; ///< Startup fade brightness followed by the Automatic camera state.
     std::unique_ptr<RtBuffer> exposure_histogram;
     std::unique_ptr<RtBuffer> local_exposure_grid;
@@ -1690,7 +1692,7 @@ private:
     /// Flow log (stats StatsFlowMoving to StatsFlowFurthest over the frames of a `RT fog:`
     /// line): frames, cells filled by moving bodies, cells tested for world surfaces that held
     /// one, the fastest air (m/s) and the furthest the fog was carried (m).
-    u32 fog_flow_frames = 0;
+    u32 fog_flow_frames = 0, fog_flow_samples = 0;
     u64 fog_flow_moving = 0, fog_flow_still = 0;
     /// StatsFlowMoving, StatsFlowStill as last read
     u32 fog_flow_moving_read = 0, fog_flow_still_read = 0;
@@ -1982,6 +1984,22 @@ private:
     /// rt_bounce.comp StatsFlowStirred, placed after the noise counts.
     static constexpr u32 StatsFlowStirred = StatsNoise + NoiseWords;
     static_assert(StatsFlowStirred < StatsWords);
+#ifndef BB_PT_PUBLIC
+    // Only the high-frequency fog diagnostics use this buffer. One completed batch can be
+    // read while the GPU accumulates the next, without waiting for a frame to finish.
+    struct FogCounters {
+        std::unique_ptr<RtBuffer> device, readback;
+        std::array<u32, StatsWords> totals{};
+        u64 tick = 0;
+        u32 frames = 0, pending = 0;
+        u32 area = 0;
+        bool active = false, failed = false, slow = false, local = false;
+        bool air = false, flow = false, mist = false;
+    } fog_counters;
+    u32 BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, bool air, bool flow,
+                         bool mist);
+    void EndFogCounters(vk::CommandBuffer cmd);
+#endif
     /// Close hit counters (rt_bounce.comp StatsCloseListed, StatsCloseInPlace, StatsCloseApart):
     /// paths listed for PATH_CLOSE, paths that found the list full, and paths whose two
     /// results differ under `path_close_check`. They keep counting; summed over 600 frames.

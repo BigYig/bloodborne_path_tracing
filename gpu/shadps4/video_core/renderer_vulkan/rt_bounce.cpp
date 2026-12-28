@@ -278,6 +278,7 @@ static_assert(sizeof(FogScalePush) == 8);
 
 /// Push constants of every pass except EYE (rt_bounce.comp `Push`); each pass reads its own.
 struct PassPush {
+    /// CACHE: x=1 publishes the live count after the scan.
     /// CACHE_UPDATE: indirect rays per entry. REFLECT_LOBE: x=1 traces pixels.
     std::array<s32, 2> step;
     s32 spacing = 0;    ///< BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter enabled.
@@ -459,7 +460,8 @@ struct FogParams {
     std::array<u32, 4> air_cells;
     std::array<float, 4> air_step;
     std::array<float, 4> beams;
-    std::array<float, 4> punches;
+    std::array<float, 2> punches;
+    std::array<u32, 2> counter_address; // last two words of fog_punches, zero for direct writes
     std::array<std::array<float, 4>, 4 * FogPunchesMost> punch;
 };
 /// The mist hints' map follows FogParams in the buffer (fog_level_map in rt_bounce.comp, which
@@ -474,6 +476,7 @@ constexpr s32 FogShapeStepMist = 7;
 constexpr u64 MistLevelMapBytes = u64(MistLevelMapTiles) * sizeof(RtMistLevels::MapTile);
 static_assert(MistLevelMapTiles == 2304, "rt_bounce.comp: fog_level_map's size");
 static_assert(sizeof(FogParams) % 16 == 0 && MistLevelMapBytes <= 65536);
+static_assert(offsetof(FogParams, counter_address) == 36 * 16 + 8);
 /// Frames between two `RT fog:` log lines.
 constexpr u32 FogLogFrames = 600;
 /// The lamp flag of rt_bounce.comp for a long distance light; the far haze glows round it.
@@ -1419,6 +1422,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
+#ifndef BB_PT_PUBLIC
+        || fog_counters.readback
+#endif
 #ifdef BB_NRD
         || nrd_pass || nrd_reflections
 #endif
@@ -5870,7 +5876,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                              RtBuffer::Memory::Device);
             // The entries due an update this frame (rt_bounce.comp CacheDue): the indirect
             // dispatch's header, then up to every slot.
-            cache_due = RtBuffer::Create(instance, 16 + vk::DeviceSize(CacheSlots) * 4,
+            auto due_bytes = CacheDueBytes;
+#ifndef BB_PT_PUBLIC
+            due_bytes += sizeof(u32); // one live count after the last possible slot
+#endif
+            cache_due = RtBuffer::Create(instance, due_bytes,
                                          vk::BufferUsageFlagBits::eIndirectBuffer |
                                              vk::BufferUsageFlagBits::eTransferDst,
                                          RtBuffer::Memory::Device);
@@ -5905,8 +5915,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             cache_light_flags = light_flags;
             cache_light_settings = light_settings;
             cache_generation = options.cache_generation;
-            // Adaptive lifetime: every 60 frames the live count (which CacheStats adds into
-            // stats[8] on every 60th frame) steers it toward a table about half full.
+            // Every 60 frames the cache scan adds its live count to stats[8]. Adjust entry
+            // lifetime from the change in that count to keep room for new entries.
             const u32 live_word = static_cast<const u32*>(stats->mapped)[8];
             if (cache_clear) {
                 cache_lifetime = CacheLifetime;
@@ -6739,6 +6749,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             buffer_write(35, entry_albedo_info),
             buffer_write(58, cache_due_info),
         };
+#ifndef BB_PT_PUBLIC
+        // The header reset barrier also orders the count clear before the scan.
+        const bool count_live = frame.frame % 60 == 0;
+        if (count_live) {
+            cmdbuf.fillBuffer(cache_due->buffer, CacheDueBytes, sizeof(u32), 0);
+        }
+#endif
         // The due list starts empty (the header: no workgroups, y and z 1, no entries).
         const std::array<u32, 4> due_header{0u, 1u, 1u, 0u};
         cmdbuf.updateBuffer(cache_due->buffer, 0, sizeof(due_header), due_header.data());
@@ -6752,6 +6769,13 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         // The scan over every slot drops entries and lists those due an update; the update
         // pass then runs over the list alone (a lane per slot would leave most lanes idle).
         dispatch(*cache_pipeline, *cache_pipeline_layout, writes, {}, 1024, CacheSlots / 1024);
+#ifndef BB_PT_PUBLIC
+        if (count_live) {
+            // The scan barrier makes the total visible. Publish once even if the indirect
+            // update has no work, keeping the controller on its existing schedule.
+            dispatch(*cache_pipeline, *cache_pipeline_layout, writes, {.step = {1, 0}}, 1, 1);
+        }
+#endif
         const vk::MemoryBarrier2 due_listed{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -10610,6 +10634,108 @@ void RtBounce::ReportFogProbe(const std::array<s32, 2>& pixel) {
     }
 }
 
+#ifndef BB_PT_PUBLIC
+// Return how many frames the newly available statistics cover. The GPU writes only the
+// reporting counters here. Probes and everything used to render the picture keep binding 10.
+u32 RtBounce::BeginFogCounters(vk::CommandBuffer cmd, const Options::Fog& fog, bool air,
+                               bool flow, bool mist) {
+    auto& c = fog_counters;
+    if (fog.gpu_counters && !c.device && !c.failed) {
+        const auto dst = vk::BufferUsageFlagBits::eTransferDst;
+        c.device = RtBuffer::Create(instance, StatsWords * sizeof(u32),
+                                    dst | vk::BufferUsageFlagBits::eTransferSrc,
+                                    RtBuffer::Memory::Device);
+        c.readback = RtBuffer::Create(instance, StatsWords * sizeof(u32), dst,
+                                      RtBuffer::Memory::Readback);
+        c.failed = !c.device || !c.readback;
+        if (c.failed) {
+            std::printf("RT fog: GPU counter allocation failed, using direct counters\n");
+        }
+    }
+    const bool active = fog.gpu_counters && !c.failed;
+    const bool changed = c.area != fog.area || c.air != air || c.flow != flow ||
+                         c.mist != mist || c.slow != fog.slow_offscreen_light ||
+                         c.local != fog.local_flow;
+    if (active != c.active || (active && changed)) {
+        if (active != c.active) {
+            std::printf("RT fog: diagnostics %s\n", active ? "GPU-local" : "direct");
+        }
+        c.active = active;
+        c.area = fog.area;
+        c.air = air;
+        c.flow = flow;
+        c.mist = mist;
+        c.slow = fog.slow_offscreen_light;
+        c.local = fog.local_flow;
+        // Retain the tick until the copy completes, but discard results for the old grid.
+        c.frames = c.pending = 0;
+        c.totals = {};
+        auto* base = active ? c.totals.data() : static_cast<u32*>(stats->mapped);
+        fog_flow_moving_read = base[StatsFlowMoving];
+        fog_flow_still_read = base[StatsFlowStill];
+        std::copy_n(base + StatsFogAir, FogAirWords, fog_air_read.begin());
+        std::copy_n(base + StatsMistColumns, 3, fog_mist_columns_read.begin());
+        fog_mist_held_read = base[StatsMistHeld];
+        fog_air_sums = {};
+        fog_flow_moving = fog_flow_still = 0;
+        fog_flow_fastest = fog_flow_furthest = fog_flow_highest = fog_flow_stirred = 0.0f;
+        fog_air_frames = fog_flow_samples = fog_mist_frames = 0;
+        fog_air_stats_slow_offscreen = fog.slow_offscreen_light;
+        fog_air_stats_skip = active ? 0 : 8;
+    }
+    if (!active) {
+        return 1;
+    }
+    // ApplyFog orders this clear after the previous copy and before the simulation.
+    if (!c.frames) {
+        cmd.fillBuffer(c.device->buffer, 0, VK_WHOLE_SIZE, 0);
+    }
+    if (!c.tick || !scheduler.IsFree(c.tick)) {
+        return 0;
+    }
+    c.tick = 0;
+    const u32 frames = std::exchange(c.pending, 0u);
+    if (frames) {
+        const auto* data = static_cast<const u32*>(c.readback->mapped);
+        // Preserve the running-count deltas and peak resets used by the legacy reports.
+        for (u32 i : {StatsFlowMoving, StatsFlowStill, StatsMistColumns, StatsMistColumns + 1,
+                      StatsMistColumns + 2, StatsMistHeld}) {
+            c.totals[i] += data[i];
+        }
+        for (u32 i = StatsFogAir; i < StatsFogAir + FogAirWords; ++i) {
+            c.totals[i] += data[i];
+        }
+        for (u32 i : {StatsFlowFastest, StatsFlowFurthest, StatsFlowLifted, StatsFlowStirred,
+                      StatsMistDeepest}) {
+            c.totals[i] = std::max(c.totals[i], data[i]);
+        }
+    }
+    return frames;
+}
+
+void RtBounce::EndFogCounters(vk::CommandBuffer cmd) {
+    auto& c = fog_counters;
+    constexpr u32 batch_frames = 30;
+    if (!c.active || ++c.frames < batch_frames || c.tick) {
+        return;
+    }
+    // The final fog barrier makes the counters available for transfer. Copy the span from
+    // airflow through ambient lighting only. No CPU access until this submission retires.
+    constexpr u64 offset = StatsFogFlow * sizeof(u32);
+    constexpr u64 bytes = (StatsFogAir + FogAirWords - StatsFogFlow) * sizeof(u32);
+    cmd.copyBuffer(c.device->buffer, c.readback->buffer, vk::BufferCopy{offset, offset, bytes});
+    const vk::MemoryBarrier2 ready{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &ready});
+    c.pending = std::exchange(c.frames, 0u);
+    c.tick = scheduler.CurrentTick();
+}
+#endif
+
 void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const Options::Fog& fog = fog_options;
     if (problem || !recorded || !late.valid || !picture_id || !fog_volume_pipeline ||
@@ -10925,6 +11051,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         {FogAirCellSize, float(FogAirEveryShown), float(FogAirEveryElse), offscreen_air_interval},
         {beam_maps ? 1.0f : 0.0f, float(FogBeamMapSize), std::max(fog.beam_dust, 0.0f), 0.0f},
         {},
+        {},
         {}};
     // Punches in the fog (FogPunch): a ball at each recent flash (NoteFlashes) and burst
     // (NoteBursts) and a channel from each muzzle flash to its hit, youngest first. The tuning
@@ -11037,7 +11164,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                 }
             }
         }
-        params.punches = {float(n), RtTuning::FogPunchSideways ? 1.0f : 0.0f, 0.0f, 0.0f};
+        params.punches = {float(n), RtTuning::FogPunchSideways ? 1.0f : 0.0f};
         fog_punch_sent_frames += n > 0;
     }
     const vk::MemoryBarrier2 before{
@@ -11049,6 +11176,17 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                          vk::AccessFlagBits2::eShaderWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    auto* diagnostics = static_cast<u32*>(stats->mapped);
+#ifndef BB_PT_PUBLIC
+    const u32 sampled_frames = BeginFogCounters(cmdbuf, fog, air, flow > 0.0f, ground_mist);
+    if (fog_counters.active) {
+        const u64 address = fog_counters.device->address;
+        params.counter_address = {u32(address), u32(address >> 32)};
+        diagnostics = fog_counters.totals.data();
+    }
+#else
+    constexpr u32 sampled_frames = 1;
+#endif
     cmdbuf.updateBuffer(fog_params->buffer, 0, sizeof(params), &params);
     if (level_map_changed) {
         cmdbuf.updateBuffer(fog_params->buffer, sizeof(params), MistLevelMapBytes,
@@ -11179,7 +11317,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_mist_half = mist_half;
         fog_mist_first = mist_first;
         fog_mist_area = fog.area;
-        ++fog_mist_frames;
+        fog_mist_frames += sampled_frames;
     }
     fog_mist_held = ground_mist;
     if (shape || relit) {
@@ -11213,7 +11351,8 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         // made to go around obstacles (the pressure solve). Runs before the fog's density is
         // read anywhere, since the flow says where the fog has been carried.
         const RtProfileScope stage{"RT fog: flow"};
-        auto* st = static_cast<u32*>(stats->mapped); // a few frames late
+        auto* st = diagnostics;
+        fog_flow_samples += sampled_frames;
         // The two counts keep running and are read as the change since the last read. Zeroing
         // a word the GPU is adding to loses the zero now and then, and the count would then
         // hold every frame since.
@@ -11288,7 +11427,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         // The light reaching the air round the camera, a ray a cell's turn, for the froxels'
         // ambient light: the scan lists the cells due, then a lane per listed cell.
         const RtProfileScope stage{"RT fog: air's light"};
-        auto* st = static_cast<u32*>(stats->mapped); // a few frames late; running counts
+        auto* st = diagnostics;
 #ifndef BB_PT_PUBLIC
         if (fog.slow_offscreen_light != fog_air_stats_slow_offscreen) {
             fog_air_stats_slow_offscreen = fog.slow_offscreen_light;
@@ -11309,7 +11448,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                 fog_air_sums[k] += delta;
             }
         }
-        fog_air_frames += count_air;
+        fog_air_frames += count_air ? sampled_frames : 0;
         auto air_pass = *fog_air_pipeline;
 #ifdef BB_SHARC
         if (late.shared_cache) {
@@ -11398,6 +11537,9 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &done});
+#ifndef BB_PT_PUBLIC
+    EndFogCounters(cmdbuf);
+#endif
     EndLatePass(pass);
     fog_half = written;
     fog_history_valid = true;
@@ -11463,7 +11605,8 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         if (flow > 0.0f && fog_flow_frames != 0) {
             const double frames = double(fog_flow_frames);
             const float stirred = std::exchange(fog_flow_stirred, 0.0f);
-            if (BbPtLog::Detailed()) {
+            if (BbPtLog::Detailed() && fog_flow_samples != 0) {
+                const double samples = double(fog_flow_samples);
                 std::printf("RT fog: flow x%.2f, parting %.2f (filling back in over %.1f s), the "
                             "wind %s walls (the air in %u x %u "
                             "x %u cells of "
@@ -11475,9 +11618,11 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                             RtTuning::FogWallsStopWind ? "stopped by" : "through",
                             flow_cells[0], flow_cells[1], flow_cells[2],
                             FogFlowCellSize,
-                            double(fog_flow_moving) / frames,
-                            double(fog_flow_still) * FogFlowSolidEvery / frames, fog_flow_fastest,
+                            double(fog_flow_moving) / samples,
+                            double(fog_flow_still) * FogFlowSolidEvery / samples, fog_flow_fastest,
                             fog_flow_furthest, stirred);
+            }
+            if (BbPtLog::Detailed()) {
                 std::printf("RT fog: gusts x%.2f: eddies of %.0f m at %.2f m/s and of %.1f m at "
                             "%.2f m/s (+%.2f in stirred air)\n",
                             gusts, 9.0, flow_phase[0], 2.5, flow_phase[1], flow_phase[2]);
@@ -11521,7 +11666,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
         fog_gun_shots = fog_gun_hits = fog_gun_unaimed = fog_projectiles = 0;
         fog_punch_sent_frames = fog_punch_first_sent = 0;
         fog_punch_first_age = 0.0f;
-        fog_flow_frames = 0;
+        fog_flow_frames = fog_flow_samples = 0;
         fog_flow_moving = fog_flow_still = 0;
         fog_flow_fastest = fog_flow_furthest = 0.0f;
         if (BbPtLog::Detailed() && self_shadow > 0.0f) {
@@ -11610,7 +11755,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
             }
             // Its columns per frame. The counts keep running and are read as the change; a
             // change larger than the frames could count is a lost read and is not shown.
-            auto* st = static_cast<u32*>(stats->mapped);
+            auto* st = diagnostics;
             std::array<double, 3> columns{};
             const double frames = std::max(1.0, double(fog_mist_frames));
             bool counted = fog_mist_frames > 0;

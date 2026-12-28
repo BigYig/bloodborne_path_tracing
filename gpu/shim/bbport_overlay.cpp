@@ -4064,6 +4064,13 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         Hint("Filters fog depth layers in parallel before integrating the fog. "
              "Applies for this session.");
+        bool gpu_fog_counters = s.rt_debug_gpu_fog_counters;
+        if (ImGui::Checkbox("GPU-local fog counters", &gpu_fog_counters)) {
+            LogToggle("GPU-local fog counters", gpu_fog_counters);
+            s.rt_debug_gpu_fog_counters = gpu_fog_counters;
+        }
+        Hint("Accumulates fog diagnostics on the GPU and reads them back periodically. "
+             "Turn off for comparison. Fog quality is the same in both modes.");
         ImGui::EndDisabled();
 #endif
         {

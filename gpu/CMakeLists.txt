@@ -171,6 +171,14 @@ function(add_host_shader FILENAME SHADER_NAME)
         list(APPEND DEFINES FOG_AIR_ADAPTIVE=1)
     endif()
     if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
+        ("FOG_AIR=1" IN_LIST DEFINES OR "FOG_FLOW=1" IN_LIST DEFINES OR
+         "FOG_SHAPE=1" IN_LIST DEFINES))
+        list(APPEND DEFINES FOG_DEVICE_COUNTERS=1)
+    endif()
+    if (BB_PT_BUILD STREQUAL "dev" AND SHADER_NAME STREQUAL "rt_bounce_cache_comp")
+        list(APPEND DEFINES CACHE_DEVICE_LIVE=1)
+    endif()
+    if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
         "FOG_INTEGRATE=1" IN_LIST DEFINES)
         list(APPEND DEFINES FOG_PARALLEL_FILTER=1)
     endif()

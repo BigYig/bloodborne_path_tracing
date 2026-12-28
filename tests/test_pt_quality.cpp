@@ -103,6 +103,8 @@ int main() {
     v.rt_debug_slow_offscreen_fog_light = true;
     Expect(!v.rt_debug_parallel_fog_filter, "parallel fog filter defaults off");
     v.rt_debug_parallel_fog_filter = true;
+    Expect(v.rt_debug_gpu_fog_counters, "GPU-local fog counters default on");
+    v.rt_debug_gpu_fog_counters = false;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
     v.rt_light_sampling = LightSampling::RestirGi;
     v.rt_active_light_sampling = LightSampling::R2;
@@ -140,6 +142,7 @@ int main() {
     Expect(v.rt_debug_local_fog_flow, "quality preserves the smaller fog physics comparison");
     Expect(v.rt_debug_slow_offscreen_fog_light, "quality preserves the offscreen fog comparison");
     Expect(v.rt_debug_parallel_fog_filter, "quality preserves the parallel fog filter comparison");
+    Expect(!v.rt_debug_gpu_fog_counters, "quality preserves the GPU-local fog counters comparison");
     Save();
     {
         std::ifstream file(path);
@@ -152,6 +155,8 @@ int main() {
                "slower offscreen fog lighting is session-only");
         Expect(ini.find("parallel_fog_filter") == std::string::npos,
                "parallel fog filter is session-only");
+        Expect(ini.find("gpu_fog_counters") == std::string::npos,
+               "GPU-local fog counters are session-only");
         Expect(ini.find("light_sampling") == std::string::npos, "light sampling is session-only");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
         for (const char* key : {"rt_debug_indirect_strength", "rt_debug_bounce_brightness",
@@ -174,6 +179,7 @@ int main() {
     Expect(!v.rt_debug_local_fog_flow, "a new session resets the fog physics area");
     Expect(!v.rt_debug_slow_offscreen_fog_light, "a new session resets offscreen fog lighting");
     Expect(!v.rt_debug_parallel_fog_filter, "a new session resets the parallel fog filter");
+    Expect(v.rt_debug_gpu_fog_counters, "a new session enables GPU-local fog counters again");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif

@@ -429,6 +429,9 @@ int main() {
     assert(text.find("Smaller fog physics area") == std::string::npos);
     assert(text.find("Update offscreen fog lighting less often") == std::string::npos);
     assert(text.find("Parallel fog filter") == std::string::npos);
+    assert(text.find("GPU-local fog counters") == std::string::npos);
+    assert(text.find("GPU-local radiance cache counters") == std::string::npos);
+    assert(text.find("Count live cache entries on GPU") == std::string::npos);
 #else
     assert(text.find("Show local exposure gain map") == std::string::npos);
     assert(text.find("Path tracing view") == std::string::npos);
@@ -533,6 +536,7 @@ int main() {
     constexpr const char* local_fog_flow = "Smaller fog physics area";
     constexpr const char* slow_fog_light = "Update offscreen fog lighting less often";
     constexpr const char* parallel_fog_filter = "Parallel fog filter";
+    constexpr const char* gpu_fog_counters = "GPU-local fog counters";
     constexpr const char* path_view = "Path tracing view";
     constexpr const char* rt_geometry = "Show RT geometry";
     constexpr const char* baked_light = "Hide the game's baked light";
@@ -543,6 +547,9 @@ int main() {
     assert(text.find(local_fog_flow) != std::string::npos);
     assert(text.find(slow_fog_light) != std::string::npos);
     assert(text.find(parallel_fog_filter) != std::string::npos);
+    assert(text.find(gpu_fog_counters) != std::string::npos);
+    assert(text.find("GPU-local radiance cache counters") == std::string::npos);
+    assert(text.find("Count live cache entries on GPU") == std::string::npos);
     assert(text.find(rt_geometry) != std::string::npos);
     assert(text.find(baked_light) != std::string::npos);
     assert(text.find(baked_reflections) != std::string::npos);
@@ -580,12 +587,15 @@ int main() {
     s.rt_fog_physics = false;
     assert(!s.rt_debug_slow_offscreen_fog_light);
     assert(!s.rt_debug_parallel_fog_filter);
+    assert(s.rt_debug_gpu_fog_counters);
     for (auto* setting : {&s.rt_fog, &s.rt_reflect}) {
         *setting = false;
         activate(slow_fog_light);
         activate(parallel_fog_filter);
+        activate(gpu_fog_counters);
         assert(!s.rt_debug_slow_offscreen_fog_light);
         assert(!s.rt_debug_parallel_fog_filter);
+        assert(s.rt_debug_gpu_fog_counters);
         *setting = true;
     }
     for (const auto denoiser : {ActiveDenoiser::BuiltIn, ActiveDenoiser::RayReconstruction}) {
@@ -598,6 +608,10 @@ int main() {
         assert(s.rt_debug_parallel_fog_filter);
         activate(parallel_fog_filter);
         assert(!s.rt_debug_parallel_fog_filter);
+        activate(gpu_fog_counters);
+        assert(!s.rt_debug_gpu_fog_counters);
+        activate(gpu_fog_counters);
+        assert(s.rt_debug_gpu_fog_counters);
     }
     s.rt_active_denoiser = active_denoiser;
     s.rt_fog = saved_fog;

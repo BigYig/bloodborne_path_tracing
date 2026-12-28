@@ -918,6 +918,8 @@ struct Values {
     std::atomic<bool> rt_debug_slow_offscreen_fog_light{false};
     // Compare filtering all fog depth layers in parallel for the current session.
     std::atomic<bool> rt_debug_parallel_fog_filter{false};
+    // Compare collecting fog diagnostics in GPU-local memory for the current session.
+    std::atomic<bool> rt_debug_gpu_fog_counters{true};
     // Compare stable rough reflection samples in the current session.
     std::atomic<bool> rt_debug_stable_reflections{false};
     // Compare the diffuse bounce's floor search during the current session.
