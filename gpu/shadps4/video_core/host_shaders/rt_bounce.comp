@@ -4303,6 +4303,27 @@ vec2 NoiseParts(uvec4 r) {
                 Luminance(vec3(c, b.y)) * params2.x);
 }
 
+#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
+// The initial trace writes one guide per pixel. Its NRD variant reuses the span timing slot.
+layout(std430, binding = 75) writeonly buffer NrdGuides {
+    uvec2 nrd_guides[];
+};
+
+// Word zero is an octahedral world direction. Word one is the original hit distance's
+// float bits or an integer sentinel. A miss keeps its direction and has no distance.
+const uint GuideNoSample = 0xffffffffu, GuideMiss = 0xfffffffeu,
+           GuideTransmission = 0xfffffffdu, GuideInvalid = 0xfffffffcu, GuideHole = 0xfffffffbu;
+
+void StoreNrdGuide(uint index, vec3 direction, bool hit, float distance) {
+    if (NonFinite(direction) || !(dot(direction, direction) > 0.0) ||
+        (hit && (NonFinite(distance) || distance < 0.0))) {
+        nrd_guides[index] = uvec2(0u, GuideInvalid);
+        return;
+    }
+    nrd_guides[index] =
+        uvec2(PackNormal(direction), hit ? floatBitsToUint(distance) : GuideMiss);
+}
+#endif
 // TRACE PATH: one invocation per pixel. PATH_CLOSE: one per listed path (dispatched indirectly,
 // 64 a workgroup), which goes on from its close hit and adds its light to the pixel's.
 void main() {
@@ -4349,6 +4370,9 @@ void main() {
     const float depth = DepthAt(pixel);
     const bool specular = (flags & FlagPathSpec) != 0u;
     if (depth >= 1.0) {
+#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
+        nrd_guides[index] = uvec2(0u, GuideNoSample);
+#endif
         raw[index] = uvec4(0u);
         if (specular) {
             raw_spec[index] = uvec2(0u);
@@ -4442,6 +4466,18 @@ void main() {
         }
     }
     const bool leaf = leaf_factor > 0.0 && !LeafCovered(world, ng, offset);
+#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
+    if (NonFinite(leaf_factor)) {
+        nrd_guides[index] = uvec2(0u, GuideInvalid);
+    } else if (leaf_factor > 0.0) {
+        // Conservatively exclude pixels classified for transmission, even if covered.
+        nrd_guides[index] = uvec2(0u, GuideTransmission);
+    } else if (skip_bounce) {
+        // A checkerboard hole still provides geometry to the denoiser.
+        const bool no_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u;
+        nrd_guides[index] = uvec2(0u, no_bounce ? GuideNoSample : GuideHole);
+    }
+#endif
     const float front_sheen = leaf_sheen;
     sheen_view = (camera - world) / max(distance, 1e-4);
     vec3 unshadowed = vec3(0.0), spec_light = vec3(0.0);
@@ -4629,6 +4665,15 @@ void main() {
             sky_probe_segment = path_probing;
 #endif
             const bool hit_any = FirstHit(from, direction, ray_length, t, hit_normal);
+#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
+            if (b == 0u && !NonFinite(leaf_factor) && leaf_factor <= 0.0) {
+                if (hit_any && HitIsLeaf()) {
+                    nrd_guides[index] = uvec2(0u, GuideTransmission);
+                } else {
+                    StoreNrdGuide(index, direction, hit_any, t);
+                }
+            }
+#endif
 #if defined(SKY_ESCAPE_PROBE)
             sky_probe_segment = false;
 #endif

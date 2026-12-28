@@ -741,8 +741,12 @@ bool Instance::CreateDevice(bool presentation) {
                 .shaderImageGatherExtended = features.shaderImageGatherExtended,
                 .shaderStorageImageExtendedFormats = features.shaderStorageImageExtendedFormats,
                 .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
-                // bbport: required by the FSR 3 accumulate shaders (vk_temporal_upscaler).
+                // NRD uses untyped storage reads even with a non-FSR upscaler.
+#ifdef BB_NRD
+                .shaderStorageImageReadWithoutFormat = features.shaderStorageImageReadWithoutFormat,
+#else
                 .shaderStorageImageReadWithoutFormat = fsr4vk,
+#endif
                 .shaderStorageImageWriteWithoutFormat =
                     features.shaderStorageImageWriteWithoutFormat,
                 .shaderClipDistance = features.shaderClipDistance,

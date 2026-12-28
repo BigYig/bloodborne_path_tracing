@@ -394,6 +394,14 @@ PT_QUALITIES = [('low', ('Low',)), ('med', ('Med',)), ('high', ('High',)),
                 ('ultra', ('Ultra',)), ('custom', ('Custom',))]
 PT_DENOISERS = [('0', ('Built-in',)), ('1', ('DLSS Ray Reconstruction',))]
 
+
+def pt_denoisers():
+    # Only the developer build loads NRD from beside the development executable.
+    if not FROZEN and (PORT_DIR / 'out' / 'NRD.dll').is_file():
+        return [*PT_DENOISERS, ('2', ('NVIDIA NRD-SH (diffuse)',))]
+    return PT_DENOISERS
+
+
 INI_FLAGS = {'rt_path', 'sharpen', 'object_motion', 'object_motion_cache', 'fsr_compatibility_options', 'show_fps', 'mute_unfocused', 'frame_gen_fit_display',
              'sharp_ui', *(key for key, _t in READOUTS),
              *(k for k, _t, _o in EFFECTS + EXTRAS + CHEATS + TWEAKS)}
@@ -713,7 +721,7 @@ def pt_ini_display(entries):
     denoiser = values.get('rt_path_denoiser', PT_DEFAULTS['rt_path_denoiser'])
     return {'rt_path': '1' if active else '0',
             'rt_quality': quality if quality in dict(PT_QUALITIES) else 'custom',
-            'rt_path_denoiser': denoiser if denoiser in dict(PT_DENOISERS) else '0'}
+            'rt_path_denoiser': denoiser if denoiser in dict(pt_denoisers()) else '0'}
 
 
 def pt_ini_edits(lines, selected):
@@ -2945,10 +2953,13 @@ class Launcher(bbport_setup.SetupMixin, bbport_help.HelpMixin, bbport_search.Sea
         self.row(parent, 'PT Quality', self.choice(parent, 'rt_quality', 'ini', PT_QUALITIES),
                  'Select Custom to adjust lighting, reflections and fog in game with Insert or L3+R3.',
                  key='rt_quality')
-        self.row(parent, 'Denoiser', self.choice(parent, 'rt_path_denoiser', 'ini', PT_DENOISERS),
-                 'Ray Reconstruction needs DLSS. It takes priority over Sharp UI, fixed resolution and Depth of field '
-                 'on supported outputs. Built-in takes over if unavailable. Press Insert in game to check the '
-                 'active denoiser.',
+        denoisers = pt_denoisers()
+        help_text = ('Ray Reconstruction needs DLSS. It takes priority over Sharp UI, fixed resolution and '
+                     'Depth of field on supported outputs. Built-in takes over if unavailable. '
+                     'Press Insert in game to check the active denoiser.')
+        if len(denoisers) > len(PT_DENOISERS):
+            help_text += ' NRD-SH filters indirect diffuse lighting and uses the selected upscaler.'
+        self.row(parent, 'Denoiser', self.choice(parent, 'rt_path_denoiser', 'ini', denoisers), help_text,
                  key='rt_path_denoiser')
 
     def build_graphics(self):

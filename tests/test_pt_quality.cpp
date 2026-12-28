@@ -57,6 +57,10 @@ static_assert(FrameDenoiser(false, true, true) == ActiveDenoiser::Inactive);
 static_assert(FrameDenoiser(true, false, false) == ActiveDenoiser::BuiltIn);
 static_assert(FrameDenoiser(true, true, false) == ActiveDenoiser::Unfiltered);
 static_assert(FrameDenoiser(true, true, true) == ActiveDenoiser::RayReconstruction);
+static_assert(FrameDenoiser(true, false, false, true) == ActiveDenoiser::Nrd);
+static_assert(FrameDenoiser(false, false, false, true) == ActiveDenoiser::Inactive);
+static_assert(FrameDenoiser(true, true, false, true) == ActiveDenoiser::Unfiltered);
+static_assert(FrameDenoiser(true, true, true, true) == ActiveDenoiser::RayReconstruction);
 
 } // namespace
 
@@ -105,14 +109,46 @@ int main() {
     Expect(v.rt_path_denoiser == 0, "built-in selection saved");
     v.rt_active_denoiser = ActiveDenoiser::BuiltIn;
     v.rt_rr_problem = "Unavailable";
+    v.rt_nrd_problem = "Unavailable";
     std::ofstream(path) << "upscaler=dlss\n";
     Load();
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive &&
-               !v.rt_rr_problem.load(), "no stale selection or fallback on a fresh profile");
+               !v.rt_rr_problem.load() && !v.rt_nrd_problem.load(),
+           "no stale selection or fallback on a fresh profile");
     Environment("BB_RT_PATH_DENOISER", "0");
     Load();
     Expect(v.rt_path_denoiser == 0, "denoiser environment override");
     Environment("BB_RT_PATH_DENOISER", nullptr);
+
+    std::ofstream(path) << "rt_path_denoiser=2\n";
+    Load();
+#ifdef BB_NRD
+    Expect(v.rt_path_denoiser == 2, "optional NRD selection");
+    Expect(!v.rt_debug_nrd_detail && !v.rt_debug_nrd_narrow, "NRD comparisons default off");
+    v.rt_debug_nrd_detail = v.rt_debug_nrd_narrow = true;
+    Save();
+    {
+        std::ifstream file(path);
+        const std::string ini{std::istreambuf_iterator<char>(file), {}};
+        Expect(ini.find("rt_debug_nrd") == std::string::npos, "NRD comparisons are session-only");
+    }
+    v.rt_debug_nrd_detail = v.rt_debug_nrd_narrow = false;
+    v.rt_path_denoiser = 1;
+    Load();
+    Expect(v.rt_path_denoiser == 2, "NRD selection saved");
+    constexpr int expected_nrd = 2;
+#else
+    Expect(v.rt_path_denoiser == 1, "public builds retain the existing denoiser range");
+    constexpr int expected_nrd = 1;
+#endif
+    std::ofstream(path) << "rt_path_denoiser=0\n";
+    Environment("BB_RT_PATH_DENOISER", "2");
+    Load();
+    Expect(v.rt_path_denoiser == expected_nrd, "NRD environment override follows build support");
+    Environment("BB_RT_PATH_DENOISER", nullptr);
+    std::ofstream(path) << "rt_path_denoiser=3\n";
+    Load();
+    Expect(v.rt_path_denoiser == 1, "an unknown value retains legacy clamping");
 
     // A legacy INI keeps its prior settings. Named profiles change only the quality fields.
     std::ofstream(path) << "rt_path=1\nrt_shadows=1\nrt_water=0\nrt_reflect=0\n"

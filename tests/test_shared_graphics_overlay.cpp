@@ -213,6 +213,32 @@ int main() {
     s.rt_rr_problem = nullptr;
     s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
 
+#ifdef BB_NRD
+    s.rt_nrd_problem = "Half-rate bouncing is enabled.";
+    text = choose_combo("Denoiser", "NVIDIA NRD-SH (diffuse)");
+    assert(s.rt_path_denoiser == 2 && s.upscaler == upscaler);
+    assert(text.find("Active denoiser: Built-in") != std::string::npos);
+    assert(text.find("NRD-SH unavailable: Half-rate bouncing is enabled.") != std::string::npos);
+    s.rt_active_denoiser = ActiveDenoiser::Nrd;
+    text = Frame();
+    assert(text.find("Active denoiser: NVIDIA NRD-SH (diffuse)") != std::string::npos);
+    assert(text.find("NRD-SH unavailable") == std::string::npos);
+    constexpr const char* nrd_filter = "Narrow NRD prepass (debug)";
+    assert(text.find(nrd_filter) != std::string::npos && !s.rt_debug_nrd_narrow);
+    constexpr const char* nrd_detail = "NRD directional detail and re-jitter (debug)";
+    assert(text.find(nrd_detail) != std::string::npos && !s.rt_debug_nrd_detail);
+    activate(nrd_detail);
+    assert(s.rt_debug_nrd_detail && !s.rt_debug_nrd_narrow && s.rt_path_denoiser == 2);
+    activate(nrd_filter);
+    assert(s.rt_debug_nrd_narrow && s.rt_debug_nrd_detail && s.upscaler == upscaler);
+    activate(nrd_detail);
+    assert(!s.rt_debug_nrd_detail && s.rt_debug_nrd_narrow);
+    text = choose_combo("Denoiser", "DLSS Ray Reconstruction");
+    assert(text.find(nrd_filter) == std::string::npos && text.find(nrd_detail) == std::string::npos);
+    s.rt_nrd_problem = nullptr;
+    s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
+#endif
+
     constexpr const char* ssao_label = "Ambient occlusion (SSAO)";
     const auto* ssao = std::find_if(std::begin(BbSettings::Effects), std::end(BbSettings::Effects),
                                    [](const auto& effect) {

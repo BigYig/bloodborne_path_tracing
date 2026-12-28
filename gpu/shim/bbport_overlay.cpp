@@ -1059,17 +1059,30 @@ bool WindowShineControls(BbSettings::Values& s, bool ready) {
 
 void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
     using BbSettings::ActiveDenoiser;
-    static constexpr const char* labels[] = {"Built-in", "DLSS Ray Reconstruction"};
-    const int choice = s.rt_path_denoiser == 1 ? 1 : 0;
-    if (ImGui::BeginCombo("Denoiser", labels[choice])) {
+    static constexpr const char* labels[] = {
+        "Built-in", "DLSS Ray Reconstruction",
+#ifdef BB_NRD
+        "NVIDIA NRD-SH (diffuse)",
+#endif
+    };
+    const int initial = std::clamp(s.rt_path_denoiser.load(), 0, IM_ARRAYSIZE(labels) - 1);
+    if (ImGui::BeginCombo("Denoiser", labels[initial])) {
         for (int i = 0; i < IM_ARRAYSIZE(labels); ++i) {
-            const bool selected = i == choice;
+            const bool selected = i == initial;
             Store(s.rt_path_denoiser, i, ImGui::Selectable(labels[i], selected) && !selected);
             if (selected) ImGui::SetItemDefaultFocus();
         }
         ImGui::EndCombo();
     }
-    Hint("Uses built-in denoising automatically when DLSS Ray Reconstruction is unavailable.");
+    const int choice = s.rt_path_denoiser.load();
+    const char* hint = "Uses built-in denoising automatically when DLSS Ray Reconstruction is unavailable.";
+#ifdef BB_NRD
+    if (choice == 2) {
+        hint = "Filters indirect diffuse lighting and uses the selected upscaler. "
+               "Uses built-in denoising when NRD-SH is unavailable.";
+    }
+#endif
+    Hint(hint);
 
     // Only the renderer knows which denoiser ran on the last path-traced frame.
     const auto active = pt_active ? s.rt_active_denoiser.load() : ActiveDenoiser::Inactive;
@@ -1083,6 +1096,9 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
     case ActiveDenoiser::RayReconstruction:
         ImGui::TextUnformatted("Active denoiser: DLSS Ray Reconstruction");
         break;
+    case ActiveDenoiser::Nrd:
+        ImGui::TextUnformatted("Active denoiser: NVIDIA NRD-SH (diffuse)");
+        break;
     case ActiveDenoiser::Unfiltered:
         ImGui::TextUnformatted("Last path-traced frame was unfiltered.");
         break;
@@ -1093,6 +1109,29 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
             ImGui::TextWrapped("%s", problem);
         }
     }
+#ifdef BB_NRD
+    if (choice == 2) {
+        bool detail = s.rt_debug_nrd_detail;
+        if (ImGui::Checkbox("NRD directional detail and re-jitter (debug)", &detail)) {
+            LogToggle("NRD directional detail and re-jitter", detail);
+            s.rt_debug_nrd_detail = detail;
+        }
+        Hint("Uses light direction and nearby surface normals to bring out fine detail in "
+             "bounced light. Keeps NRD history intact. Only applies during this session.");
+        bool narrow = s.rt_debug_nrd_narrow;
+        if (ImGui::Checkbox("Narrow NRD prepass (debug)", &narrow)) {
+            LogToggle("Narrow NRD prepass", narrow);
+            s.rt_debug_nrd_narrow = narrow;
+        }
+        Hint("Reduces the diffuse filter radius from 30 to 10 pixels. Edges may look sharper "
+             "and flat areas grainier. Let the lighting settle after switching. Not saved.");
+    }
+    if (choice == 2 && active == ActiveDenoiser::BuiltIn) {
+        if (const char* problem = s.rt_nrd_problem.load()) {
+            ImGui::TextWrapped("NRD-SH unavailable: %s", problem);
+        }
+    }
+#endif
 }
 
 // Presets tune sampling and fog work. The map's light, material and fog values stay intact.

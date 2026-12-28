@@ -53,6 +53,11 @@ constexpr std::string_view PtQualityNames[] = {"low", "med", "high", "ultra", "c
 static_assert(std::size(PtProfiles) == static_cast<size_t>(PtQuality::Custom));
 static_assert(std::size(PtQualityNames) == std::size(PtProfiles) + 1);
 
+const char* RequestedDenoiserName(int choice) {
+    if (choice == 2) return "NRD-SH";
+    return choice == 1 ? "RR" : "Built-in";
+}
+
 // The quality INI values hold the player's Custom settings while a named profile runs.
 // The game menu and the overlay can save on different threads.
 std::mutex pt_mutex;
@@ -349,6 +354,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "rt_precise_reflection_origins") {
         v.rt_precise_reflection_origins = i != 0;
     } else if (key == "rt_path_denoiser") {
+#ifdef BB_NRD
+        if (i == 2) {
+            v.rt_path_denoiser = 2;
+            return;
+        }
+#endif
         v.rt_path_denoiser = std::clamp(i, 0, 1);
     } else if (key == "rt_close_bounces") {
         v.rt_close_bounces = i != 0;
@@ -466,6 +477,7 @@ void Load() {
     v.rt_path_denoiser = defaults.rt_path_denoiser.load();
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
     v.rt_rr_problem = nullptr;
+    v.rt_nrd_problem = nullptr;
     v.rt_keep_game_fog = defaults.rt_keep_game_fog.load();
     std::optional<PtQuality> quality;
     bool has_rt_settings = false;
@@ -650,7 +662,7 @@ void Load() {
     std::printf("PT settings: enabled=%d quality=%s denoiser=%s upscaler=%s preset=%s "
                 "bounces=%d reflections=%d water=%d fog=%d\n",
                 int(v.rt_path.load()), PtQualityNames[static_cast<size_t>(v.rt_quality.load())].data(),
-                v.rt_path_denoiser == 1 ? "RR" : "Built-in", UpscalerName(v.upscaler), PresetName(v.preset),
+                RequestedDenoiserName(v.rt_path_denoiser), UpscalerName(v.upscaler), PresetName(v.preset),
                 v.rt_bounce_count.load(), int(v.rt_reflect.load()), int(v.rt_water.load()),
                 int(v.rt_fog.load()));
 }
@@ -1202,13 +1214,17 @@ void BbPtLog::ReportFrame(unsigned area) {
         int bounces, upscaler, preset, requested, frame_gen;
         PtQuality quality;
         ActiveDenoiser active;
-        const char* problem; // The upscaler returns a static reason for the current frame.
+        const char* problem; // The renderer or upscaler returns a static reason for the current frame.
         bool operator==(const State&) const = default;
     };
     const auto& v = Get();
+    const int requested = v.rt_path_denoiser.load();
+    const char* problem = nullptr;
+    if (requested == 1) problem = v.rt_rr_problem.load();
+    if (requested == 2) problem = v.rt_nrd_problem.load();
     const State now{area, v.rt_path && v.rt_shadows, v.rt_reflect, v.rt_water, v.rt_fog,
-                    v.rt_bounce_count, v.upscaler, v.preset, v.rt_path_denoiser, v.frame_gen,
-                    v.rt_quality, v.rt_active_denoiser, v.rt_rr_problem};
+                    v.rt_bounce_count, v.upscaler, v.preset, requested, v.frame_gen,
+                    v.rt_quality, v.rt_active_denoiser, problem};
     static thread_local std::optional<State> previous;
     if (previous && *previous == now) {
         return;
@@ -1220,11 +1236,12 @@ void BbPtLog::ReportFrame(unsigned area) {
     case ActiveDenoiser::BuiltIn: filter = "Built-in"; break;
     case ActiveDenoiser::RayReconstruction: filter = "DLSS Ray Reconstruction"; break;
     case ActiveDenoiser::Unfiltered: filter = "unfiltered"; break;
+    case ActiveDenoiser::Nrd: filter = "NVIDIA NRD-SH (diffuse)"; break;
     }
     std::printf("PT state: area=%u enabled=%d quality=%s bounces=%d reflections=%d water=%d "
                 "fog=%d upscaler=%s preset=%s frame_gen=%s requested=%s active=%s%s%s\n",
                 now.area, now.enabled, PtQualityNames[static_cast<size_t>(now.quality)].data(),
                 now.bounces, now.reflections, now.water, now.fog, UpscalerName(now.upscaler),
-                PresetName(now.preset), FrameGenName(now.frame_gen), now.requested == 1 ? "RR" : "Built-in",
+                PresetName(now.preset), FrameGenName(now.frame_gen), RequestedDenoiserName(now.requested),
                 filter, now.problem ? " reason=" : "", now.problem ? now.problem : "");
 }

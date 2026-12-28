@@ -16,6 +16,23 @@ if (BB_PT_BUILD STREQUAL "public")
 elseif (NOT BB_PT_BUILD STREQUAL "dev")
     message(FATAL_ERROR "BB_PT_BUILD must be dev or public")
 endif()
+# Optional developer SDK. Player builds and checkouts without an SDK keep their original paths.
+set(BB_NRD_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../out/nrd-sdk" CACHE PATH
+    "NRD SDK containing Include, Shaders, bin/x64/dxc.exe and NRD.dll")
+set(BB_NRD OFF)
+if(WIN32 AND BB_PT_BUILD STREQUAL "dev" AND EXISTS "${BB_NRD_SDK}/Include/NRD.h")
+    set(BB_NRD ON)
+    add_compile_definitions(BB_NRD=1)
+    set(NRD_DXC "${BB_NRD_SDK}/bin/x64/dxc.exe")
+    foreach(input IN ITEMS "${NRD_DXC}" "${BB_NRD_SDK}/Shaders/NRD.hlsli"
+            "${BB_NRD_SDK}/Shaders/NRDConfig.hlsli" "${BB_NRD_SDK}/NRD.dll")
+        if(NOT EXISTS "${input}")
+            message(FATAL_ERROR "Incomplete optional NRD SDK, missing ${input}")
+        endif()
+    endforeach()
+    message(STATUS "Diffuse NRD-SH enabled")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -219,6 +236,23 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
+if(BB_NRD)
+    # Only these trace variants write a guide. Standard and diagnostic shaders keep their ABI.
+    add_host_shader(rt_bounce.comp rt_bounce_path_nrd_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_nrd_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1)
+    foreach(pass IN ITEMS prepare resolve)
+        set(out "${SHADER_DIR}/rt_nrd_${pass}_comp.h")
+        string(TOUPPER "${pass}" mode)
+        add_custom_command(OUTPUT "${out}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_DIR}"
+            COMMAND "${NRD_DXC}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
+                -T cs_6_2 -E main -O3 "-DNRD_${mode}=1" -I "${BB_NRD_SDK}/Shaders"
+                -Vn "RT_NRD_${mode}_COMP" -Fh "${out}" "${SHADER_SRC}/rt_nrd.hlsl"
+            DEPENDS "${SHADER_SRC}/rt_nrd.hlsl" "${BB_NRD_SDK}/Shaders/NRD.hlsli"
+                "${BB_NRD_SDK}/Shaders/NRDConfig.hlsli" "${NRD_DXC}" VERBATIM)
+        list(APPEND SHADER_HEADERS "${out}")
+    endforeach()
+endif()
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS shadps4/video_core/*.cpp)
@@ -276,6 +310,9 @@ add_library(bbgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOU
     shadps4/core/libraries/kernel/equeue.cpp ${AVPLAYER}
     shadps4/core/libraries/videodec/video_utils.cpp)
 add_dependencies(bbgpu host_shaders)
+if(BB_NRD)
+    target_include_directories(bbgpu PRIVATE "${BB_NRD_SDK}/Include")
+endif()
 # bbport online: shadPS4 v.0.20.0's network, NP and shadNet sources (bbnet/vendor/shadps4,
 # 529ceb3, with bbnet/vendor-changes.diff), as Awaken (Awakenchan/BloodBorneButPc) put them together.
 # See bbnet/SHADNET-PORT.md.
@@ -406,6 +443,13 @@ if (WIN32)
     # The overlay's GPU usage comes from Windows' GPU Engine counters (pdh), the CPU name from the
     # registry (advapi32).
     target_link_libraries(bbgpu INTERFACE pdh advapi32)
+    if(BB_NRD)
+        # The optional runtime is loaded beside the executable, including direct build-tree runs.
+        add_custom_target(bb_nrd_runtime
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${BB_NRD_SDK}/NRD.dll"
+                "${CMAKE_CURRENT_BINARY_DIR}/NRD.dll" VERBATIM)
+        add_dependencies(bb-probe bb_nrd_runtime)
+    endif()
     set_target_properties(bb-probe PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
     target_compile_options(bb-probe PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
     # Clang 23 added -Wunused-but-set-global (on with -Wall): the runtime keeps a few

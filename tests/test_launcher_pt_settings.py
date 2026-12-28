@@ -34,6 +34,24 @@ class PathTracingLauncherTests(unittest.TestCase):
         self.assertEqual(launcher.pt_ini_edits(['rt_shadows=1', 'rt_path=1'], {'rt_path': '0'}),
                          {'rt_path': '0'})
 
+    def test_nrd_setting_requires_a_source_checkout_with_the_installed_dll(self):
+        lines = ['rt_shadows=1', 'rt_path=1', 'rt_path_denoiser=2']
+        entries = launcher.ini_entries(lines)
+        with TemporaryDirectory() as temp, patch.object(launcher, 'PORT_DIR', Path(temp)):
+            with patch.object(launcher, 'FROZEN', False):
+                self.assertEqual(launcher.pt_ini_display(entries)['rt_path_denoiser'], '0')
+                sdk = Path(temp) / 'out'
+                sdk.mkdir()
+                (sdk / 'NRD.dll').touch()
+                self.assertIn('2', dict(launcher.pt_denoisers()))
+                self.assertEqual(launcher.pt_ini_display(entries)['rt_path_denoiser'], '2')
+                self.assertEqual(launcher.pt_ini_edits(lines, {'rt_path_denoiser': '2'}), {})
+                self.assertEqual(launcher.pt_ini_edits(lines, {'rt_path_denoiser': '1'}),
+                                 {'rt_path_denoiser': '1'})
+            with patch.object(launcher, 'FROZEN', True):
+                self.assertNotIn('2', dict(launcher.pt_denoisers()))
+                self.assertEqual(launcher.pt_ini_display(entries)['rt_path_denoiser'], '0')
+
     def test_preset_edit_keeps_custom_values_and_unrelated_settings(self):
         lines = ['rt_shadows=1', 'rt_path=1', 'rt_quality=custom', 'rt_future=9',
                  '# Custom settings', 'rt_fog_quality=3', 'rt_water=0',

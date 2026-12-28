@@ -262,7 +262,8 @@ class LiveTests(unittest.TestCase):
             controls = {e['key']: e['widget'] for e in self.app.search_settings if e['widget'] in widgets}
             self.assertEqual(controls['rt_quality'].cget('values'), ('Low', 'Med', 'High', 'Ultra', 'Custom'))
             self.assertEqual(controls['rt_path'].winfo_class(), 'TCheckbutton')
-            self.assertEqual(controls['rt_path_denoiser'].cget('values'), ('Built-in', 'DLSS Ray Reconstruction'))
+            self.assertEqual(controls['rt_path_denoiser'].cget('values'),
+                             tuple(labels[0] for _, labels in self.L.pt_denoisers()))
 
         ssao = controls['effect_ssao']
         pt = self.app.var('rt_path', 'ini')

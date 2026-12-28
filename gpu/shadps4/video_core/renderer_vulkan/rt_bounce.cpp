@@ -63,6 +63,9 @@
 #include "video_core/renderer_vulkan/rt_buffer.h"
 #include "video_core/renderer_vulkan/rt_circular_particles.h"
 #include "video_core/renderer_vulkan/rt_profile.h"
+#ifdef BB_NRD
+#include "video_core/renderer_vulkan/rt_nrd_diffuse.h"
+#endif
 #include "video_core/renderer_vulkan/rt_tuning.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
@@ -1107,6 +1110,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
+#ifdef BB_NRD
+        || nrd_pass
+#endif
 #ifndef BB_PT_PUBLIC
         || water_color
 #endif
@@ -1126,7 +1132,25 @@ RtBounce::~RtBounce() {
     }
 }
 
+#ifdef BB_NRD
+void RtBounce::RetireNrd() {
+    if (nrd_pass) {
+        // Earlier submissions still reference the guide, images, pipeline and descriptor sets.
+        scheduler.DeferOperation([pass = std::move(nrd_pass), guide = std::move(nrd_guide)] {});
+    }
+}
+#endif
+
 void RtBounce::OnFrameStart() {
+#ifdef BB_NRD
+    nrd_ran = false;
+    nrd_problem = nullptr;
+    const auto& denoising = BbSettings::Get();
+    if (nrd_pass && (!denoising.rt_path || !denoising.rt_shadows ||
+                     denoising.rt_path_denoiser != 2)) {
+        RetireNrd();
+    }
+#endif
     recorded = false;
     water_shoreline_copy = nullptr;
     water_shoreline_target = {};
@@ -5383,13 +5407,21 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         }
     }
     ReportLights(frame, count);
+    const char* selected_filter = options.path_raw ? "DLSS Ray Reconstruction (raw light out)" : "ours";
+    u32 denoiser_tag = options.path_raw ? 0x100u : 0u;
+#ifdef BB_NRD
+    if (options.path_nrd) {
+        selected_filter = "NRD-SH requested (diffuse)";
+        denoiser_tag = 0x200u;
+    }
+#endif
     const std::array<u32, 8> path_settings = {
         path ? 1u : 0u, path ? width : 0u, path ? height : 0u, u32(frame.params[2]),
         u32(std::lround(std::clamp(options.moon_size, 0.0f, 20.0f) * 100.0f)),
         (frame.flags & (FlagSky | FlagSun)) | ((frame.flags & FlagLeafThrough) ? 8u : 0u) |
             (RtTuning::PathSpecular ? 16u : 0u),
         (diffuse_picture ? 1u : 0u) | ((frame.flags & FlagCache) ? 2u : 0u),
-        options.path_view | (options.path_raw ? 0x100u : 0u)};
+        options.path_view | denoiser_tag};
     if (path_settings != path_logged) {
         path_logged = path_settings;
         if (path) {
@@ -5399,8 +5431,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                         width, height, path_settings[3], path_settings[4] / 100.0, count,
                         (frame.flags & FlagSun) ? 1 : 0, (frame.flags & FlagSky) ? 1 : 0,
                         diffuse_picture ? 1 : 0, (frame.flags & FlagCache) ? 1 : 0,
-                        options.path_view,
-                        options.path_raw ? "DLSS Ray Reconstruction (raw light out)" : "ours",
+                        options.path_view, selected_filter,
                         frame.leaf[0], RtTuning::PathSpecular ? 1 : 0);
         } else {
             std::printf("RT path: off\n");
@@ -6135,7 +6166,44 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         const auto path_spec_info = buffer_info(path_spec_raw);
         const auto path_probe_info = buffer_info(path_probe);
         const auto path_close_info = buffer_info(path_close);
-        const auto path_span_info = buffer_info(path_span ? path_span : stats);
+        auto span_or_guide = buffer_info(path_span ? path_span : stats);
+        vk::Pipeline guided_trace{};
+#ifdef BB_NRD
+        // The ordinary trace and pixel probe leave binding 75 unused. A separate shader
+        // variant writes the initial segment there before a deferred close hit can resume.
+        if (options.path_nrd && !options.path_raw) {
+            const vk::Extent2D extent{width, height};
+            const bool half = (frame.flags & FlagHalfBounce) != 0;
+            if (nrd_pass && (nrd_pass->Extent() != extent || nrd_pass->HalfRate() != half)) {
+                RetireNrd();
+            }
+            if (path_timing_pipeline || path_span_pipeline || path_variant_pipeline ||
+                options.path_view == PathViewCost || hang_probe || (frame.test & PathTestNoBounce)) {
+                nrd_problem = "NRD-SH is unavailable in this diagnostic mode.";
+            } else if (!view.valid || !(frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
+                                       frame.proj[3] < 0.0f)) {
+                nrd_problem = "NRD-SH needs a valid scene camera.";
+            } else {
+                if (!nrd_pass) {
+                    nrd_pass = std::make_unique<RtNrdDiffuse>(
+                        instance.GetPhysicalDevice(), device, instance.GetAllocator(), extent, half);
+                    nrd_guide = RtBuffer::Create(instance, vk::DeviceSize(width) * height * 8, {},
+                                                 RtBuffer::Memory::Device);
+                }
+                if (!nrd_guide) {
+                    nrd_problem = "Could not allocate the NRD-SH guide.";
+                } else if (nrd_pass->Prepare(cmdbuf)) {
+                    guided_trace = nrd_pass->Trace(*path_pipeline_layout, probing);
+                    if (guided_trace) {
+                        span_or_guide = buffer_info(nrd_guide);
+                    }
+                }
+                if (!guided_trace && !nrd_problem) {
+                    nrd_problem = nrd_pass->Error();
+                }
+            }
+        }
+#endif
         const auto path_in = buffer_info(path_history[path_history_index]);
         const auto path_out = buffer_info(path_history[path_history_index ^ 1]);
         const std::array filter_info = {buffer_info(path_filter[0]), buffer_info(path_filter[1])};
@@ -6181,7 +6249,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 buffer_write(38, path_spec_info),
                 buffer_write(40, path_probe_info),
                 buffer_write(74, path_close_info),
-                buffer_write(75, path_span_info),
+                buffer_write(75, span_or_guide),
                 image_write(79, vk::DescriptorType::eSampledImage, camera_class_info),
             };
             const PassPush trace_push{.sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
@@ -6220,7 +6288,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             // The menu's probe cursor and the hang probe: the trace pass with its probes (the
             // shipped one has none), built when first needed.
             const bool probe_pass = probing || hang_probe;
-            if (probe_pass && !path_probe_pipeline) {
+            if (probe_pass && !path_probe_pipeline && !guided_trace) {
                 const auto module = CompileSPV(RT_BOUNCE_PATH_PROBE_COMP, device);
                 path_probe_pipeline = Check(device.createComputePipelineUnique(
                     {}, vk::ComputePipelineCreateInfo{
@@ -6251,13 +6319,15 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 const RtProfileScope dispatch_stage{"RT path: trace dispatch"};
                 const bool cost_view =
                     options.path_view == PathViewCost && path_cost_pipeline;
-                dispatch(cost_view                 ? *path_cost_pipeline
-                         : path_timing_pipeline    ? *path_timing_pipeline
-                         : path_span_pipeline      ? *path_span_pipeline
-                         : path_variant_pipeline   ? *path_variant_pipeline
-                         : probe_pass && path_probe_pipeline ? *path_probe_pipeline
-                                                             : *path_pipeline,
-                         *path_pipeline_layout, writes, trace_push,
+                const vk::Pipeline selected =
+                    guided_trace                      ? guided_trace
+                    : cost_view                       ? *path_cost_pipeline
+                    : path_timing_pipeline            ? *path_timing_pipeline
+                    : path_span_pipeline              ? *path_span_pipeline
+                    : path_variant_pipeline           ? *path_variant_pipeline
+                    : probe_pass && path_probe_pipeline ? *path_probe_pipeline
+                                                        : *path_pipeline;
+                dispatch(selected, *path_pipeline_layout, writes, trace_push,
                          half_layout ? (width + 15) / 16 * 16 : width, height);
             }
             if (path_span_pipeline) {
@@ -6327,6 +6397,41 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                          {.spacing = s32(1u << pass)}, width, height);
             }
         }
+#ifdef BB_NRD
+        if (guided_trace) {
+            // The adapter reads the raw indirect signal after all listed hits have finished.
+            // Retain built-in lighting for unsupported surfaces and all direct/specular terms.
+            static_assert(offsetof(FrameData, inv_view) == 0 && offsetof(FrameData, proj) == 96 &&
+                          offsetof(FrameData, prev_view) == 112 && offsetof(FrameData, prev_proj) == 160 &&
+                          offsetof(FrameData, size) == 176 && offsetof(FrameData, jitter) == 184 &&
+                          offsetof(FrameData, frame) == 240);
+            const RtProfileScope stage{"RT path: NRD diffuse SH"};
+            nrd_ran = nrd_pass->Apply(cmdbuf, {
+                .frame = frame_info,
+                .guide = span_or_guide,
+                .raw = path_raw_info,
+                .filtered = filter_info[PathFilterPasses & 1],
+                .depth = depth_view,
+                .normals = normal_view,
+                .object_motion = object_motion_info.imageView,
+                .has_motion = object_motion_valid,
+                .view = frame.view,
+                .proj = frame.proj,
+                .jitter = frame.jitter,
+                .prev_view = frame.prev_view,
+                .prev_proj = frame.prev_proj,
+                .prev_jitter = frame.prev_jitter,
+                .frame_index = frame.frame,
+                .reset = !path_fits || nrd_mark_revision != options.mark_revision,
+                .narrow_prepass = BbSettings::Get().rt_debug_nrd_narrow,
+                .directional_detail = BbSettings::Get().rt_debug_nrd_detail,
+            });
+            nrd_mark_revision = options.mark_revision;
+            if (!nrd_ran) {
+                nrd_problem = nrd_pass->Error();
+            }
+        }
+#endif
         {
             const RtProfileScope stage{"RT path: final"};
             // The light volume (Shader::ParticleLight): the header, then FINAL PATH adds its

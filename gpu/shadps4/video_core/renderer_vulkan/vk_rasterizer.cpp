@@ -1652,15 +1652,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             upscaler->OnDisplayPass(cb_descs[0].first ? cb_descs[0].first : last_colour_target);
         }
         // Report the completed frame before the next frame clears the tracing and upscale state.
+        auto& settings = BbSettings::Get();
+        bool nrd_ran = false;
+#ifdef BB_NRD
+        nrd_ran = rt_path_recorded && rt_bounce && rt_bounce->NrdRan();
+        settings.rt_nrd_problem =
+            rt_path_recorded && rt_bounce ? rt_bounce->NrdProblem() : nullptr;
+#endif
         const auto active_denoiser = BbSettings::FrameDenoiser(
-            rt_path_recorded, rt_rr_guides_recorded, upscaler->RayReconstructionEvaluated());
+            rt_path_recorded, rt_rr_guides_recorded, upscaler->RayReconstructionEvaluated(), nrd_ran);
         if (active_denoiser == BbSettings::ActiveDenoiser::Unfiltered) {
             rt_rr_frame_problem = upscaler->RayReconstructionProblem();
             if (!rt_rr_frame_problem) {
                 rt_rr_frame_problem = "Ray Reconstruction did not process this frame.";
             }
         }
-        auto& settings = BbSettings::Get();
         settings.rt_rr_problem = rt_rr_frame_problem;
         settings.rt_active_denoiser = active_denoiser;
         BbPtLog::ReportFrame(rt_cache->Map());
@@ -2201,7 +2207,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 // Ray Reconstruction"). Its guides are made from the G-buffer and handed to the
                 // upscaler; the path tracer then writes its raw light. The menu shows why it
                 // cannot run.
-                const bool wants_rr = settings.rt_path && settings.rt_path_denoiser == 1;
+                // Snapshot the selector once. An RR frame and an NRD frame have different inputs.
+                const int denoiser = settings.rt_path_denoiser.load();
+                const bool wants_rr = settings.rt_path && denoiser == 1;
                 rt_rr_frame_problem = wants_rr ? upscaler->RayReconstructionProblem() : nullptr;
                 bool path_raw = false;
                 if (wants_rr && !rt_rr_frame_problem) {
@@ -2585,6 +2593,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .mirrors = rt_mirrors,
                      .path_view = u32(std::clamp(settings.rt_path_view.load(), 0, 5)),
                      .path_raw = path_raw,
+#ifdef BB_NRD
+                     .path_nrd = denoiser == 2,
+#endif
                      // Light through leaves, for all lights and for bounces too.
                      .leaf_through = settings.rt_leaf_light && settings.rt_foliage
                                          ? RtTuning::LeafTransmission

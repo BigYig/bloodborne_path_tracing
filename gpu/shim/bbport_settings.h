@@ -48,11 +48,12 @@ inline bool UsesHostSharpen(int upscaler, bool active) {
 }
 enum class PtQuality { Low, Med, High, Ultra, Custom };
 /// What filtered the last frame. A skipped RR dispatch can leave raw lighting for one frame.
-enum class ActiveDenoiser { Inactive, BuiltIn, RayReconstruction, Unfiltered };
-constexpr ActiveDenoiser FrameDenoiser(bool traced, bool raw_light, bool rr_evaluated) {
+enum class ActiveDenoiser { Inactive, BuiltIn, RayReconstruction, Unfiltered, Nrd };
+constexpr ActiveDenoiser FrameDenoiser(bool traced, bool raw_light, bool rr_evaluated,
+                                      bool nrd_evaluated = false) {
     if (!traced) return ActiveDenoiser::Inactive;
-    if (!raw_light) return ActiveDenoiser::BuiltIn;
-    return rr_evaluated ? ActiveDenoiser::RayReconstruction : ActiveDenoiser::Unfiltered;
+    if (raw_light) return rr_evaluated ? ActiveDenoiser::RayReconstruction : ActiveDenoiser::Unfiltered;
+    return nrd_evaluated ? ActiveDenoiser::Nrd : ActiveDenoiser::BuiltIn;
 }
 
 enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
@@ -982,11 +983,18 @@ struct Values {
     /// The menu's "Restart lighting": clears the light caches once (read and reset by the
     /// renderer; not saved). The same happens by itself after a loading screen.
     std::atomic<bool> rt_path_restart{false};
-    /// Prefer DLSS Ray Reconstruction (1) when available. An explicit 0 keeps the built-in filter.
+    /// Saved preference: Built-in (0), DLSS Ray Reconstruction (1) or optional NRD-SH (2).
     std::atomic<int> rt_path_denoiser{1};
     /// Keep the renderer's result and any fallback reason separate from the saved preference.
     std::atomic<ActiveDenoiser> rt_active_denoiser{ActiveDenoiser::Inactive};
     std::atomic<const char*> rt_rr_problem{nullptr};
+    std::atomic<const char*> rt_nrd_problem{nullptr};
+#ifdef BB_NRD
+    // Session-only comparison. Changing the prepass radius resets NRD history.
+    std::atomic<bool> rt_debug_nrd_narrow{false};
+    // Resolve the same denoised diffuse signal with directional detail for this session.
+    std::atomic<bool> rt_debug_nrd_detail{false};
+#endif
     /// Hide baked diffuse (G-buffer 4) or specular (G-buffer 5 RGB) before the ambient pass.
     /// BB_RT_MEASURE enables periodic statistics for both buffers at startup.
     std::atomic<bool> rt_hide_baked_diffuse{false};

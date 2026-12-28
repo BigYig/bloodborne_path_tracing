@@ -52,6 +52,9 @@ class ObjectMotion;
 class Scheduler;
 class Runtime;
 struct RtBuffer;
+#ifdef BB_NRD
+class RtNrdDiffuse;
+#endif
 
 class RtBounce {
 public:
@@ -614,6 +617,9 @@ public:
         /// DLSS Ray Reconstruction denoises (docs/RT_SHADOWS.md, "DLSS Ray Reconstruction"):
         /// the raw per-pixel light is output without the accumulation and filter passes.
         bool path_raw = false;
+#ifdef BB_NRD
+        bool path_nrd = false; ///< replace only the filtered diffuse bounce after the close pass
+#endif
         /// Light through leaves in path tracing (docs/RT_SHADOWS.md, "Leaves in path tracing"):
         /// the leaves' transmittance / albedo (0: leaves block light). `foliage_votes` and
         /// `mesh_marks`: the addresses of the opaque foliage votes and the mesh marks (0: none).
@@ -640,6 +646,10 @@ public:
     bool Record(VideoCore::ImageId diffuse, VideoCore::ImageId albedo, VideoCore::ImageId depth,
                 const CameraMotion::View& view, vk::AccelerationStructureKHR tlas,
                 const Options& options);
+#ifdef BB_NRD
+    [[nodiscard]] bool NrdRan() const { return nrd_ran; }
+    [[nodiscard]] const char* NrdProblem() const { return nrd_problem; }
+#endif
     /// Once the picture is finished (Rasterizer::OnSceneFinished at the upscale's trigger, else
     /// the draw after SceneCopyShader's; outside rendering): keeps one pixel of `scene` per
     /// cell with its distance for the next frame's rays (RtTuning::LightFromPicture), and
@@ -2045,6 +2055,14 @@ private:
     u32 path_close_capacity = 0; ///< paths the list holds
     /// BB_RT_CLOSE_QUEUE=2: listed paths also continue in place, and PATH_CLOSE compares the two.
     bool path_close_check = false;
+#ifdef BB_NRD
+    void RetireNrd();
+    std::unique_ptr<RtNrdDiffuse> nrd_pass;
+    std::unique_ptr<RtBuffer> nrd_guide;
+    const char* nrd_problem = nullptr;
+    u64 nrd_mark_revision = 0;
+    bool nrd_ran = false;
+#endif
     std::unique_ptr<RtBuffer> path_raw;                    ///< uvec4 per pixel (PATH)
     std::unique_ptr<RtBuffer> path_spec_raw;               ///< uvec2 per pixel: raw specular
     std::array<std::unique_ptr<RtBuffer>, 2> path_history; ///< 3 uvec4 per pixel, ping-pong
