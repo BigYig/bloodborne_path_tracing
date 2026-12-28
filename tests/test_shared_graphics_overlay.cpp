@@ -925,9 +925,24 @@ int main() {
     activate(pt_water);
     assert(!s.rt_water);
     tab(fog_tab);
-    check_disabled_combo(fog_quality);
+    activate("Volumetric fog##pt");
+    assert(!s.rt_fog && !s.rt_reflect);
+    activate("Volumetric fog##pt");
+    assert(s.rt_fog && !s.rt_reflect);
+    choose_combo(fog_quality, "Fine");
+    assert(s.rt_fog_quality == 2);
+    choose_combo(fog_quality, "Normal");
     assert(s.rt_extra_rough && s.rt_fog_quality == 1);
     activate(keep_game_fog);
+    assert(s.rt_keep_game_fog);
+    activate(keep_game_fog);
+    activate(still_updates);
+    activate(offscreen_updates);
+    activate(pair_layers);
+    activate(parallel_filter);
+    assert(s.rt_fog_rest && !s.rt_fog_slow_offscreen &&
+           !s.rt_fog_pair_near_layers && !s.rt_fog_parallel_filter);
+    activate(still_updates);
     activate(offscreen_updates);
     activate(pair_layers);
     activate(parallel_filter);

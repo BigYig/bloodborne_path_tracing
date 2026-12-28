@@ -2020,7 +2020,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 // copy reads it: after the sky dome, the water, the mist sprites and the
                 // effects. The sky dome is drawn after the combine and would overwrite fog
                 // applied there.
-                if (rt_fog_picture && rt_bounce && s.rt_path && s.rt_fog && s.rt_reflect) {
+                if (rt_fog_picture && rt_bounce && s.rt_path && s.rt_fog) {
                     rt_bounce->ApplyFog(rt_fog_picture);
                 }
                 rt_fog_picture = {};
@@ -2568,7 +2568,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .water = traced_water,
                      .water_marked = rt_water,
                      .remove_fill_lights = settings.rt_fill_lights_off,
-                     .fog = {.on = settings.rt_fog && settings.rt_path && settings.rt_reflect,
+                     .fog = {.on = settings.rt_fog && settings.rt_path,
                              .quality = u32(std::clamp(settings.rt_fog_quality.load(), 0,
                                                        BbSettings::FogQualityCount - 1)),
                              .reactive_mist = reactive_mist,
@@ -6941,7 +6941,7 @@ void Rasterizer::OnSceneFinished() {
     if (!s.rt_path) {
         return;
     }
-    if (s.rt_fog && s.rt_reflect) {
+    if (s.rt_fog) {
         rt_bounce->ApplyFog(rt_fog_picture);
     }
     // The light from the picture, eye adaptation's measure, the sky map and the lamp glow read

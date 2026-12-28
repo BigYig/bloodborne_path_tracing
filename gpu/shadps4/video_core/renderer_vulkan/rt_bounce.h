@@ -712,8 +712,7 @@ public:
     /// Lights and integrates the volumetric fog over the finished HDR picture (Options::fog;
     /// rt_bounce.comp FOG_VOLUME, FOG_INTEGRATE, FOG_APPLY), after the sky dome, the water, the
     /// mist sprites and the effects. Called from Rasterizer::OnSceneFinished at the upscale's
-    /// trigger, else at the game's scene copy draw. Needs this frame's Record with RT
-    /// reflections (its descriptors).
+    /// trigger, else at the game's scene copy draw. Needs this frame's Record with fog enabled.
     void ApplyFog(VideoCore::ImageId picture);
     /// The game's water draws left their raw surface on screen this frame (red/green: the
     /// ripple normal). Logs the reason (the rasterizer's or ShadeWaterSurface's), capped.
@@ -1788,11 +1787,10 @@ private:
     bool fog_logged = false;        ///< whether the picture fit, as last logged
     u32 fog_log_frames = 0;
     Options::Fog fog_options;       ///< Record's copy, for ApplyFog later in the frame
-    /// REFLECT_FINAL's descriptors, kept for passes after Record (ShadeWaterSurface at the
-    /// game's water draws, ApplyFog). Buffers and long-lived array views are kept by value, the frame's
-    /// images by id; their views are made again because Record's are freed with its tick.
+    /// Fog uses the frame's depth and lighting inputs. Traced water also needs reflection
+    /// outputs. Keep image IDs because Record's temporary views expire with its tick.
     struct LateBindings {
-        bool valid = false;
+        bool water_ready = false;
 #ifdef BB_SHARC
         bool shared_cache = false; ///< Use the pipelines matching this frame's binding 16.
 #endif

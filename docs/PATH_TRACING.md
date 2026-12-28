@@ -29,8 +29,7 @@ to adjust bounce count, reflection rays, fog quality and foliage separately.
 - **PT Water** traces water reflection and refraction. It requires RT reflections and some water
   surfaces take effect after a restart. When disabled, the game’s water rendering remains the
   fallback.
-- **Volumetric fog** and PT Water both require reflections. With reflections enabled,
-  fog can remain active while PT Water is off.
+- **Volumetric fog** works with **RT reflections** and **PT Water** switched off.
 - Under **Path tracing > Reflections**, adjust metal highlights, glass transparency,
   refraction and mirror detail. Glass reflections default to 1.00 and glass grime to 0.30.
   Their sliders and the overall reflection strength slider are in the developer Debug tab.

@@ -6463,7 +6463,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         bool undrawn;
     };
     std::vector<MirrorTarget> mirror_targets;
-    late.valid = false;
+    late.water_ready = false;
     if (reflect && options.water && mirror_pipeline && !WaterSurface()) {
         for (const auto& mirror : options.mirrors) {
             auto& image = *scene_images.Describe(mirror.picture).image;
@@ -7863,6 +7863,26 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         dispatch(*albedo_debug_pipeline, *albedo_debug_pipeline_layout, writes, {}, width,
                  height);
     }
+    // Keep the inputs used by fog even when reflection tracing is off or unavailable.
+    // Replace the lists each frame so fog never inherits a previous water pass's images.
+    const bool keep_water = reflect && options.water && WaterSurface();
+    if (options.fog.on || keep_water) {
+        late.buffers = {{0, frame_info},       {8, sun_info},           {10, stats_info},
+                        {15, cache_keys_info}, {16, cache_entries_info}, {24, gi_sky_map_info},
+                        {29, surface_info},    {33, alpha_info}};
+        late.samplers = {{30, albedo_array_info}, {34, alpha_array_info}};
+        late.images = {{1, depth_id, depth_format, Aspect::eDepth, false}};
+        late.tlas = tlas;
+        late.reflect_bounces = options.reflect_bounces;
+#ifdef BB_SHARC
+        late.shared_cache = shared_cache;
+#endif
+        late.eye = {frame.inv_view[3], frame.inv_view[7], frame.inv_view[11]};
+        late.look = {frame.inv_view[2], frame.inv_view[10]};
+        late.look_up = frame.inv_view[6];
+        late.probe = {s32(frame.scene_jitter[2]), s32(frame.scene_jitter[3])};
+    }
+
     // RT reflections: trace -> temporal -> blur -> into the specular light.
     if (reflect) {
         const RtProfileScope stage{"RT reflect"};
@@ -8118,45 +8138,21 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &spec_hit_end});
             spec_hit_written = true;
-            // Kept for the passes after Record: ShadeWaterSurface at the game's water draws, and
-            // ApplyFog, which needs it with the water off too.
-            if ((WaterSurface() && options.water) || options.fog.on) {
-                late.buffers = {{0, frame_info},        {4, reflect_raw_info},
-                                {8, sun_info},          {9, scene_info},
-                                {10, stats_info},       {15, cache_keys_info},
-                                {16, cache_entries_info}, {22, material_info},
-                                {24, sky_map_info},     {27, scene_full_info},
-                                {29, surface_info},
-                                {31, lamp_glow_info},   {33, alpha_info},
-                                {35, entry_albedo_info}, {36, reflect_counts_info},
-                                {39, pane_cells_info}};
-                late.samplers = {{30, albedo_array_info}, {34, alpha_array_info}};
-                using Aspect = vk::ImageAspectFlagBits;
-                // Binding 2 (the albedo) is NOT kept by id: the game reuses the albedo
-                // target's memory for its later passes, so by the water draws it holds
-                // another buffer. Record copies it into water_albedo instead.
-                late.images = {
-                    {1, depth_id, depth_format, Aspect::eDepth, false},
+            if (keep_water) {
+                // Water additionally reads the reflection pass and the G-buffer. The game
+                // reuses the albedo target before the water draws, so keep a separate copy.
+                late.buffers.insert(late.buffers.end(), {
+                    {4, reflect_raw_info}, {9, scene_info}, {22, material_info},
+                    {27, scene_full_info}, {31, lamp_glow_info}, {35, entry_albedo_info},
+                    {36, reflect_counts_info}, {39, pane_cells_info},
+                });
+                late.images.insert(late.images.end(), {
                     {7, diffuse_id, vk::Format::eB10G11R11UfloatPack32, Aspect::eColor, true},
                     {17, options.normal, vk::Format::eR8G8B8A8Unorm, Aspect::eColor, false},
                     {18, options.gloss, vk::Format::eR8G8B8A8Unorm, Aspect::eColor, false},
-                    {19, options.specular_colour, vk::Format::eR8G8B8A8Unorm, Aspect::eColor,
-                     false},
-                    {23, options.specular, vk::Format::eB10G11R11UfloatPack32, Aspect::eColor,
-                     true},
-                };
-                late.tlas = tlas;
-                late.reflect_bounces = options.reflect_bounces;
-                late.valid = true;
-#ifdef BB_SHARC
-                late.shared_cache = shared_cache;
-#endif
-                late.eye = {frame.inv_view[3], frame.inv_view[7], frame.inv_view[11]};
-                // (the view looks along its +z)
-                late.look = {frame.inv_view[2], frame.inv_view[10]};
-                late.look_up = frame.inv_view[6];
-                late.probe = {s32(frame.scene_jitter[2]), s32(frame.scene_jitter[3])};
-                // The albedo copy for those passes (see the late.images note above).
+                    {19, options.specular_colour, vk::Format::eR8G8B8A8Unorm, Aspect::eColor, false},
+                    {23, options.specular, vk::Format::eB10G11R11UfloatPack32, Aspect::eColor, true},
+                });
                 if (!water_albedo || water_albedo_width != width ||
                     water_albedo_height != height) {
                     if (water_albedo) {
@@ -8221,6 +8217,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 copy_cmdbuf.pipelineBarrier2(
                     {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
                 water_albedo_layout = vk::ImageLayout::eGeneral;
+                late.water_ready = true;
             }
             for (const auto& target : mirror_targets) {
                 const RtProfileScope mirror_part{"RT water: mirror view"};
@@ -10172,8 +10169,9 @@ vk::ImageView RtBounce::WaterColorAttachment(VideoCore::ImageId picture_id, bool
         return {};
     }
     // A draw without a matching tint output makes the entire batch use packed colour.
-    if (!eligible || problem || !recorded || !late.valid || picture_id != water_color_batch.target ||
-        water_color_batch.frame != frame_index || !width || !height ||
+    if (!eligible || problem || !recorded || !late.water_ready ||
+        picture_id != water_color_batch.target || water_color_batch.frame != frame_index ||
+        !width || !height ||
         width != recorded_width || height != recorded_height) {
         water_color_batch = {};
         return {};
@@ -10220,13 +10218,13 @@ void RtBounce::CopyWaterShoreline(VideoCore::ImageId picture_id, bool after_laye
     const auto& settings = BbSettings::Get();
 #ifndef BB_PT_PUBLIC
     water_color_batch = {};
-    if (settings.rt_water_full_color && picture_id && !problem && recorded && late.valid &&
+    if (settings.rt_water_full_color && picture_id && !problem && recorded && late.water_ready &&
         water_surface_pipeline && water_albedo) {
         water_color_batch = {.target = picture_id, .frame = frame_index};
     }
 #endif
     if (!WaterViewBlendsShoreline(std::clamp(settings.rt_water_debug.load(), 0, 6)) ||
-        problem || !recorded || !late.valid || !water_surface_pipeline || !water_albedo ||
+        problem || !recorded || !late.water_ready || !water_surface_pipeline || !water_albedo ||
         !picture_id) {
         return;
     }
@@ -10332,10 +10330,10 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
 #ifndef BB_PT_PUBLIC
     const auto tint_batch = std::exchange(water_color_batch, WaterColorBatch{});
 #endif
-    if (problem || !recorded || !late.valid || !picture_id || !water_surface_pipeline) {
+    if (problem || !recorded || !late.water_ready || !picture_id || !water_surface_pipeline) {
         NoteWaterUnshaded(problem             ? "RT problem"
                           : !recorded         ? "no Record this frame (or the capture ran first)"
-                          : !late.valid       ? "Record kept no descriptors (reflections off?)"
+                          : !late.water_ready ? "no traced water inputs this frame"
                           : !picture_id       ? "no picture"
                                               : "no surface pipeline");
         return;
@@ -10447,7 +10445,7 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                            .descriptorCount = 1,
                            .descriptorType = vk::DescriptorType::eStorageImage,
                            .pImageInfo = &pass.image_infos.back()});
-    // Binding 73: the specular hit distance. late.valid means Record's REFLECT_FINAL wrote it.
+    // Binding 73: the specular hit distance. late.water_ready means Record's REFLECT_FINAL wrote it.
     pass.image_infos.push_back(
         {.imageView = *spec_hit_view, .imageLayout = vk::ImageLayout::eGeneral});
     pass.writes.push_back({.dstBinding = 73,
@@ -10542,7 +10540,7 @@ void RtBounce::BeginLatePass(LatePass& pass, size_t extra_images, size_t extra_b
     }
     // Binding 2: Record's copy of the G-buffer albedo, already in eGeneral. By now the game has
     // reused the albedo target's memory.
-    if (water_albedo) {
+    if (late.water_ready && water_albedo) {
         pass.views.push_back(Check(instance.GetDevice().createImageView({
             .image = vk::Image(water_albedo),
             .viewType = vk::ImageViewType::e2D,
@@ -10807,7 +10805,7 @@ void RtBounce::EndFogCounters(vk::CommandBuffer cmd) {
 
 void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     const Options::Fog& fog = fog_options;
-    if (problem || !recorded || !late.valid || !picture_id || !fog_volume_pipeline ||
+    if (problem || !recorded || !picture_id || !fog_volume_pipeline ||
         !fog_apply_pipeline || !fog_tiles_pipeline || !fog.on) {
         return;
     }

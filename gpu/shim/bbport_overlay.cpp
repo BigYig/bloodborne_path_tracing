@@ -1312,7 +1312,7 @@ void PtQualityControls(BbSettings::Values& s) {
     Hint("Changes lighting, reflection samples and fog. Select Custom to edit these settings "
          "and return to them later. Upscaling is independent.");
     if (s.rt_quality != PtQuality::Custom) {
-        const char* fog = !s.rt_fog || !s.rt_reflect ? "off" : s.rt_fog_physics ? "dynamic" : "lit";
+        const char* fog = !s.rt_fog ? "off" : s.rt_fog_physics ? "dynamic" : "lit";
         const int reflection_rays = s.rt_reflect ? s.rt_reflect_rays.load() : 0;
         ImGui::TextDisabled("%d light bounce%s  /  %d reflection ray%s  /  Fog %s",
                             s.rt_bounce_count.load(), s.rt_bounce_count == 1 ? "" : "s",
@@ -1741,10 +1741,10 @@ void SpriteSubsection(const char* title, void (*controls)(), bool disabled = fal
 
 void FogAppearanceControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Fog appearance");
-    if (!s.rt_fog || !s.rt_reflect) {
-        ImGui::TextDisabled("Enable reflections and volumetric fog to preview these settings.");
+    if (!s.rt_fog) {
+        ImGui::TextDisabled("Enable volumetric fog to preview these settings.");
     }
-    ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect);
+    ImGui::BeginDisabled(!s.rt_fog);
     const bool keep_game_fog = s.rt_keep_game_fog;
     if (keep_game_fog) {
         ImGui::TextWrapped("Keep game's own fog overrides the game's fog strength and "
@@ -2038,10 +2038,8 @@ void VolumetricFogControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Volumetric fog");
     if (!PathTracingRequested(s)) {
         ImGui::TextDisabled("Enable path tracing to use volumetric fog.");
-    } else if (!s.rt_reflect) {
-        ImGui::TextDisabled("Volumetric fog needs reflections.");
     }
-    ImGui::BeginDisabled(!PathTracingRequested(s) || !s.rt_reflect);
+    ImGui::BeginDisabled(!PathTracingRequested(s));
     if (s.rt_quality == BbSettings::PtQuality::Custom) {
         Checkbox("Volumetric fog##pt", s.rt_fog);
         Hint("Lets lamps and the sky light the fog, creating shadows and shafts of light.");
@@ -3379,7 +3377,7 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
 
         // Area edits belong with the other world overrides. The fog tab only changes global settings.
         FogAppearanceControls(s);
-        ImGui::BeginDisabled(!s.rt_fog || !s.rt_reflect);
+        ImGui::BeginDisabled(!s.rt_fog);
         ImGui::SeparatorText("The game's sprites and overlays");
         // Sprite marks: the sprite textures under the probe (hovered with the menu open), each
         // with buttons to mark it, then the marks of each kind with their unmark buttons.
