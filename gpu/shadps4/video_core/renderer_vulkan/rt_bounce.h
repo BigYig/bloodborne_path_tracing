@@ -56,6 +56,7 @@ namespace Vulkan {
 
 class Instance;
 class ObjectMotion;
+class RtAlphaTextures;
 class Scheduler;
 class Runtime;
 struct RtBuffer;
@@ -400,6 +401,10 @@ public:
         vk::Buffer alpha_table{};
         vk::ImageView alpha_view{};
         vk::Sampler alpha_sampler{};
+#ifndef BB_PT_PUBLIC
+        const RtGeometryCache* cutout_geometry{};
+        const RtAlphaTextures* cutout_textures{};
+#endif
         /// Characters' textures (RtDynamicGeometry): the first surface table row of this
         /// frame's animated draws, their count, and the dynamic index buffer's address.
         struct DynamicSurface {
@@ -2088,6 +2093,12 @@ private:
     std::array<SamplingPass, 2> r2_trace, rr_adaptive_trace;
     std::array<SamplingPass, 2> restir_trace;
     SamplingPass rr_history_pass;
+    SamplingPass solid_moon_trace;
+    struct CutoutState;
+    std::unique_ptr<CutoutState> cutouts;
+    bool PrepareCutouts(vk::CommandBuffer cmd, const Options& options,
+                        const vk::DescriptorBufferInfo& alpha,
+                        const vk::DescriptorImageInfo& textures);
     // Only compatible consecutive traces may reuse diffuse reservoirs.
     struct RestirHistory {
         u64 marks{}, generation{};

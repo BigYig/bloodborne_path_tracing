@@ -2505,6 +2505,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                      .alpha_table = rt_alpha_hits ? rt_cache->AlphaTable() : vk::Buffer{},
                      .alpha_view = rt_alpha_hits ? rt_alpha->View() : vk::ImageView{},
                      .alpha_sampler = rt_alpha_hits ? rt_alpha->Sampler() : vk::Sampler{},
+#ifndef BB_PT_PUBLIC
+                     .cutout_geometry = rt_cache.get(),
+                     .cutout_textures = rt_alpha.get(),
+#endif
                      .dynamic_surface = {rt_dynamic_geometry.surface_row,
                                          rt_dynamic_geometry.surface_rows,
                                          rt_dynamic_geometry.indices},

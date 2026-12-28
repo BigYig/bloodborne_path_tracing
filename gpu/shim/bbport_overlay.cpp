@@ -3926,6 +3926,29 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         Hint("Lets newly drawn static cutouts retry when this frame's capture space is full. "
              "Applies for this session.");
+        bool merge_foliage = s.rt_debug_merge_foliage;
+        if (ImGui::Checkbox("Merge settled foliage", &merge_foliage)) {
+            LogToggle("Merge settled foliage", merge_foliage);
+            s.rt_debug_merge_foliage = merge_foliage;
+        }
+        Hint("Groups foliage cutouts after they settle. If they move, path tracing returns to "
+             "individual meshes. Applies for this session.");
+        bool cutout_mask = s.rt_debug_cutout_mask;
+        if (ImGui::Checkbox("Skip transparent foliage regions", &cutout_mask)) {
+            LogToggle("Skip transparent foliage regions", cutout_mask);
+            s.rt_debug_cutout_mask = cutout_mask;
+        }
+        Hint("Builds masks over several seconds for cached foliage. Mixed edges keep their "
+             "full alpha test. Requires Ray Reconstruction and Standard light sampling. "
+             "Can increase GPU time. Reserves up to 17 MiB until exit. Applies for this session.");
+        bool solid_moon = s.rt_debug_solid_moon;
+        if (ImGui::Checkbox("Check solid blockers first for moon shadows", &solid_moon)) {
+            LogToggle("Check solid blockers first for moon shadows", solid_moon);
+            s.rt_debug_solid_moon = solid_moon;
+        }
+        Hint("Checks solid blockers before testing leaf cutouts. Requires DLSS Ray Reconstruction, "
+             "Standard light sampling, and Light through leaves. Pixel probes use the regular "
+             "trace. Applies for this session.");
         bool directional_sky = s.rt_debug_directional_sky;
         if (ImGui::Checkbox("Use directional sky lighting", &directional_sky)) {
             LogToggle("Use directional sky lighting", directional_sky);

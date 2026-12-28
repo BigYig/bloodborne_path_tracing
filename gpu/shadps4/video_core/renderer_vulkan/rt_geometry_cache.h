@@ -262,6 +262,7 @@ public:
     /// A sheet: at least this share of its area on BigTriangle triangles.
     static constexpr float SheetShare = 0.5f;
     static constexpr u32 WorldRingVertices = 1u << 21;
+    static constexpr u32 AlphaVertices = 6u << 20;
 
     /// RT alpha test table for shadow rays: a header (index arena address, alpha vertex arena
     /// address) then per entry u32x4 (alpha vertex offset, index offset, layer, threshold).
@@ -877,7 +878,7 @@ private:
     // RT alpha test: captured outputs of this frame's new alpha entries (four vec4 per vertex),
     // their alpha vertices (u, v, factor; vec4 per vertex) and the table shadow rays read.
     /// Captured vertices a frame, and the alpha vertex arena (evicted space is reused).
-    static constexpr u32 AlphaCaptureVertices = 1u << 20, AlphaVertices = 6u << 20;
+    static constexpr u32 AlphaCaptureVertices = 1u << 20;
     std::unique_ptr<RtBuffer> attributes, alpha_vertices, alpha_table;
     u32* alpha_table_mapped{};
     u32 attr_used = 0;          ///< this frame, output pairs

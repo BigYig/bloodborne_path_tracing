@@ -247,6 +247,12 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
 if (BB_PT_BUILD STREQUAL "dev")
+    # Keep the extra moon shadow query out of the normal trace pipeline.
+    add_host_shader(rt_bounce.comp rt_bounce_path_solid_moon_comp TRACE=1 PATH=1 NO_PROBES=1 SOLID_MOON_FIRST=1)
+    # Only the developer Standard trace consumes precomputed transparent cells.
+    add_host_shader(rt_cutout_mask.comp rt_cutout_mask_comp)
+    add_host_shader(rt_bounce.comp rt_bounce_path_cutout_comp TRACE=1 PATH=1 NO_PROBES=1 CUTOUT_MASK=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_cutout_moon_comp TRACE=1 PATH=1 NO_PROBES=1 CUTOUT_MASK=1 SOLID_MOON_FIRST=1)
     # RR sampling variants work without the optional NRD SDK.
     add_host_shader(rt_bounce.comp rt_bounce_path_r2_comp TRACE=1 PATH=1 NO_PROBES=1 R2_SAMPLING=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_r2_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 R2_SAMPLING=1)

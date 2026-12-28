@@ -1783,6 +1783,9 @@ bool CameraSeesOppositeContact(vec3 camera, vec3 world, float distance, float re
 const uint MaxCandidates = 256u;
 // PATH_TIMING: the alpha-tested candidates tested by FirstHit and by the shadow rays.
 uint candidates_first = 0u, candidates_shadow = 0u;
+#if defined(SOLID_MOON_FIRST)
+bool moon_shadow = false;
+#endif
 
 void NoteCandidateFlood(rayQueryEXT query) {
     atomicAdd(stats[77], 1u);
@@ -1791,7 +1794,38 @@ void NoteCandidateFlood(rayQueryEXT query) {
     stats[79] = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
 }
 
+#if defined(CUTOUT_MASK)
+// Binding 75 is free in the regular RR trace. The header publishes only finished triangles.
+layout(binding = 75, std430) readonly buffer CutoutMasks {
+    uvec2 cutout_mask[];
+};
+
+bool TransparentCell(rayQueryEXT query) {
+    const uint entry = HitEntry(query, false);
+    if (entry >= EntryCount) {
+        return false;
+    }
+    const uvec2 span = cutout_mask[entry];
+    const uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+    if (primitive >= span.y) {
+        return false;
+    }
+    const vec2 uv = rayQueryGetIntersectionBarycentricsEXT(query, false);
+    if (!all(greaterThanEqual(uv, vec2(0.0))) || !all(lessThan(uv, vec2(1.0)))) {
+        return false;
+    }
+    const uvec2 cell = uvec2(uv * 8.0);
+    const uint bit = cell.y * 8u + cell.x;
+    return (cutout_mask[span.x + primitive][bit >> 5u] & (1u << (bit & 31u))) != 0u;
+}
+#endif
+
 bool AlphaPasses(rayQueryEXT query) {
+#if defined(CUTOUT_MASK)
+    if (TransparentCell(query)) {
+        return false;
+    }
+#endif
     const uvec4 header = alpha_table[0];
     const uvec4 entry =
         alpha_table[1u + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) +
@@ -2561,14 +2595,42 @@ vec3 ThroughSegment(vec3 origin, vec3 direction, float t_min, float t_max, out f
     // About what a leaf of albedo 0.12 passes (the game's leaves are 0.05 to 0.15).
     const float keep = clamp(0.12 * leaf_through.x, 0.05, 0.9);
     const bool alpha_test = (flags & FlagAlphaTest) != 0u;
+#if defined(SOLID_MOON_FIRST)
+    // A solid blocker can end a moon ray before the cutout tests. A clean miss leaves
+    // just the cutouts to trace. Special hits still need the original combined traversal.
+    uint solid_mask = MaskOpaque | MaskDynamic;
+    if (moon_shadow && alpha_test && (flags & FlagLeafThrough) != 0u) {
+        rayQueryEXT solid_query;
+        rayQueryInitializeEXT(solid_query, tlas, gl_RayFlagsTerminateOnFirstHitEXT, solid_mask,
+                              origin, t_min, direction, t_max);
+        // If the solid mask yields a non-opaque candidate, defer to the original alpha test.
+        if (rayQueryProceedEXT(solid_query)) {
+            rayQueryTerminateEXT(solid_query);
+        } else if (rayQueryGetIntersectionTypeEXT(solid_query, true) ==
+                   gl_RayQueryCommittedIntersectionNoneEXT) {
+            solid_mask = 0u;
+        } else if (!HiddenLayer(solid_query, direction)) {
+            const uint entry = HitEntry(solid_query, true);
+            const bool transmits = WindowEntry(entry) ? WindowDiffusion(entry) < 1.0
+                                                      : OpaqueFoliageEntry(entry);
+            if (!transmits) {
+                return vec3(0.0);
+            }
+        }
+    }
+#endif
     vec3 through = vec3(1.0);
     bool blocked_by_alpha = false;
     rayQueryEXT query;
     rayQueryInitializeEXT(query, tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT |
                               (alpha_test ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT),
+#if defined(SOLID_MOON_FIRST)
+                          solid_mask | (alpha_test ? MaskAlphaTested | MaskDynamicAlpha : 0u),
+#else
                           MaskOpaque | MaskDynamic |
                               (alpha_test ? MaskAlphaTested | MaskDynamicAlpha : 0u),
+#endif
                           origin, t_min, direction, t_max);
     uint candidates = 0u;
     while (rayQueryProceedEXT(query)) {
@@ -4371,9 +4433,15 @@ vec3 PathDirect(vec3 p, vec3 n, vec3 ng, float offset, inout vec3 unshadowed,
                 }
                 shadow_colour = SunDiffuse();
                 ++noise_moon_rays;
+#if defined(SOLID_MOON_FIRST)
+                moon_shadow = true;
+#endif
                 const vec3 through = (test & PathTestNoMoonRay) != 0u
                                          ? vec3(1.0)
                                          : PathShadow(origin, direction, sun.w);
+#if defined(SOLID_MOON_FIRST)
+                moon_shadow = false;
+#endif
                 ProbeShadowRay(255u, moon, through, origin, direction, sun.w, vec3(0.0));
                 sum += moon * through;
                 spec_light += moon_spec * through;

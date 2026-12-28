@@ -931,6 +931,15 @@ struct Values {
         const char* value = std::getenv("BB_PT_RETRY_ALPHA");
         return value && value[0] == '1' && value[1] == '\0';
     }()};
+    // Compare grouping settled foliage during this session to reduce the number of ray tracing meshes.
+    std::atomic<bool> rt_debug_merge_foliage{[] {
+        const char* value = std::getenv("BB_PT_MERGE_FOLIAGE");
+        return value && value[0] == '1' && value[1] == '\0';
+    }()};
+    // Compare checking solid moon shadow blockers before evaluating light through leaves.
+    std::atomic<bool> rt_debug_solid_moon{false};
+    // Compare early rejection of transparent regions on cached leaf cards for this session.
+    std::atomic<bool> rt_debug_cutout_mask{false};
     // Compare directional and uniform sky lighting during the current session.
     std::atomic<bool> rt_debug_directional_sky{[] {
         const char* value = std::getenv("BB_PT_DIRECTIONAL_SKY");

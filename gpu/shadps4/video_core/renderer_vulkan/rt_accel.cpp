@@ -21,6 +21,10 @@
 #include "video_core/renderer_vulkan/rt_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#ifndef BB_PT_PUBLIC
+#include "bbport_settings.h"
+#include "video_core/renderer_vulkan/rt_foliage_merge_policy.h"
+#endif
 
 namespace Vulkan {
 
@@ -32,6 +36,7 @@ constexpr u64 AlignUp(u64 value, u64 alignment) {
 
 constexpr u32 BytesPerWorld = 12; // RtGeometryCache world positions (float3)
 constexpr u32 NoQuery = ~0u;      // a BLAS build without a compacted-size query
+constexpr float FoliageCellMetres = 16.0f;
 
 // BB_RT_NO_REFIT=1 skips the swaying foliage's BLAS refits, so those BLAS keep the positions
 // of their build. A hang test (docs/RT_SHADOWS.md, "GPU hang on load").
@@ -341,6 +346,9 @@ void RtAccel::Reset() {
     cells.clear();
     cell_index.clear();
     merge.clear();
+#ifndef BB_PT_PUBLIC
+    merge_foliage_cells_live = false;
+#endif
     chunks.clear();
     position_chunks.clear();
     positions_bytes = merged_bytes = 0;
@@ -417,10 +425,21 @@ void RtAccel::OnFrameStart(const RtMeshMarks* marks) {
     const bool rebuilt_now = BuildBlas();
     work.blas_triangles = built_triangles - built_before;
     const bool hidden_changed = UpdateHidden(marks);
-    const bool merged_now = MergeFrame();
+#ifndef BB_PT_PUBLIC
+    const auto& settings = BbSettings::Get();
+    const bool foliage_requested = merge_enabled && dynamic_blas && raster_table &&
+                                   cache.Active() && settings.rt_path && !NoRefit() &&
+                                   settings.rt_debug_merge_foliage.load(std::memory_order_relaxed);
+    const bool foliage_toggled = foliage_requested != merge_foliage;
+    merge_foliage = foliage_requested;
+    const bool foliage_retired = RetireStaleFoliage(marks, true);
+#else
+    constexpr bool foliage_retired = false;
+#endif
+    const bool merged_now = MergeFrame(marks);
     if (blas.size() != before || rebuilt_now || cache.DynamicVersion() != dynamic_version ||
         compacted_bytes != compacted_before || glass_changed || retired_now || merged_now ||
-        hidden_changed) {
+        hidden_changed || foliage_retired) {
         glass_changed = false;
         dynamic_version = cache.DynamicVersion();
         BuildTlas();
@@ -428,6 +447,11 @@ void RtAccel::OnFrameStart(const RtMeshMarks* marks) {
     }
     Report();
     ReportMerged();
+#ifndef BB_PT_PUBLIC
+    if (foliage_toggled || (merge_foliage && frame % 120 == 0)) {
+        ReportFoliageMerge();
+    }
+#endif
 }
 
 // A frame start more than HitchMs after the previous one logs what the last frames built. A
@@ -563,6 +587,9 @@ bool RtAccel::BuildBlas() {
             jobs.push_back({vertices, indices, scratch->address + scratch_offset, entry.vertices,
                             count, *built.handle, flags, NoQuery, index, entry.serial});
             blas[index] = std::move(built);
+#ifndef BB_PT_PUBLIC
+            blas[index].foliage_build_frame = frame;
+#endif
             built_serial[index] = entry.serial;
             updatable_bytes += sizes.accelerationStructureSize;
             updatable_triangles += count;
@@ -618,6 +645,9 @@ bool RtAccel::BuildBlas() {
         staged.push_back({index, *offset, sizes.accelerationStructureSize, query,
                           scheduler.CurrentTick()});
         blas[index] = std::move(built);
+#ifndef BB_PT_PUBLIC
+        blas[index].foliage_build_frame = frame;
+#endif
         built_serial[index] = entry.serial;
         compacted_from += sizes.accelerationStructureSize;
         scratch_used = scratch_offset + sizes.buildScratchSize;
@@ -970,6 +1000,18 @@ void RtAccel::BuildDynamic(const RtDynamicGeometry& geometry) {
     if (!enabled || !dynamic_blas) {
         return;
     }
+#ifndef BB_PT_PUBLIC
+    // A skipped refit still writes the cache positions, so retire the group before tracing.
+    const auto entries = cache.Entries();
+    for (const u32 i : cache.Refits()) {
+        if (i < blas.size() && i < entries.size() && built_serial[i] == entries[i].serial) {
+            blas[i].foliage_write_frame = frame;
+        }
+    }
+    const bool foliage_retired = RetireStaleFoliage(nullptr, false);
+#else
+    constexpr bool foliage_retired = false;
+#endif
     const bool drawn = geometry.index_count >= 3 && geometry.vertex_count > 0;
     const bool refits = !NoRefit() && !cache.Refits().empty();
     if (refits) {
@@ -984,7 +1026,7 @@ void RtAccel::BuildDynamic(const RtDynamicGeometry& geometry) {
         !held_live) {
         // Nothing animated, but an entry's flags may have changed since the frame-start
         // build (CachePolicy::Seen clears `gone` on the draw): the TLAS follows them now.
-        if (cache.DynamicVersion() != dynamic_version) {
+        if (foliage_retired || cache.DynamicVersion() != dynamic_version) {
             dynamic_version = cache.DynamicVersion();
             BuildTlas();
         }
@@ -1190,6 +1232,9 @@ void RtAccel::RefitBlas() {
                         cache.IndexAddress() + entry.index_offset * 4,
                         refit_scratch->address + offset, entry.vertices, entry.indices / 3, src,
                         *blas[i].handle, blas[i].flags});
+#ifndef BB_PT_PUBLIC
+        blas[i].foliage_build_frame = frame;
+#endif
         refit_history.push_back({frame, i, entry.indices / 3, entry.vertices,
                                  src ? (pong ? blas[i].spare_address : blas[i].address) : 0,
                                  blas[i].address, refit_scratch->address + offset, bool(src)});
@@ -1373,21 +1418,92 @@ bool RtAccel::MergeEligible(u32 i, const Rt::Entry& e) const {
     return true;
 }
 
-int RtAccel::CellOf(const Rt::Entry& e) {
+#ifndef BB_PT_PUBLIC
+bool RtAccel::FoliageMergeEligible(u32 i, const Rt::Entry& e, u32 marks) const {
+    constexpr u32 ExcludedMarks = RtMeshMarks::NotFoliage | RtMeshMarks::Glass |
+                                  RtMeshMarks::TintedWindow | RtMeshMarks::Mirror |
+                                  RtMeshMarks::Water | RtMeshMarks::Cloth;
+    if (!merge_foliage || i >= blas.size() || !blas[i].address || built_serial[i] != e.serial ||
+        !cache.VertexAddress() || !cache.IndexAddress() || !cache.AlphaTable() ||
+        (marks & ExcludedMarks) || IsMarkedHidden(i) ||
+        (i < marked_glass.size() && marked_glass[i]) ||
+        (i < marked_tinted_panes.size() && marked_tinted_panes[i])) {
+        return false;
+    }
+    const auto& b = blas[i];
+    return Rt::FoliagePositionsStable(frame, b.foliage_write_frame, b.foliage_build_frame,
+                                      MergeStableFrames) &&
+           Rt::CanMergeFoliage(e, RtGeometryCache::WorldRingVertices, RtGeometryCache::AlphaVertices,
+                              Rt::Budget{}.indices);
+}
+
+bool RtAccel::RetireStaleFoliage(const RtMeshMarks* marks, bool check_marks) {
+    if (!merge_foliage_cells_live) {
+        return false;
+    }
+    bool changed = false;
+    merge_foliage_cells_live = false;
+    const auto entries = cache.Entries();
+    for (auto& cell : cells) {
+        if (!cell.foliage || !cell.address) {
+            continue;
+        }
+        const bool stale = std::ranges::any_of(cell.members, [&](u32 i) {
+            const auto& m = merge[i];
+            const u32 word = check_marks ? (marks ? marks->CurrentEntryMarks(i).value_or(0) : 0)
+                                         : m.foliage_marks;
+            return i >= entries.size() || m.serial != entries[i].serial ||
+                   word != m.foliage_marks || !FoliageMergeEligible(i, entries[i], word);
+        });
+        if (stale) {
+            RetireMergedBlas(cell);
+        } else {
+            merge_foliage_cells_live = true;
+        }
+        changed |= stale;
+    }
+    return changed;
+}
+
+void RtAccel::ReportFoliageMerge() const {
+    u64 groups = 0, members = 0, triangles = 0, bytes = 0, builds = 0;
+    for (const auto& cell : cells) {
+        if (!cell.foliage) {
+            continue;
+        }
+        groups += cell.address != 0;
+        members += cell.members.size();
+        triangles += cell.triangles;
+        bytes += cell.transient ? cell.transient->size : cell.storage_size;
+        builds += cell.builds;
+    }
+    std::printf("RT accel: foliage groups %s (%.0f m cells), %llu live with %llu entries and "
+                "%llu triangles, %llu builds, %.2f MiB\n",
+                merge_foliage ? "on" : "off", FoliageCellMetres, (unsigned long long)groups,
+                (unsigned long long)members, (unsigned long long)triangles,
+                (unsigned long long)builds, double(bytes) / (1 << 20));
+}
+#endif
+
+int RtAccel::CellOf(const Rt::Entry& e, bool foliage) {
     std::array<int, 3> coord{};
+    // Smaller foliage cells keep their combined bounds close to the leaf meshes.
+    const float metres = foliage ? FoliageCellMetres : cell_metres;
     for (int k = 0; k < 3; ++k) {
         // The grid is shifted by half a cell: Hunter's Dream lies around the world origin,
         // and a cell corner there would split it into eight cells.
-        const float centre = 0.5f * (e.min[k] + e.max[k]) + 0.5f * cell_metres;
-        coord[k] = int(std::floor(centre / cell_metres));
+        const float centre = 0.5f * (e.min[k] + e.max[k]) + 0.5f * metres;
+        coord[k] = int(std::floor(centre / metres));
     }
     const auto pack = [](int v) { return u64(u32(v + (1 << 20)) & 0x1fffffu); };
-    const u64 key = pack(coord[0]) | (pack(coord[1]) << 21) | (pack(coord[2]) << 42);
+    const u64 key = pack(coord[0]) | (pack(coord[1]) << 21) | (pack(coord[2]) << 42) |
+                    (u64(foliage) << 63);
     if (const auto it = cell_index.find(key); it != cell_index.end()) {
         return it->second;
     }
     MergeCell cell;
     cell.coord = coord;
+    cell.foliage = foliage;
     cells.push_back(std::move(cell));
     cell_index.emplace(key, int(cells.size() - 1));
     return int(cells.size() - 1);
@@ -1417,7 +1533,7 @@ std::optional<RtAccel::CompactedPlace> RtAccel::AllocatePositions(u64 size) {
     return CompactedPlace{chunk.buffer->buffer, offset, &chunk, size};
 }
 
-bool RtAccel::MergeFrame() {
+bool RtAccel::MergeFrame([[maybe_unused]] const RtMeshMarks* marks) {
     if (!merge_enabled) {
         return false;
     }
@@ -1443,9 +1559,19 @@ bool RtAccel::MergeFrame() {
             }
             m.cell = -1; // the new entry's box picks its own cell
         }
+        bool foliage = false;
+#ifndef BB_PT_PUBLIC
+        foliage = merge_foliage && e.alpha_tested;
+        if (foliage) {
+            m.foliage_marks = marks ? marks->CurrentEntryMarks(i).value_or(0) : 0;
+        }
+        const bool eligible = foliage ? FoliageMergeEligible(i, e, m.foliage_marks)
+                                      : MergeEligible(i, e);
+#else
         const bool eligible = MergeEligible(i, e);
+#endif
         if (eligible && m.cell < 0) {
-            m.cell = CellOf(e);
+            m.cell = CellOf(e, foliage);
             m.serial = e.serial;
         }
         if (m.cell < 0) {
@@ -1498,7 +1624,13 @@ bool RtAccel::MergeFrame() {
         }
         const bool settled = frame - cell.last_change >= MergeStableFrames;
         const bool overdue = frame - cell.first_pending >= MergeMaxWait;
-        if (cell.adds && (settled || overdue) && cell.adds > best) {
+        // Opaque work keeps priority. A foliage cell without a BLAS needs two members.
+        if (cell.foliage && ((!cell.address && cell.adds < 2) ||
+                             (chosen >= 0 && !cells[chosen].foliage))) {
+            continue;
+        }
+        if (cell.adds && (settled || overdue) &&
+            (cell.adds > best || (!cell.foliage && chosen >= 0 && cells[chosen].foliage))) {
             chosen = c;
             best = cell.adds;
             waited = overdue && !settled;
@@ -1553,7 +1685,7 @@ void RtAccel::BuildMergedCell(u32 index) {
         }
     }
     const auto device = instance.GetDevice();
-    if (members.empty()) {
+    if (members.empty() || (cell.foliage && members.size() < 2)) {
         RetireMergedBlas(cell);
         return;
     }
@@ -1570,7 +1702,9 @@ void RtAccel::BuildMergedCell(u32 index) {
     for (const u32 i : members) {
         const auto& e = entries[i];
         const auto& m = merge[i];
-        const u64 vertices = m.positions->buffer->address + m.positions_offset;
+        const u64 vertices = cell.foliage
+                                 ? cache.VertexAddress() + e.vertex_offset * BytesPerWorld
+                                 : m.positions->buffer->address + m.positions_offset;
         const u64 indices = cache.IndexAddress() + e.index_offset * 4;
         geometries[i - base] = Triangles(vertices, e.vertices, indices);
         counts[i - base] = e.indices / 3;
@@ -1579,6 +1713,10 @@ void RtAccel::BuildMergedCell(u32 index) {
             min[k] = std::min(min[k], e.min[k]);
             max[k] = std::max(max[k], e.max[k]);
         }
+    }
+    if (cell.foliage && triangles > instance.GetAccelerationStructureProperties().maxPrimitiveCount) {
+        cell.retry_after = frame + MergeMaxWait;
+        return;
     }
     const auto flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
                        vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction | blas_flags;
@@ -1641,6 +1779,9 @@ void RtAccel::BuildMergedCell(u32 index) {
     cell.max = max;
     ++cell.builds;
     ++merge_builds;
+#ifndef BB_PT_PUBLIC
+    merge_foliage_cells_live |= cell.foliage;
+#endif
     merged_bytes += sizes.accelerationStructureSize;
     for (const u32 i : cell.members) {
         merge[i].live = true;
@@ -1650,17 +1791,22 @@ void RtAccel::BuildMergedCell(u32 index) {
     scheduler.EndRendering();
     scheduler.Record([geometries = std::move(geometries), counts = std::move(counts),
                       scratch_address, flags, dst = *cell.handle, pool = *merge_queries,
-                      query = cell.query](vk::CommandBuffer cmd) {
-        // The per-entry builds copied the positions (transfer), earlier merged builds used
-        // the scratch, last frames' ray queries read the retired BLAS.
+                      query = cell.query, foliage = cell.foliage](vk::CommandBuffer cmd) {
+        // Opaque positions were copied by transfer; foliage positions come from conversion
+        // compute writes. Also order earlier uses of the scratch and the retired BLAS.
+        // RecordPushes orders this build's vertex reads before subsequent refit writes.
         const vk::MemoryBarrier2 before{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite |
+                             (foliage ? vk::AccessFlags2{vk::AccessFlagBits2::eShaderWrite}
+                                      : vk::AccessFlags2{}) |
                              vk::AccessFlagBits2::eAccelerationStructureReadKHR |
                              vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
             .dstStageMask = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
             .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
-                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+                             vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
+                             (foliage ? vk::AccessFlags2{vk::AccessFlagBits2::eShaderRead}
+                                      : vk::AccessFlags2{}),
         };
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
         std::vector<vk::AccelerationStructureBuildRangeInfoKHR> ranges(counts.size());
@@ -1810,7 +1956,9 @@ void RtAccel::ReportMerged() {
     }
     u32 live_cells = 0, members = 0, pending = 0, unstable = 0, per_entry = 0;
     u64 triangles = 0;
+    bool has_foliage_cells = false;
     for (const auto& cell : cells) {
+        has_foliage_cells |= cell.foliage;
         live_cells += cell.address ? 1 : 0;
         members += u32(cell.members.size());
         triangles += cell.triangles;
@@ -1828,12 +1976,13 @@ void RtAccel::ReportMerged() {
             ++per_entry;
         }
     }
-    std::printf("RT accel: merged: %u cells live of %zu (%.0f m), %u entries in them (%llu "
+    std::printf("RT accel: merged: %u cells live of %zu (%.0f m%s), %u entries in them (%llu "
                 "triangles, %.1f MiB) and %u per-entry instances; %u additions pending, %u "
                 "entries unstable (left out); builds %llu (%llu for additions, %llu for "
                 "removals, %llu after waiting); positions kept %.1f MiB; %llu reused-slot "
                 "ghosts removed\n",
-                live_cells, cells.size(), cell_metres, members, (unsigned long long)triangles,
+                live_cells, cells.size(), cell_metres, has_foliage_cells ? " opaque grid" : "",
+                members, (unsigned long long)triangles,
                 double(merged_bytes) / (1 << 20), per_entry, pending, unstable,
                 (unsigned long long)merge_builds, (unsigned long long)merge_builds_added,
                 (unsigned long long)merge_builds_removed,
@@ -1862,9 +2011,10 @@ void RtAccel::BuildTlas() {
         instance_data.transform.matrix[1][1] = 1.0f;
         instance_data.transform.matrix[2][2] = 1.0f;
         instance_data.instanceCustomIndex = cell.base; // entry = base + geometry index
-        instance_data.mask = MaskOpaque;
+        instance_data.mask = cell.foliage ? MaskAlphaTested : MaskOpaque;
         instance_data.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                              VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+                              (cell.foliage ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
+                                            : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
         instance_data.instanceShaderBindingTableRecordOffset = RasterMerged;
         instance_data.accelerationStructureReference = cell.address;
     }

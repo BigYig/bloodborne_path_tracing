@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <bitset>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -48,6 +49,12 @@ public:
 
     [[nodiscard]] vk::ImageView View() const noexcept { return *view; }
     [[nodiscard]] vk::Sampler Sampler() const noexcept { return *sampler; }
+#ifndef BB_PT_PUBLIC
+    // A layer is safe to bake only after its copy was recorded for the current cache.
+    const std::bitset<Layers>* CopiedLayers(u64 current) const {
+        return generation == current ? &copied_layers : nullptr;
+    }
+#endif
 
 private:
     struct Pending {
@@ -76,6 +83,9 @@ private:
     std::unordered_map<u64, u32> layers; ///< sharp hash -> layer
     std::vector<Pending> pending;
     u64 generation = 0;
+#ifndef BB_PT_PUBLIC
+    std::bitset<Layers> copied_layers;
+#endif
     u32 copied = 0, failed = 0;
     bool full_logged = false;
 };

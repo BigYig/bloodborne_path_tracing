@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_cache_policy.h"
+#include "gpu/shadps4/video_core/renderer_vulkan/rt_cutout_plan.h"
+#include "gpu/shadps4/video_core/renderer_vulkan/rt_foliage_merge_policy.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_pose_overlap.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_tree_overlap.h"
 
@@ -703,7 +705,88 @@ static void TestMeshVisibilityRuns() {
     ForEachMeshRun({}, base, [](auto...) { assert(false); });
 }
 
+static void TestFoliageMergePolicy() {
+    Entry e{};
+    e.ready = e.alpha = e.alpha_tested = e.bounded = e.shape.measured = true;
+    e.shape.area = 1.0f;
+    e.vertex_offset = 105;
+    e.alpha_vertex_offset = 5;
+    e.vertices = 3;
+    e.index_offset = 17;
+    e.indices = 3;
+    e.max = {1.0f, 1.0f, 1.0f};
+    const auto eligible = [](const Entry& entry) { return CanMergeFoliage(entry, 100, 8, 20); };
+    assert(eligible(e));
+
+    for (const auto flag : {&Entry::hidden, &Entry::gone, &Entry::superseded, &Entry::dynamic,
+                            &Entry::movable, &Entry::probation, &Entry::evicted}) {
+        auto other = e;
+        other.*flag = true;
+        assert(!eligible(other));
+    }
+    auto other = e;
+    other.shape.sheet = true;
+    assert(!eligible(other));
+    other = e;
+    other.alpha = false;
+    assert(!eligible(other));
+    other = e;
+    other.min[0] = std::numeric_limits<float>::quiet_NaN();
+    assert(!eligible(other));
+    other = e;
+    other.vertex_offset = 5;
+    assert(!eligible(other));
+    other = e;
+    ++other.index_offset;
+    assert(!eligible(other));
+    other = e;
+    other.key.shader = 0x3eaa5555u;
+    other.pixel_shader = 0xdbeccd9cu;
+    other.key.instances = 1;
+    assert(!eligible(other));
+
+    assert(FoliagePositionsStable(75, 0, 15, 60));
+    assert(!FoliagePositionsStable(75, 75, 15, 60));
+    assert(!FoliagePositionsStable(150, 75, 15, 60));
+    assert(!FoliagePositionsStable(134, 75, 75, 60));
+    assert(FoliagePositionsStable(135, 75, 75, 60));
+}
+
+static void TestCutoutMasks() {
+    Entry leaf{};
+    leaf.ready = leaf.alpha = leaf.alpha_tested = leaf.shape.measured = true;
+    leaf.vertex_offset = CutoutPlan::WorldRingVertices;
+    leaf.shape.area = 1.0f;
+    leaf.vertices = 3;
+    leaf.indices = 3;
+    std::array entries{leaf, leaf};
+    std::bitset<512> copied;
+    CutoutPlan plan;
+    assert(plan.Update(entries, 1, copied) && plan.jobs.empty());
+    copied.set(0);
+    assert(plan.Update(entries, 1, copied) && plan.table[1].count == 1);
+    assert(!plan.Update(entries, 1, copied));
+
+    // A reused slot must lose its previous mask even when earlier work fills the budget.
+    entries[0].indices = 8193 * 3;
+    ++entries[0].serial;
+    ++entries[1].serial;
+    assert(plan.Update(entries, 1, copied) && plan.table[1].count == 0);
+    assert(plan.table[0].count == 8192 && plan.jobs.size() == 1);
+    const auto base = plan.table[0].base;
+    assert(plan.Update(entries, 1, copied) && plan.table[0].count == 8193);
+    assert(plan.jobs[0].first == 8192 && plan.jobs[0].base == base);
+    entries[1].evicted = true;
+    assert(plan.Update(entries, 1, copied) && plan.table[1].count == 0);
+    assert(plan.Update(entries, 2, copied) && plan.table[0].base == CutoutPlan::Entries);
+    assert(plan.table[0].count == 8192);
+    copied.reset();
+    assert(plan.Update(entries, 2, copied) && plan.table[0].count == 0);
+}
+
 int main() {
+    TestCutoutMasks();
+    TestFoliageMergePolicy();
     TestMeshVisibilityRuns();
     TestSamePoseRegion();
     TestTreeReplacement();

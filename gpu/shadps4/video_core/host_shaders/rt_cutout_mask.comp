@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Mark barycentric cells whose filtered alpha always fails the ray hit's cutoff.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(binding = 33, std430) readonly buffer AlphaTable {
+    uvec4 alpha_table[];
+};
+layout(binding = 34) uniform sampler2DArray alpha_textures;
+layout(binding = 75, std430) writeonly buffer CutoutMasks {
+    uvec2 masks[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer AlphaIndices {
+    uint index[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AlphaVertices {
+    vec4 vertex[];
+};
+layout(push_constant) uniform Bake {
+    uint entry_index;
+    uint first;
+    uint base;
+    uint vertex_count;
+} bake;
+
+shared vec3 a, b, c;
+shared float cutoff;
+shared float layer;
+shared vec2 uv_margin;
+shared bool valid;
+shared uint result[2];
+
+bool ValidVertex(vec3 v) {
+    return all(greaterThanEqual(v, vec3(-1024.0, -1024.0, 0.0))) &&
+           all(lessThanEqual(v, vec3(1024.0, 1024.0, 1.0)));
+}
+
+void LoadTriangle(uint primitive) {
+    const uvec4 header = alpha_table[0];
+    const uvec4 entry = alpha_table[1u + bake.entry_index];
+    cutoff = uintBitsToFloat(entry.w);
+    const ivec3 extent = textureSize(alpha_textures, 0);
+    if (!(cutoff > 0.0 && cutoff <= 1.0) || any(notEqual(extent.xy, ivec2(256))) ||
+        entry.z >= uint(extent.z) || entry.y > 0xfffffffdu ||
+        primitive > (0xfffffffdu - entry.y) / 3u || all(equal(header.xy, uvec2(0))) ||
+        all(equal(header.zw, uvec2(0)))) {
+        return;
+    }
+    AlphaIndices indices = AlphaIndices(uint64_t(header.x) | (uint64_t(header.y) << 32));
+    AlphaVertices vertices = AlphaVertices(uint64_t(header.z) | (uint64_t(header.w) << 32));
+    const uint first = entry.y + 3u * primitive;
+    const uvec3 index = uvec3(indices.index[first], indices.index[first + 1u],
+                              indices.index[first + 2u]);
+    if (any(greaterThanEqual(index, uvec3(bake.vertex_count))) ||
+        any(greaterThan(index, uvec3(0xffffffffu - entry.x)))) {
+        return;
+    }
+    a = vertices.vertex[entry.x + index.x].xyz;
+    b = vertices.vertex[entry.x + index.y].xyz;
+    c = vertices.vertex[entry.x + index.z].xyz;
+    if (!ValidVertex(a) || !ValidVertex(b) || !ValidVertex(c)) {
+        return;
+    }
+    layer = float(entry.z);
+    // Allow for interpolation rounding and the sampler's limited subtexel precision.
+    const vec2 max_uv = max(abs(a.xy), max(abs(b.xy), abs(c.xy)));
+    uv_margin = vec2(0.125) + (256.0 * 8e-6) * (1.0 + max_uv);
+    valid = true;
+}
+
+vec3 Interpolate(vec2 bary) {
+    return (1.0 - bary.x - bary.y) * a + bary.x * b + bary.y * c;
+}
+
+bool AlwaysFails(uvec2 cell) {
+    if (cell.x + cell.y >= 8u) {
+        return false;
+    }
+    // Include all four corners even where the cell extends past the edge of the triangle.
+    const vec2 lo = vec2(cell) * 0.125;
+    const vec2 hi = vec2(cell + 1u) * 0.125;
+    const vec3 p00 = Interpolate(lo);
+    const vec3 p01 = Interpolate(vec2(lo.x, hi.y));
+    const vec3 p10 = Interpolate(vec2(hi.x, lo.y));
+    const vec3 p11 = Interpolate(hi);
+    const vec3 lower = min(min(p00, p01), min(p10, p11));
+    const vec3 upper = max(max(p00, p01), max(p10, p11));
+    const float factor = max(upper.z + 8e-6, 0.0);
+
+    const ivec2 first = ivec2(floor(lower.xy * 256.0 - 0.5 - uv_margin));
+    const ivec2 last = ivec2(floor(upper.xy * 256.0 - 0.5 + uv_margin)) + 1;
+    if (any(greaterThan(last - first, ivec2(15)))) {
+        return false;
+    }
+    for (int y = first.y; y <= last.y; y += 2) {
+        for (int x = first.x; x <= last.x; x += 2) {
+            // Keep the last gather within the footprint when its size is odd.
+            const ivec2 corner = min(ivec2(x, y) + 1, last);
+            const vec2 uv = vec2(corner & 255) * (1.0 / 256.0);
+            const vec4 alpha = textureGather(alpha_textures, vec3(uv, layer));
+            const float max_alpha = max(max(alpha.x, alpha.y), max(alpha.z, alpha.w));
+            if (!((max_alpha + 1.0 / 255.0) * factor + 8e-6 < cutoff)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void main() {
+    const uint primitive = bake.first + gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) {
+        valid = false;
+        result[0] = 0u;
+        result[1] = 0u;
+        LoadTriangle(primitive);
+    }
+    barrier();
+    if (valid && AlwaysFails(uvec2(lane & 7u, lane >> 3u))) {
+        atomicOr(result[lane >> 5u], 1u << (lane & 31u));
+    }
+    barrier();
+    if (lane == 0u) {
+        masks[bake.base + primitive] = uvec2(result[0], result[1]);
+    }
+}

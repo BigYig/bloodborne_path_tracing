@@ -43,6 +43,13 @@
 #include "video_core/host_shaders/rt_bounce_path_rr_adaptive_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_restir_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_restir_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_solid_moon_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_cutout_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_cutout_moon_comp.h"
+#include "video_core/host_shaders/rt_cutout_mask_comp.h"
+#include "video_core/renderer_vulkan/rt_alpha_textures.h"
+#include "video_core/renderer_vulkan/rt_cutout_plan.h"
+#include "video_core/renderer_vulkan/rt_geometry_cache.h"
 #include "video_core/host_shaders/rt_bounce_sampling_history_comp.h"
 #endif
 #include "video_core/host_shaders/rt_bounce_particle_volume_comp.h"
@@ -553,6 +560,109 @@ float Apart(const std::array<float, 3>& a, const std::array<float, 3>& b) {
 }
 
 } // namespace
+
+#ifndef BB_PT_PUBLIC
+struct RtBounce::CutoutState {
+    Rt::CutoutPlan plan;
+    std::unique_ptr<RtBuffer> masks;
+    SamplingPass bake, trace, moon_trace;
+    bool unavailable{};
+};
+
+bool RtBounce::PrepareCutouts(vk::CommandBuffer cmd, const Options& options,
+                              const vk::DescriptorBufferInfo& alpha,
+                              const vk::DescriptorImageInfo& textures) {
+    using Plan = Rt::CutoutPlan;
+    static_assert(Plan::Entries == 16384 && Plan::AlphaVertices == RtGeometryCache::AlphaVertices);
+    static_assert(Plan::WorldRingVertices == RtGeometryCache::WorldRingVertices);
+    if (!options.cutout_geometry || !options.cutout_textures) {
+        return false;
+    }
+    const auto* layers = options.cutout_textures->CopiedLayers(options.cache_generation);
+    if (!layers || layers->none()) {
+        return false;
+    }
+    if (!cutouts) {
+        cutouts = std::make_unique<CutoutState>();
+    }
+    auto& state = *cutouts;
+    if (state.unavailable) {
+        return false;
+    }
+    const vk::Pipeline pipeline = state.bake.Get(instance.GetDevice(), *path_pipeline_layout,
+                                                RT_CUTOUT_MASK_COMP);
+    if (!pipeline) {
+        return false;
+    }
+    if (!state.masks) {
+        constexpr auto bytes = sizeof(Plan::Row) * (Plan::Entries + Plan::Capacity);
+        state.masks = RtBuffer::Create(instance, bytes, vk::BufferUsageFlagBits::eTransferDst,
+                                       RtBuffer::Memory::Device);
+        if (!state.masks) {
+            state.unavailable = true;
+            std::printf("RT cutouts: mask allocation failed, keeping full alpha tests\n");
+            return false;
+        }
+    }
+    auto& plan = state.plan;
+    if (!plan.Update(options.cutout_geometry->Entries(), options.cache_generation, *layers)) {
+        return true;
+    }
+
+    // A reused entry must lose its old mask before any ray can see the new triangles.
+    // Finish earlier reads before replacing the table or reusing space after an area change.
+    const RtProfileScope stage{"RT cutouts: prepare"};
+    const vk::MemoryBarrier2 before{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eAllTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+                         vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eAllTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eShaderWrite,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    // vkCmdUpdateBuffer takes up to 64 KiB. The shader writes disjoint rows after this header.
+    constexpr size_t chunk = 65536;
+    static_assert(sizeof(plan.table) == 2 * chunk);
+    for (size_t offset = 0; offset < sizeof(plan.table); offset += chunk) {
+        cmd.updateBuffer(state.masks->buffer, offset, chunk,
+                         reinterpret_cast<const u8*>(plan.table.data()) + offset);
+    }
+    if (!plan.jobs.empty()) {
+        const vk::DescriptorBufferInfo output{state.masks->buffer, 0, VK_WHOLE_SIZE};
+        const std::array writes = {
+            vk::WriteDescriptorSet{.dstBinding = 33, .descriptorCount = 1,
+                                   .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                   .pBufferInfo = &alpha},
+            vk::WriteDescriptorSet{.dstBinding = 34, .descriptorCount = 1,
+                                   .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                                   .pImageInfo = &textures},
+            vk::WriteDescriptorSet{.dstBinding = 75, .descriptorCount = 1,
+                                   .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                   .pBufferInfo = &output},
+        };
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *path_pipeline_layout, 0, writes);
+        for (const auto& job : plan.jobs) {
+            const std::array push{job.entry, job.first, job.base, job.vertices};
+            cmd.pushConstants(*path_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
+                              0, sizeof(push), push.data());
+            cmd.dispatch(job.count, 1, 1);
+        }
+    }
+    const vk::MemoryBarrier2 after{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eAllTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+    };
+    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    return true;
+}
+#endif
 
 RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
                    VideoCore::TextureCache& texture_cache_, Runtime& runtime_)
@@ -1155,7 +1265,7 @@ RtBounce::~RtBounce() {
         || nrd_pass || nrd_reflections
 #endif
 #ifndef BB_PT_PUBLIC
-        || water_color
+        || water_color || cutouts
 #endif
     ) {
         // Submit pending commands before waiting for GPU writes to mapped storage to finish.
@@ -6643,9 +6753,33 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             const bool half_layout =
                 (frame.flags & FlagHalfBounce) != 0 || (path_test & PathTestHalfLayout) != 0;
             {
-                const RtProfileScope dispatch_stage{"RT path: trace dispatch"};
                 const bool cost_view =
                     options.path_view == PathViewCost && path_cost_pipeline;
+#ifndef BB_PT_PUBLIC
+                // Only the plain RR trace can lend binding 75 to masks. Guided sampling,
+                // diagnostics and probes keep their existing pipelines and buffers.
+                const bool plain_rr = options.path_raw && sampling == LightSampling::Standard &&
+                                      sampling_supported && !guided_trace && !probe_pass &&
+                                      !path_test && (frame.flags & FlagAlphaTest);
+                const bool solid_moon = plain_rr && settings.rt_debug_solid_moon.load() &&
+                                        frame.leaf[0] > 0.0f && (frame.flags & FlagSun) &&
+                                        (frame.flags & FlagLeafThrough);
+                const bool use_masks = plain_rr && settings.rt_debug_cutout_mask.load();
+                if (use_masks && PrepareCutouts(cmdbuf, options, alpha_info, alpha_array_info)) {
+                    const auto code = solid_moon ? std::span<const u32>{RT_BOUNCE_PATH_CUTOUT_MOON_COMP}
+                                                 : std::span<const u32>{RT_BOUNCE_PATH_CUTOUT_COMP};
+                    auto& pass = solid_moon ? cutouts->moon_trace : cutouts->trace;
+                    guided_trace = pass.Get(device, *path_pipeline_layout, code);
+                    if (guided_trace) {
+                        span_or_guide = buffer_info(cutouts->masks);
+                    }
+                }
+                if (solid_moon && !guided_trace) {
+                    guided_trace = solid_moon_trace.Get(device, *path_pipeline_layout,
+                                                        RT_BOUNCE_PATH_SOLID_MOON_COMP);
+                }
+#endif
+                const RtProfileScope dispatch_stage{"RT path: trace dispatch"};
                 const vk::Pipeline selected =
                     guided_trace                      ? guided_trace
                     : cost_view                       ? *path_cost_pipeline

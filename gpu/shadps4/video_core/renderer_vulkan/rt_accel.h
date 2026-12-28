@@ -149,6 +149,9 @@ private:
         u64 spare_address = 0; ///< 0: no spare, refits rebuild in place
         Chunk* spare_storage = nullptr;
         u64 spare_offset = 0, spare_size = 0;
+#ifndef BB_PT_PUBLIC
+        u64 foliage_write_frame = 0, foliage_build_frame = 0;
+#endif
     };
     void RefitBlas();
     void Reset();
@@ -171,11 +174,15 @@ private:
         bool live = false;     ///< in its cell's current merged BLAS: no per-entry instance
         u8 flips = 0;          ///< times it left the set while live; unstable entries stay out
         u32 serial = 0;        ///< the entry's serial when `cell` was assigned (slot reuse)
+#ifndef BB_PT_PUBLIC
+        u32 foliage_marks = 0; ///< mark word when eligible
+#endif
         Chunk* positions = nullptr; ///< kept copy of its world positions (the cache ring is reused)
         u64 positions_offset = 0, positions_size = 0;
     };
     struct MergeCell {
         std::array<int, 3> coord{};
+        bool foliage = false;
         vk::UniqueAccelerationStructureKHR handle;
         u64 address = 0;                     ///< 0: no merged BLAS live
         std::unique_ptr<RtBuffer> transient; ///< the build's own buffer, until compacted
@@ -197,11 +204,18 @@ private:
         u32 builds = 0;
     };
     [[nodiscard]] bool MergeEligible(u32 entry, const Rt::Entry& e) const;
-    int CellOf(const Rt::Entry& e);
+    int CellOf(const Rt::Entry& e, bool foliage);
+#ifndef BB_PT_PUBLIC
+    [[nodiscard]] bool FoliageMergeEligible(u32 entry, const Rt::Entry& e, u32 marks) const;
+    bool RetireStaleFoliage(const RtMeshMarks* marks, bool check_marks);
+    void ReportFoliageMerge() const;
+    bool merge_foliage = false;
+    bool merge_foliage_cells_live = false;
+#endif
     std::optional<CompactedPlace> AllocatePositions(u64 size);
     /// Frame start, after BuildBlas: assigns cells, builds one cell whose set settled or lost
     /// a member, compacts finished builds. True: the TLAS must be rebuilt.
-    bool MergeFrame();
+    bool MergeFrame(const RtMeshMarks* marks);
     void BuildMergedCell(u32 cell);
     bool CompactMerged();
     void RetireMergedBlas(MergeCell& cell);

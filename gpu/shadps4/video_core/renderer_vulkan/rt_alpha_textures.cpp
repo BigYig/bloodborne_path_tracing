@@ -161,6 +161,9 @@ void RtAlphaTextures::Flush(u64 cache_generation) {
     if (cache_generation != generation) {
         generation = cache_generation;
         layers.clear();
+#ifndef BB_PT_PUBLIC
+        copied_layers.reset();
+#endif
         pending.clear();
         full_logged = false;
     }
@@ -270,6 +273,9 @@ void RtAlphaTextures::Copy(const Pending& request) {
                          &push);
     cmdbuf.dispatch((Size + 7) / 8, (Size + 7) / 8, 1);
     scheduler.DeferOperation([device, source_view] { device.destroyImageView(source_view); });
+#ifndef BB_PT_PUBLIC
+    copied_layers.set(request.layer);
+#endif
     ++copied;
 }
 
