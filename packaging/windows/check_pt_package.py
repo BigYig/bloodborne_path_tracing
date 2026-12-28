@@ -77,6 +77,7 @@ def check(root, msys2_root=None):
         if marker not in probe:
             raise ValueError(f'Missing PT settings in bb-probe.exe ({marker!r})')
     for marker in (b'High-resolution fog##pt', b'Exposure meter', b'Compare classic exposure',
+                   b'Stagger mesh index checks',
                    b'rt_eye_histogram', b'rt_debug_classic_exposure'):
         if marker in probe:
             raise ValueError(f'Obsolete PT option in bb-probe.exe ({marker!r})')

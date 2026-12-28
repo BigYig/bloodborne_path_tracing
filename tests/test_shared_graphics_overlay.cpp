@@ -568,7 +568,6 @@ int main() {
     constexpr const char* picture_paused = "Previous-frame bounces are paused";
     constexpr const char* stagger_indices = "Stagger mesh index checks";
     assert(s.rt_path_denoiser == 1);
-    assert(s.rt_debug_stagger_indices);
     const auto saved_sampling = s.rt_light_sampling.load();
     const auto active_sampling = s.rt_active_light_sampling.load();
     const auto active_denoiser = s.rt_active_denoiser.load();
@@ -583,17 +582,7 @@ int main() {
                                   reset_indirect}) {
             assert(text.find(label) != std::string::npos);
         }
-        activate(stagger_indices);
-        assert(!s.rt_debug_stagger_indices);
-        activate(stagger_indices);
-        assert(s.rt_debug_stagger_indices);
     }
-    s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
-    s.rt_light_sampling = s.rt_active_light_sampling = LightSampling::Standard;
-    activate(stagger_indices);
-    assert(!s.rt_debug_stagger_indices);
-    activate(stagger_indices);
-    assert(s.rt_debug_stagger_indices);
     s.rt_light_sampling = saved_sampling;
     s.rt_active_light_sampling = active_sampling;
     s.rt_active_denoiser = active_denoiser;
@@ -634,6 +623,7 @@ int main() {
     assert(text.find(gain_map) != std::string::npos);
     assert(text.find(stabilize) == std::string::npos);
     assert(text.find(marked_glass) != std::string::npos);
+    assert(text.find(stagger_indices) == std::string::npos);
     assert(text.find(selective_origins) != std::string::npos);
     assert(text.find(foliage_classification) == std::string::npos);
     assert(text.find(combined_lamp_core) != std::string::npos);
@@ -1059,8 +1049,6 @@ int main() {
 
     // An existing RT scene can still be inspected with path tracing off.
     tab("Debug");
-    activate(stagger_indices);
-    assert(s.rt_debug_stagger_indices);
     check_disabled_combo(path_view);
     s.rt_lamp_core_characters = true;
     activate(combined_lamp_core);

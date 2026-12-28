@@ -4003,13 +4003,6 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         ImGui::EndDisabled();
 
         ImGui::Separator();
-        bool stagger_indices = s.rt_debug_stagger_indices;
-        if (ImGui::Checkbox("Stagger mesh index checks", &stagger_indices)) {
-            LogToggle("Stagger mesh index checks", stagger_indices);
-            s.rt_debug_stagger_indices = stagger_indices;
-        }
-        Hint("Checks mesh indices on first use and spreads repeat checks across frames. "
-             "Each repeat check is due within 32 frames. Applies for this session.");
         ImGui::BeginDisabled(!s.rt_precise_ray_origins &&
                              !(s.rt_reflect && s.rt_precise_reflection_origins));
         bool selective_origins = s.rt_debug_selective_origins;

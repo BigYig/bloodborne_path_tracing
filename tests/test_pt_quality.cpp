@@ -107,8 +107,6 @@ int main() {
                !v.rt_debug_selective_origins,
            "reflection comparisons default to marked glass and regular origins");
     v.rt_debug_marked_glass = false;
-    Expect(v.rt_debug_stagger_indices, "staggered mesh index checks default on");
-    v.rt_debug_stagger_indices = false;
     v.rt_debug_selective_origins = true;
     Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
     SelectLightSampling(LightSampling::Adaptive);
@@ -151,7 +149,6 @@ int main() {
     Expect(!v.rt_debug_marked_glass &&
                v.rt_debug_selective_origins,
            "quality preserves the reflection and ray origin comparisons");
-    Expect(!v.rt_debug_stagger_indices, "quality preserves the mesh index check comparison");
     Save();
     {
         std::ifstream file(path);
@@ -162,7 +159,7 @@ int main() {
             Expect(ini.find(key) == std::string::npos, "reflection comparisons are session-only");
         }
         Expect(ini.find("stagger_indices") == std::string::npos,
-               "staggered mesh index checks are session-only");
+               "the removed index switch is omitted from settings");
         Expect(ini.find("rt_light_sampling=") == std::string::npos,
                "temporary sampling does not create an explicit saved choice");
         Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
@@ -186,7 +183,6 @@ int main() {
     Expect(v.rt_debug_marked_glass &&
                !v.rt_debug_selective_origins,
            "a new session resets the reflection and ray origin comparisons");
-    Expect(v.rt_debug_stagger_indices, "a new session enables staggered mesh index checks");
     Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
     Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
 #endif

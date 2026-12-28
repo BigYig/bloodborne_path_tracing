@@ -1725,10 +1725,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             rt_cache->OnFrameStart();
         }
         // A map change can replace the geometry cache. Set both schedules after that reset.
-        bool stagger_indices = rt_cache->Active() && settings.rt_path;
-#ifndef BB_PT_PUBLIC
-        stagger_indices = stagger_indices && settings.rt_debug_stagger_indices;
-#endif
+        const bool stagger_indices = rt_cache->Active() && settings.rt_path;
         rt_cache->StaggerIndexChecks(stagger_indices);
         object_motion->StaggerIndexChecks(stagger_indices);
         // A change of light set can keep the geometry cache. Refresh hidden meshes and

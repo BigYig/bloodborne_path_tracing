@@ -582,7 +582,6 @@ void Load() {
     v.rt_restir_sky_gain = 1.0f;
     v.rt_debug_combined_lamp_core = false;
     v.rt_debug_marked_glass = defaults.rt_debug_marked_glass.load();
-    v.rt_debug_stagger_indices = defaults.rt_debug_stagger_indices.load();
     v.rt_debug_selective_origins = defaults.rt_debug_selective_origins.load();
     v.ResetIndirectLighting();
 #ifdef BB_SHARC
