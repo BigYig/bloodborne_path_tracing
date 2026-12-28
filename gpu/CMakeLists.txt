@@ -724,6 +724,9 @@ target_include_directories(motion-history-test PRIVATE ..)
 add_executable(rt-cache-policy-test EXCLUDE_FROM_ALL ../tests/test_rt_cache_policy.cpp)
 target_compile_options(rt-cache-policy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(rt-cache-policy-test PRIVATE ..)
+
+add_executable(rt-opaque-layout-test EXCLUDE_FROM_ALL ../tests/test_rt_opaque_layout.cpp)
+target_include_directories(rt-opaque-layout-test PRIVATE ..)
 add_executable(rt-sprite-lights-test EXCLUDE_FROM_ALL ../tests/test_rt_sprite_lights.cpp
     shadps4/video_core/renderer_vulkan/rt_sprite_lights.cpp)
 target_compile_options(rt-sprite-lights-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
