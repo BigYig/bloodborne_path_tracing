@@ -520,6 +520,15 @@ void Load() {
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
     v.rt_rr_problem = nullptr;
     v.rt_nrd_problem = nullptr;
+#ifndef BB_PT_PUBLIC
+    v.rt_light_sampling = LightSampling::Standard;
+    v.rt_active_light_sampling = LightSampling::Standard;
+    v.rt_restir_sky_gain = 1.0f;
+    v.ResetIndirectLighting();
+#endif
+#ifdef BB_NRD
+    v.rt_nrd_reflections_active = false;
+#endif
     v.rt_keep_game_fog = defaults.rt_keep_game_fog.load();
 #ifndef BB_PT_PUBLIC
     v.post.style = v.post.tone = 0;
@@ -1274,6 +1283,12 @@ void BbPtLog::ReportFrame(unsigned area) {
         int bounces, upscaler, preset, requested, frame_gen;
         PtQuality quality;
         ActiveDenoiser active;
+#ifndef BB_PT_PUBLIC
+        LightSampling sampling, active_sampling;
+#endif
+#ifdef BB_NRD
+        bool nrd_reflections;
+#endif
         const char* problem; // The renderer or upscaler returns a static reason for the current frame.
         bool operator==(const State&) const = default;
     };
@@ -1284,7 +1299,14 @@ void BbPtLog::ReportFrame(unsigned area) {
     if (requested == 2) problem = v.rt_nrd_problem.load();
     const State now{area, v.rt_path && v.rt_shadows, v.rt_reflect, v.rt_water, v.rt_fog,
                     v.rt_bounce_count, v.upscaler, v.preset, requested, v.frame_gen,
-                    v.rt_quality, v.rt_active_denoiser, problem};
+                    v.rt_quality, v.rt_active_denoiser,
+#ifndef BB_PT_PUBLIC
+                    v.rt_light_sampling, v.rt_active_light_sampling,
+#endif
+#ifdef BB_NRD
+                    v.rt_nrd_reflections_active,
+#endif
+                    problem};
     static thread_local std::optional<State> previous;
     if (previous && *previous == now) {
         return;
@@ -1296,12 +1318,28 @@ void BbPtLog::ReportFrame(unsigned area) {
     case ActiveDenoiser::BuiltIn: filter = "Built-in"; break;
     case ActiveDenoiser::RayReconstruction: filter = "DLSS Ray Reconstruction"; break;
     case ActiveDenoiser::Unfiltered: filter = "unfiltered"; break;
-    case ActiveDenoiser::Nrd: filter = "NVIDIA NRD-SH (diffuse)"; break;
+    case ActiveDenoiser::Nrd:
+        filter = "NVIDIA NRD-SH (diffuse)";
+#ifdef BB_NRD
+        if (now.nrd_reflections) filter = "NVIDIA NRD-SH (diffuse + reflections)";
+#endif
+        break;
     }
     std::printf("PT state: area=%u enabled=%d quality=%s bounces=%d reflections=%d water=%d "
-                "fog=%d upscaler=%s preset=%s frame_gen=%s requested=%s active=%s%s%s\n",
+                "fog=%d upscaler=%s preset=%s frame_gen=%s requested=%s active=%s"
+#ifndef BB_PT_PUBLIC
+                " sampling=%s active_sampling=%s"
+#endif
+                "%s%s\n",
                 now.area, now.enabled, PtQualityNames[static_cast<size_t>(now.quality)].data(),
                 now.bounces, now.reflections, now.water, now.fog, UpscalerName(now.upscaler),
                 PresetName(now.preset), FrameGenName(now.frame_gen), RequestedDenoiserName(now.requested),
-                filter, now.problem ? " reason=" : "", now.problem ? now.problem : "");
+                filter,
+#ifndef BB_PT_PUBLIC
+                LightSamplingName(now.sampling),
+                now.enabled && (now.active == ActiveDenoiser::RayReconstruction ||
+                                now.active == ActiveDenoiser::Nrd)
+                    ? LightSamplingName(now.active_sampling) : "inactive",
+#endif
+                now.problem ? " reason=" : "", now.problem ? now.problem : "");
 }

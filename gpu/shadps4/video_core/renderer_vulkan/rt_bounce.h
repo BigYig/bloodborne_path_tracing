@@ -43,6 +43,9 @@ VK_DEFINE_HANDLE(VmaAllocation)
 
 namespace BbSettings {
 struct PostGrade;
+#ifndef BB_PT_PUBLIC
+enum class LightSampling;
+#endif
 }
 
 namespace VideoCore {
@@ -57,7 +60,7 @@ class Scheduler;
 class Runtime;
 struct RtBuffer;
 #ifdef BB_NRD
-class RtNrdDiffuse;
+class RtNrdPass;
 #endif
 
 class RtBounce {
@@ -622,7 +625,7 @@ public:
         /// the raw per-pixel light is output without the accumulation and filter passes.
         bool path_raw = false;
 #ifdef BB_NRD
-        bool path_nrd = false; ///< replace only the filtered diffuse bounce after the close pass
+        bool path_nrd = false; ///< enable diffuse NRD and allow the reflection comparison
 #endif
         /// Light through leaves in path tracing (docs/RT_SHADOWS.md, "Leaves in path tracing"):
         /// the leaves' transmittance / albedo (0: leaves block light). `foliage_votes` and
@@ -650,8 +653,12 @@ public:
     bool Record(VideoCore::ImageId diffuse, VideoCore::ImageId albedo, VideoCore::ImageId depth,
                 const CameraMotion::View& view, vk::AccelerationStructureKHR tlas,
                 const Options& options);
+#ifndef BB_PT_PUBLIC
+    [[nodiscard]] BbSettings::LightSampling SamplingUsed() const { return sampling_used; }
+#endif
 #ifdef BB_NRD
     [[nodiscard]] bool NrdRan() const { return nrd_ran; }
+    [[nodiscard]] bool NrdReflectionsRan() const { return nrd_reflections_ran; }
     [[nodiscard]] const char* NrdProblem() const { return nrd_problem; }
 #endif
     /// Once the picture is finished (Rasterizer::OnSceneFinished at the upscale's trigger, else
@@ -744,7 +751,8 @@ public:
         /// (Options::not_metal_marked); the number of valid camera-light classes.
         std::array<u32, 4> entry_buffers;
         std::array<float, 4> sky_colour; ///< Options::sky_colour, 1 when set
-        std::array<float, 4> sky_shape;  ///< Options::sky_horizon, sky_overhead, sun_brightness, 0
+        /// Horizon, overhead, sun brightness and packed bounce gains (zero at defaults).
+        std::array<float, 4> sky_shape;
         /// Four vec4 per window light: its box's centre and its cache entry; the box's half
         /// extents and the light's reach (0: no light); the beam's direction and the tangent
         /// of its spread; its colour and force-direction flag. A placed beam uses its centre, -1,
@@ -908,7 +916,8 @@ private:
     std::vector<std::pair<u64, u32>> sprite_light_unread;
     /// The radiance cache, made on first use. cache_keys: the key's checksum per slot.
     /// cache_entries: two uvec4 per slot, then a uvec2 per slot for the bounced share of its
-    /// light (rt_bounce.comp CacheIndirectBase).
+    /// light (rt_bounce.comp CacheIndirectBase). The lighting comparison fits its
+    /// adjusted direct light in the validity word and the unused fourth half of the share.
     std::unique_ptr<RtBuffer> cache_keys, cache_entries;
     /// The entries due an update this frame (rt_bounce.comp CacheDue): the scan lists them and
     /// the update pass is dispatched indirectly over the list.
@@ -2060,17 +2069,71 @@ private:
     u32 path_close_capacity = 0; ///< paths the list holds
     /// BB_RT_CLOSE_QUEUE=2: listed paths also continue in place, and PATH_CLOSE compares the two.
     bool path_close_check = false;
+#ifndef BB_PT_PUBLIC
+    // Keep the last applied gains so reuse never mixes two lighting comparisons.
+    struct IndirectLighting {
+        float strength = RtTuning::BounceStrength;
+        float brightness = RtTuning::BounceAlbedoBoost;
+        float colour = RtTuning::BounceColour;
+        float sky = 1.0f, sun = 1.0f, lamps = 1.0f;
+        bool operator==(const IndirectLighting&) const = default;
+    } indirect_lighting;
+
+    // Build the optional trace variants lazily. A failed optional pipeline leaves Standard usable.
+    struct SamplingPass {
+        vk::UniquePipeline pipeline;
+        bool failed{};
+        vk::Pipeline Get(vk::Device device, vk::PipelineLayout layout, std::span<const u32> code);
+    };
+    std::array<SamplingPass, 2> r2_trace, rr_adaptive_trace;
+    std::array<SamplingPass, 2> restir_trace;
+    SamplingPass rr_history_pass;
+    // Only compatible consecutive traces may reuse diffuse reservoirs.
+    struct RestirHistory {
+        u64 marks{}, generation{};
+        u32 frame{}, bounces{}, flags{}, test{};
+        float sky_gain{};
+        bool raw{};
+        bool operator==(const RestirHistory&) const = default;
+    };
+    RestirHistory restir_history;
+    bool restir_history_valid = false;
+    BbSettings::LightSampling sampling_used{};
+    // Only consecutive raw frames may read the temporary directional history in path_filter.
+    bool rr_history_valid = false;
+    u32 rr_history_frame = 0;
+    u64 rr_history_marks = 0, rr_history_generation = 0;
+    bool rr_history_half = false;
+#endif
 #ifdef BB_NRD
     void RetireNrd();
-    std::unique_ptr<RtNrdDiffuse> nrd_pass;
+    void RetireNrdReflections();
+    bool PrepareNrdReflections(vk::CommandBuffer cmd, vk::Extent2D cells, vk::Pipeline& trace,
+                               vk::Pipeline& final_pass);
+    std::unique_ptr<RtNrdPass> nrd_pass;
+    // Reflection cells are independent of diffuse checkerboarding and its history.
+    std::unique_ptr<RtNrdPass> nrd_reflections;
+    std::unique_ptr<RtBuffer> nrd_reflection_hits;
+    u64 nrd_reflection_revision = 0;
+    bool nrd_reflections_ran = false;
     std::unique_ptr<RtBuffer> nrd_guide;
     const char* nrd_problem = nullptr;
     u64 nrd_mark_revision = 0;
     bool nrd_ran = false;
+    bool nrd_r2 = false;
+    bool nrd_adaptive = false;
+    float nrd_restir_gain = 0.0f;
+    std::array<std::unique_ptr<RtBuffer>, 2> nrd_restir_history;
+    vk::DeviceSize nrd_restir_bytes = 0, nrd_restir_failed_bytes = 0;
+    bool ReserveNrdRestir(vk::DeviceSize bytes);
+    bool nrd_narrow = false;
 #endif
     std::unique_ptr<RtBuffer> path_raw;                    ///< uvec4 per pixel (PATH)
     std::unique_ptr<RtBuffer> path_spec_raw;               ///< uvec2 per pixel: raw specular
-    std::array<std::unique_ptr<RtBuffer>, 2> path_history; ///< 3 uvec4 per pixel, ping-pong
+    // Built-in history and ReSTIR GI records both occupy three uvec4s. RR can
+    // use the same buffers because it skips the built-in temporal pass.
+    static constexpr vk::DeviceSize PathHistoryRecordBytes = 3 * 4 * sizeof(u32);
+    std::array<std::unique_ptr<RtBuffer>, 2> path_history;
     std::array<std::unique_ptr<RtBuffer>, 2> path_filter;  ///< uvec4 per pixel, ping-pong
     u32 path_capacity = 0;                                 ///< pixels in each buffer
     u32 path_history_index = 0;

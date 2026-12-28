@@ -39,6 +39,15 @@ constexpr std::array ExternalFormats{
     std::pair{Resource::OUT_DIFF_SH0, Format::eR16G16B16A16Sfloat},
     std::pair{Resource::OUT_DIFF_SH1, Format::eR16G16B16A16Sfloat},
 };
+constexpr std::array SpecularFormats{
+    ExternalFormats[0],
+    ExternalFormats[1],
+    ExternalFormats[2],
+    std::pair{Resource::IN_SPEC_SH0, Format::eR16G16B16A16Sfloat},
+    std::pair{Resource::IN_SPEC_SH1, Format::eR16G16B16A16Sfloat},
+    std::pair{Resource::OUT_SPEC_SH0, Format::eR16G16B16A16Sfloat},
+    std::pair{Resource::OUT_SPEC_SH1, Format::eR16G16B16A16Sfloat},
+};
 
 Format PoolFormat(nrd::Format format) {
     switch (format) {
@@ -52,6 +61,8 @@ Format PoolFormat(nrd::Format format) {
         return Format::eR16Sfloat;
     case nrd::Format::R32_SFLOAT:
         return Format::eR32Sfloat;
+    case nrd::Format::R32_UINT:
+        return Format::eR32Uint;
     case nrd::Format::RGBA16_SFLOAT:
         return Format::eR16G16B16A16Sfloat;
     case nrd::Format::R10_G10_B10_A2_UNORM:
@@ -96,8 +107,10 @@ struct RtNrd::Impl {
     };
 
     Impl(vk::PhysicalDevice physical_device_, vk::Device device_, VmaAllocator_T* allocator_,
-         bool half_)
-        : physical_device{physical_device_}, device{device_}, allocator{allocator_}, half{half_} {}
+         bool half_, NrdSignal signal_)
+        : physical_device{physical_device_}, device{device_}, allocator{allocator_},
+          half{half_ && signal_ == NrdSignal::Diffuse}, signal{signal_},
+          external_formats{signal_ == NrdSignal::Specular ? SpecularFormats : ExternalFormats} {}
     ~Impl();
 
     bool Fail(const char* message) {
@@ -119,6 +132,8 @@ struct RtNrd::Impl {
     vk::Device device;
     VmaAllocator_T* allocator;
     bool half;
+    NrdSignal signal;
+    const decltype(ExternalFormats)& external_formats;
 #ifdef _WIN32
     HMODULE module{};
 #endif
@@ -223,10 +238,13 @@ bool RtNrd::Impl::Load() {
     }
     offsets = library->spirvBindingOffsets;
 
-    const nrd::DenoiserDesc denoiser{DenoiserId, nrd::Denoiser::REBLUR_DIFFUSE_SH};
+    const nrd::DenoiserDesc denoiser{
+        DenoiserId, signal == NrdSignal::Specular ? nrd::Denoiser::REBLUR_SPECULAR_SH
+                                                  : nrd::Denoiser::REBLUR_DIFFUSE_SH,
+    };
     const nrd::InstanceCreationDesc creation{.denoisers = &denoiser, .denoisersNum = 1};
     if (create(creation, instance) != nrd::Result::SUCCESS || !instance) {
-        return Fail("could not create REBLUR diffuse SH instance");
+        return Fail("could not create REBLUR SH instance");
     }
     if (!ConfigureDenoiser(false)) {
         return false;
@@ -249,11 +267,16 @@ bool RtNrd::Impl::ConfigureDenoiser(bool narrow) {
     if (half) {
         settings.checkerboardMode = nrd::CheckerboardMode::BLACK;
     }
-    if (narrow) {
+    if (signal == NrdSignal::Specular) {
+        // Each reflection cell already combines rays over a 2x2 pixel footprint. Keep the
+        // filter local so the spatial passes preserve narrow reflected features.
+        settings.specularPrepassBlurRadius = 2.0f;
+        settings.maxBlurRadius = 4.0f;
+    } else if (narrow) {
         settings.diffusePrepassBlurRadius = 10.0f;
     }
     if (set_denoiser(*instance, DenoiserId, &settings) != nrd::Result::SUCCESS) {
-        return Fail("could not configure REBLUR diffuse SH");
+        return Fail("could not configure REBLUR SH");
     }
     narrow_prepass = narrow;
     return true;
@@ -471,7 +494,7 @@ bool RtNrd::Impl::Initialize() {
         }
     }
     for (std::size_t i = 0; i < external.size(); ++i) {
-        if (!CreateImage(external[i], ExternalFormats[i].second)) {
+        if (!CreateImage(external[i], external_formats[i].second)) {
             return false;
         }
     }
@@ -499,7 +522,7 @@ const RtNrd::Impl::Image* RtNrd::Impl::FindImage(const nrd::ResourceDesc& resour
                                                             : nullptr;
     default:
         for (std::size_t i = 0; i < external.size(); ++i) {
-            if (ExternalFormats[i].first == resource.type) {
+            if (external_formats[i].first == resource.type) {
                 return &external[i];
             }
         }
@@ -561,8 +584,8 @@ vk::DescriptorSet RtNrd::Impl::Resources(Pipeline& pipeline, const nrd::Dispatch
 }
 
 RtNrd::RtNrd(vk::PhysicalDevice physical_device, vk::Device device, VmaAllocator_T* allocator,
-             bool half)
-    : impl{std::make_unique<Impl>(physical_device, device, allocator, half)} {}
+             bool half, NrdSignal signal)
+    : impl{std::make_unique<Impl>(physical_device, device, allocator, half, signal)} {}
 
 RtNrd::~RtNrd() = default;
 

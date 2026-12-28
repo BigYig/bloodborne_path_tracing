@@ -115,7 +115,17 @@ bool GuideSupported(uint hitWord, bool halfBounce)
     return HasSample(hitWord) || (halfBounce && hitWord == GuideHole);
 }
 
-#if defined(NRD_PREPARE)
+#if defined(NRD_SPEC_PREPARE) || defined(NRD_SPEC_RESOLVE)
+uint SpecGuideOffset(int2 cell, int2 grid)
+{
+    // Preserve the leading RR hit-distance array. Each cell owns five floats after it.
+    uint count = uint(grid.x * grid.y);
+    uint index = uint(cell.y * grid.x + cell.x);
+    return (count + 5 * index) * 4;
+}
+#endif
+
+#if defined(NRD_PREPARE) || defined(NRD_SPEC_PREPARE)
 
 [[vk::binding(3, 0)]] Texture2D<float4> objectTex;
 [[vk::binding(5, 0)]] ByteAddressBuffer pathRaw;
@@ -164,6 +174,7 @@ float2 Motion(int2 pixel, int2 size, Surface surface)
     return all(isfinite(motion)) ? clamp(motion, -2.0 * size, 2.0 * size) : 2.0 * size;
 }
 
+#if defined(NRD_PREPARE)
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThread : SV_DispatchThreadID)
 {
@@ -217,7 +228,58 @@ void main(uint3 dispatchThread : SV_DispatchThreadID)
     inSh1[shPixel] = sh1;
 }
 
-#elif defined(NRD_RESOLVE)
+#else
+[numthreads(8, 8, 1)]
+void main(uint3 dispatchThread : SV_DispatchThreadID)
+{
+    int2 cell = int2(dispatchThread.xy);
+    int2 size = int2(asfloat(frameData.Load2(SceneSize)));
+    int2 grid = (size + 1) / 2;
+    if (any(cell >= grid))
+        return;
+
+    int2 pixel = cell * 2;
+    uint guideOffset = SpecGuideOffset(cell, grid);
+    float2 hitRoughness = asfloat(guides.Load2(guideOffset));
+    float3 direction = asfloat(guides.Load3(guideOffset + 8));
+    uint4 raw = pathRaw.Load4(uint(cell.y * grid.x + cell.x) * 16);
+    float3 radiance = f16tof32(uint3(raw.x & 0xffff, raw.x >> 16, raw.y & 0xffff));
+
+    Surface surface = (Surface)0;
+    surface.depth = depthTex.Load(int3(pixel, 0));
+    float2 jitter = asfloat(frameData.Load2(Jitter));
+    float2 sceneUv = (float2(pixel) + 0.5 - jitter) / size;
+    surface.view = ViewPosition(sceneUv, surface.depth, Frame4(Projection));
+    surface.worldNormal = DecodeDirection(raw.w);
+    float viewZ = abs(surface.view.z);
+    bool supported = isfinite(surface.depth) && surface.depth >= 0.0 && surface.depth < 1.0 &&
+                     all(isfinite(surface.view)) && viewZ > 1e-4 && viewZ < DenoisingRange &&
+                     all(isfinite(hitRoughness)) && hitRoughness.x > 0.0 &&
+                     all(isfinite(direction)) && all(isfinite(radiance));
+    if (!supported)
+    {
+        inMotion[cell] = 0.0;
+        inNormalRoughness[cell] = NRD_FrontEnd_PackNormalAndRoughness(float3(0, 0, 1), 1.0, 0.0);
+        inViewZ[cell] = InvalidViewZ;
+        inSh0[cell] = 0.0;
+        inSh1[cell] = 0.0;
+        return;
+    }
+
+    float roughness = saturate(hitRoughness.y);
+    float compressedHit = hitRoughness.x == NRD_FP16_MAX ? 2.0 :
+        REBLUR_FrontEnd_CompressHitDist(hitRoughness.x, viewZ, HitDistanceParams, roughness);
+    // Motion is in scene pixels. The SDK packs the weighted mean direction without normalizing it.
+    inMotion[cell] = float4(0.5 * Motion(pixel, size, surface), 0.0, 0.0);
+    inNormalRoughness[cell] = NRD_FrontEnd_PackNormalAndRoughness(surface.worldNormal, roughness, 0.0);
+    inViewZ[cell] = viewZ;
+    float4 sh1;
+    inSh0[cell] = REBLUR_FrontEnd_PackSh(radiance, compressedHit, direction, sh1, true);
+    inSh1[cell] = sh1;
+}
+#endif
+
+#elif defined(NRD_RESOLVE) || defined(NRD_SPEC_RESOLVE)
 
 [[vk::binding(11, 0)]] Texture2D<float4> outSh0;
 [[vk::binding(12, 0)]] Texture2D<float4> outSh1;
@@ -225,14 +287,12 @@ void main(uint3 dispatchThread : SV_DispatchThreadID)
 [[vk::binding(14, 0)]] Texture2D<float4> preparedNormalRoughness;
 [[vk::binding(15, 0)]] Texture2D<float> preparedViewZ;
 
-static const uint DirectionalDetail = 4;
-
 float3 PreparedNormal(int2 pixel)
 {
     return NRD_FrontEnd_UnpackNormalAndRoughness(preparedNormalRoughness.Load(int3(pixel, 0))).xyz;
 }
 
-float ReJitterDiffuse(NRD_SG sh, float3 towardCamera, float roughness, int2 pixel, int2 size)
+float ReJitter(NRD_SG sh, float3 towardCamera, float roughness, int2 pixel, int2 size, uint lobe)
 {
     if (any(pixel <= 0) || any(pixel >= size - 1))
         return 1.0;
@@ -250,12 +310,15 @@ float ReJitterDiffuse(NRD_SG sh, float3 towardCamera, float roughness, int2 pixe
         return 1.0;
 
     // Decode the center from the same format as its neighbors so flat normals match.
-    // The SDK takes two lobes, and only its diffuse weight is used here.
+    // The SDK evaluates both lobes. Each pass only reads its own component.
     return NRD_SG_ReJitter(sh, sh, towardCamera, roughness,
                            viewZ, neighbors.x, neighbors.y, neighbors.z, neighbors.w,
                            PreparedNormal(pixel), PreparedNormal(east), PreparedNormal(west),
-                           PreparedNormal(north), PreparedNormal(south)).x;
+                           PreparedNormal(north), PreparedNormal(south))[lobe];
 }
+
+#if defined(NRD_RESOLVE)
+static const uint DirectionalDetail = 4;
 
 bool ResolveDirectionalDetail(NRD_SG sh, Surface surface, int2 pixel, int2 size,
                               out float3 radiance)
@@ -272,7 +335,7 @@ bool ResolveDirectionalDetail(NRD_SG sh, Surface surface, int2 pixel, int2 size,
     // The prepare pass packs a diffuse roughness of one.
     const float roughness = 1.0;
     radiance = NRD_SG_ResolveDiffuse(sh, surface.worldNormal, towardCamera, roughness) *
-               ReJitterDiffuse(sh, towardCamera, roughness, pixel, size);
+               ReJitter(sh, towardCamera, roughness, pixel, size, 0);
     return all(isfinite(radiance));
 }
 
@@ -314,5 +377,60 @@ void main(uint3 dispatchThread : SV_DispatchThreadID)
     uint frames = pathFilter.Load(address + 4) & 0xffff0000;
     pathFilter.Store2(address, uint2(rgb.x | (rgb.y << 16), frames | rgb.z));
 }
+
+#else
+float4 ResolveSpecular(int2 cell, int2 size)
+{
+    float viewZ = preparedViewZ.Load(int3(cell, 0));
+    if (!isfinite(viewZ) || viewZ <= 1e-4 || viewZ >= DenoisingRange)
+        return 0.0;
+
+    float4 sh0 = outSh0.Load(int3(cell, 0));
+    float3 sh1 = outSh1.Load(int3(cell, 0)).xyz;
+    if (!all(isfinite(sh0)) || !all(isfinite(sh1)) || sh0.x < 0.0)
+        return 0.0;
+
+    NRD_SG sh = REBLUR_BackEnd_UnpackSh(sh0, sh1);
+    float3 radiance = 0.0;
+    if (sh.c0 > 0.0)
+    {
+        float4 normalRoughness = NRD_FrontEnd_UnpackNormalAndRoughness(
+            preparedNormalRoughness.Load(int3(cell, 0)));
+        float4 projection = Frame4(Projection);
+        float2 jitter = asfloat(frameData.Load2(Jitter));
+        float2 sceneUv = (float2(cell * 2) + 0.5 - jitter) / size;
+        float2 ndc = sceneUv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        float3 viewRay = -sign(projection.w) * float3(ndc / projection.xy, 1.0);
+        float3x3 invView = float3x3(Frame4(InvView).xyz, Frame4(InvView + 16).xyz,
+                                   Frame4(InvView + 32).xyz);
+        float3 toCamera = -mul(invView, viewRay);
+        float cameraLengthSquared = dot(toCamera, toCamera);
+        if (!all(isfinite(normalRoughness)) || !isfinite(cameraLengthSquared) ||
+            cameraLengthSquared <= 1e-12)
+            return 0.0;
+
+        // The trace already normalizes the sampled lobe. Use its filtered color directly and
+        // recover local normal detail with the specular ratio, avoiding a second geometry weight.
+        radiance = NRD_SG_ExtractColor(sh);
+        if (dot(sh.c1, sh.c1) > 1e-12)
+            radiance *= ReJitter(sh, toCamera * rsqrt(cameraLengthSquared), normalRoughness.w,
+                                  cell, (size + 1) / 2, 1);
+    }
+    return all(isfinite(radiance)) ? float4(clamp(radiance, 0.0, NRD_FP16_MAX), 1.0) : 0.0;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dispatchThread : SV_DispatchThreadID)
+{
+    int2 cell = int2(dispatchThread.xy);
+    int2 size = int2(asfloat(frameData.Load2(SceneSize)));
+    int2 grid = (size + 1) / 2;
+    if (any(cell >= grid))
+        return;
+
+    // Replace the guides with the resolved RGB and validity for every cell.
+    pathFilter.Store4(SpecGuideOffset(cell, grid), asuint(ResolveSpecular(cell, size)));
+}
+#endif
 
 #endif

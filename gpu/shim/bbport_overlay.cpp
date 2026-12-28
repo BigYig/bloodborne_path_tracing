@@ -1098,6 +1098,12 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
         ImGui::TextUnformatted("Active denoiser: DLSS Ray Reconstruction");
         break;
     case ActiveDenoiser::Nrd:
+#ifdef BB_NRD
+        if (s.rt_nrd_reflections_active) {
+            ImGui::TextUnformatted("Active denoiser: NVIDIA NRD-SH (diffuse + reflections)");
+            break;
+        }
+#endif
         ImGui::TextUnformatted("Active denoiser: NVIDIA NRD-SH (diffuse)");
         break;
     case ActiveDenoiser::Unfiltered:
@@ -1112,6 +1118,18 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
     }
 #ifdef BB_NRD
     if (choice == 2) {
+        bool reflections = s.rt_debug_nrd_reflections;
+        if (ImGui::Checkbox("NRD opaque reflections (debug)", &reflections)) {
+            LogToggle("NRD opaque reflections", reflections);
+            s.rt_debug_nrd_reflections = reflections;
+        }
+        Hint("Filters traced reflections on dry, opaque surfaces. Direct highlights, glass, "
+             "wet ground and water keep their usual filters. Only applies during this session.");
+        if (reflections && active == ActiveDenoiser::Nrd && !s.rt_nrd_reflections_active) {
+            const char* reason = s.rt_nrd_problem.load();
+            ImGui::TextWrapped("NRD reflections inactive: %s",
+                               reason ? reason : "Requires an active reflection pass.");
+        }
         bool detail = s.rt_debug_nrd_detail;
         if (ImGui::Checkbox("NRD directional detail and re-jitter (debug)", &detail)) {
             LogToggle("NRD directional detail and re-jitter", detail);
@@ -1134,6 +1152,66 @@ void PtDenoiserControl(BbSettings::Values& s, bool pt_active) {
     }
 #endif
 }
+
+#ifndef BB_PT_PUBLIC
+void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
+    using BbSettings::ActiveDenoiser;
+    using BbSettings::LightSampling;
+    using BbSettings::LightSamplingName;
+    const int denoiser = s.rt_path_denoiser.load();
+    const bool builtin = denoiser == 0;
+    const auto initial = s.rt_light_sampling.load();
+    const auto preview = builtin ? LightSampling::Standard : initial;
+    ImGui::BeginDisabled(builtin);
+    if (ImGui::BeginCombo("Light sampling", LightSamplingName(preview))) {
+        for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
+                                LightSampling::RestirGi}) {
+            const bool selected = mode == initial;
+            if (ImGui::Selectable(LightSamplingName(mode), selected) && !selected) {
+                s.rt_light_sampling = mode;
+                std::printf("PT debug: Light sampling = %s\n", LightSamplingName(mode));
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    Hint("First diffuse bounce debug comparison for this session. R2 spreads ray directions "
+         "more evenly over time. Adaptive uses recent light direction to choose a ray. "
+         "Experimental ReSTIR GI randomly reuses recent diffuse light samples and may trace "
+         "one extra ray to check visibility. It can cause local flicker.");
+
+    const auto requested = s.rt_light_sampling.load();
+    if ((denoiser == 1 || denoiser == 2) && requested == LightSampling::RestirGi) {
+        float gain = s.rt_restir_sky_gain;
+        if (ImGui::SliderFloat("ReSTIR skylight", &gain, 1.0f, 3.0f, "%.2fx",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+            s.rt_restir_sky_gain = std::clamp(gain, 1.0f, 3.0f);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            std::printf("PT debug: ReSTIR skylight = %.2fx\n", s.rt_restir_sky_gain.load());
+        }
+        Hint("Boosts diffuse light from rays that reach open sky, including outdoors. "
+             "The sky image, lamps and fog have separate controls. Use 1x as the baseline.");
+    }
+
+    // The chosen mode survives fallback. Only show a mode as active after a filtered frame.
+    const auto active = pt_active ? s.rt_active_denoiser.load() : ActiveDenoiser::Inactive;
+    if (builtin) {
+        ImGui::TextDisabled("Built-in denoising always uses Standard sampling.");
+    } else if (active == ActiveDenoiser::RayReconstruction || active == ActiveDenoiser::Nrd) {
+        const auto sampling = s.rt_active_light_sampling.load();
+        ImGui::Text("Active light sampling: %s", LightSamplingName(sampling));
+        if (sampling != requested) {
+            ImGui::TextDisabled("Selected light sampling is warming up or unavailable.");
+        }
+    } else if (active == ActiveDenoiser::BuiltIn) {
+        ImGui::TextDisabled("Light sampling unavailable. Built-in fallback uses Standard.");
+    } else {
+        ImGui::TextDisabled("Light sampling inactive. Waiting for a filtered path-traced frame.");
+    }
+}
+#endif
 
 void ExposureControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Exposure");
@@ -1567,6 +1645,10 @@ void PathTracingControls(BbSettings::Values& s) {
     // Allow these preferences to be set before the first path tracing restart.
     ImGui::BeginDisabled(!PathTracingRequested(s));
     ImGui::Indent();
+#ifndef BB_PT_PUBLIC
+    // Keep the sampler in place when the selected denoiser expands its own controls.
+    PtLightSamplingControl(s, PathTracingActive(s));
+#endif
     PtDenoiserControl(s, PathTracingActive(s));
     if (BbSettings::RrPriority()) {
         ImGui::TextWrapped("Ray Reconstruction turns on live resolution and turns off Sharp UI "
@@ -1583,11 +1665,13 @@ void PathTracingControls(BbSettings::Values& s) {
     PtQualityControls(s);
     ImGui::Unindent();
     ImGui::EndDisabled();
+}
 
 #ifndef BB_PT_PUBLIC
-    if (ImGui::CollapsingHeader("World Editor")) {
-        ImGui::Indent();
-        ImGui::BeginDisabled(!rt_started || !s.rt_path || bounce_problem);
+bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
+    const bool visible = ImGui::BeginChild("World Editor", content_size);
+    if (visible) {
+        ImGui::BeginDisabled(!PathTracingActive(s));
         ImGui::SeparatorText("Lights");
         Checkbox("Keep the map's hidden lights##pt", s.rt_keep_placed_lights);
         Hint("The game switches off many of the map's lights as you move, even in plain view. "
@@ -3731,7 +3815,76 @@ void PathTracingControls(BbSettings::Values& s) {
              "for meshes marked Glass but not admitted yet, yellow for mirrors, blue for "
              "water. Not saved.");
 
-        ImGui::SeparatorText("Debug");
+        ImGui::EndDisabled(); // path tracing off
+    }
+    ImGui::EndChild();
+    return visible;
+}
+
+void IndirectLightingControls(BbSettings::Values& s) {
+    ImGui::SeparatorText("Indirect lighting");
+    const auto multiplier = [](const char* label, const char* id, std::atomic<float>& setting,
+                               float lower, float upper, const char* hint) {
+        ImGui::TextUnformatted(label);
+        Hint(hint);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        float value = setting;
+        if (ImGui::SliderFloat(id, &value, lower, upper, "%.2fx", ImGuiSliderFlags_AlwaysClamp)) {
+            setting = std::round(std::clamp(value, lower, upper) * 100.0f) / 100.0f;
+        }
+    };
+    multiplier("Overall indirect strength", "##indirect-strength", s.rt_debug_indirect_strength,
+               0.0f, 3.0f, "Scales the finished visible indirect light after the bounces.");
+    multiplier("Bounce surface brightness", "##bounce-brightness", s.rt_debug_bounce_brightness,
+               1.0f, 4.0f, "Makes each surface return more light to other surfaces. "
+                           "The increase can build up across several bounces.");
+    ImGui::BeginDisabled(s.rt_debug_bounce_brightness == 1.0f);
+    ImGui::TextUnformatted("Bounce colour retention");
+    Hint("Controls the extra light from Bounce surface brightness. At 0% it is grey. "
+         "At 100% it keeps the surface colour.");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    int colour_percent = static_cast<int>(std::round(s.rt_debug_bounce_colour * 100.0f));
+    if (ImGui::SliderInt("##bounce-colour", &colour_percent, 0, 100, "%d%%",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        s.rt_debug_bounce_colour = std::clamp(colour_percent, 0, 100) / 100.0f;
+    }
+    ImGui::EndDisabled();
+    multiplier("Skylight contribution", "##sky-bounce", s.rt_debug_sky_bounce, 0.0f, 4.0f,
+               "Scales diffuse light from open sky, including outdoor hits and cached light. "
+               "ReSTIR skylight also scales its own first-bounce sky samples.");
+    multiplier("Sun/moon bounce", "##sun-bounce", s.rt_debug_sun_bounce, 0.0f, 4.0f,
+               "Scales bounced sun and moon light. Direct lighting and placed window beams "
+               "use separate controls.");
+    multiplier("Lamp bounce", "##lamp-bounce", s.rt_debug_lamp_bounce, 0.0f, 4.0f,
+               "Scales bounced lamp light. Direct lamp lighting uses separate controls.");
+    if (ImGui::Button("Reset indirect lighting")) {
+        s.ResetIndirectLighting();
+    }
+    Hint("Let cached lighting settle after changing these controls.");
+    ImGui::TextDisabled("Session only");
+
+    const bool picture_available = BbSettings::AllowsDiffusePicture(
+        s.rt_debug_indirect_strength, s.rt_debug_sun_bounce, s.rt_debug_lamp_bounce);
+    ImGui::BeginDisabled(!picture_available);
+    bool diffuse_picture = picture_available && s.rt_debug_diffuse_picture;
+    if (ImGui::Checkbox("Use the previous frame for diffuse bounces", &diffuse_picture)) {
+        LogToggle("Use the previous frame for diffuse bounces", diffuse_picture);
+        s.rt_debug_diffuse_picture = diffuse_picture;
+    }
+    ImGui::EndDisabled();
+    Hint("Uses lighting from the previous frame when a diffuse ray hits a visible surface. "
+         "Applies for this session.");
+    if (!picture_available) {
+        ImGui::TextWrapped("Previous-frame bounces are paused while overall indirect strength, "
+                           "sun/moon bounce or lamp bounce differs from 1x.");
+    }
+    ImGui::Separator();
+}
+
+void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
+    if (ImGui::BeginChild("Debug", content_size)) {
+        ImGui::BeginDisabled(!PathTracingActive(s));
+        IndirectLightingControls(s);
         const bool local_exposure_active = s.rt_gi_eye && s.rt_eye_local;
         ImGui::BeginDisabled(!local_exposure_active);
         bool show_gain_map = s.rt_debug_local_exposure_map;
@@ -3759,13 +3912,6 @@ void PathTracingControls(BbSettings::Values& s) {
         }
         Hint("When a diffuse bounce would count the visible triangle as a floor, it searches "
              "behind it for a real floor. Applies for this session.");
-        bool diffuse_picture = s.rt_debug_diffuse_picture;
-        if (ImGui::Checkbox("Use the previous frame for diffuse bounces", &diffuse_picture)) {
-            LogToggle("Use the previous frame for diffuse bounces", diffuse_picture);
-            s.rt_debug_diffuse_picture = diffuse_picture;
-        }
-        Hint("Uses lighting from the previous frame when a diffuse ray hits a visible surface. "
-             "Applies for this session.");
         bool keep_near_uv = s.rt_debug_keep_near_uv;
         if (ImGui::Checkbox("Keep nearby surface textures", &keep_near_uv)) {
             LogToggle("Keep nearby surface textures", keep_near_uv);
@@ -3822,6 +3968,7 @@ void PathTracingControls(BbSettings::Values& s) {
         ImGui::EndDisabled(); // path tracing off
 
         // The RT scene's own view needs only the scene, so it works with path tracing off.
+        const bool rt_started = s.rt_supported && s.startup_rt_shadows;
         ImGui::BeginDisabled(!rt_started);
         {
             bool show_rt_depth = s.debug_view == BbSettings::DebugRtDepth;
@@ -3863,12 +4010,10 @@ void PathTracingControls(BbSettings::Values& s) {
              "only its live lamps and the moon remain. Hide the game's baked reflections: the "
              "same for its baked reflections. Measure: every 120 frames, logs the baked light at "
              "the right-clicked point and the sun pass's lights. Not saved.");
-        ImGui::Unindent();
-    } else {
-        CancelSunMark(s);
     }
-#endif
+    ImGui::EndChild();
 }
+#endif
 
 void DisplayControls(BbSettings::Values& s) {
     ImGui::SeparatorText("Frame generation");
@@ -4249,7 +4394,7 @@ void Menu() {
     OtherControls(s);
     ImGui::Spacing();
 #else
-    bool path_tab_visible = false;
+    bool world_editor_visible = false;
     bool compare = false;
     if (ImGui::BeginTabBar("Settings tabs")) {
         // Scrolling a long section must leave the tab bar and shared actions in reach.
@@ -4264,8 +4409,9 @@ void Menu() {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Path tracing")) {
-            path_tab_visible = ImGui::BeginChild("Path tracing", content_size);
-            if (path_tab_visible) PathTracingControls(s);
+            if (ImGui::BeginChild("Path tracing", content_size)) {
+                PathTracingControls(s);
+            }
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
@@ -4276,9 +4422,18 @@ void Menu() {
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("World Editor")) {
+            world_editor_visible = WorldEditorTab(s, content_size);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Debug")) {
+            DebugTab(s, content_size);
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
     }
-    if (!path_tab_visible) CancelSunMark(s);
+    // Leaving the editor restores the saved sun mark before scene input is handled.
+    if (!world_editor_visible) CancelSunMark(s);
     s.post.compare = keep_open && compare;
     RestartControls(s);
 #endif

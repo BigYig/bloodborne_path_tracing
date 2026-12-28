@@ -90,6 +90,7 @@ RT_FLAG(PathTestNoMoonRay, 4)   // the moon's light without its shadow ray
 RT_FLAG(PathTestRejectSelfFloor, 5) // Debug: skip the visible triangle in the floor test
 RT_FLAG(PathPreciseOrigins, 6) // start the first diffuse ray on its visible triangle
 RT_FLAG(PathTestReflectOrigins, 7) // start rough reflection rays on the visible triangle
+RT_FLAG(PathTestR2, 8) // spread first-bounce directions across frames
 
 #undef RT_FLAG
 #ifdef __cplusplus

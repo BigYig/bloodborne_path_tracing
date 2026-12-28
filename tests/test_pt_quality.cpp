@@ -87,6 +87,29 @@ int main() {
     Expect(!v.rt_path && !v.rt_shadows, "stock lighting on clean load");
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
            "prefer RR without claiming it is running");
+#ifndef BB_PT_PUBLIC
+    Expect(v.rt_light_sampling == LightSampling::Standard &&
+               v.rt_active_light_sampling == LightSampling::Standard,
+           "light sampling defaults to Standard");
+    Expect(v.rt_restir_sky_gain == 1.0f, "ReSTIR skylight defaults to 1x");
+    v.rt_light_sampling = LightSampling::RestirGi;
+    v.rt_active_light_sampling = LightSampling::R2;
+    v.rt_restir_sky_gain = 2.0f;
+    const auto indirect_is_neutral = [](const Values& values) {
+        return values.rt_debug_indirect_strength == 1.0f &&
+               values.rt_debug_bounce_brightness == 1.0f && values.rt_debug_bounce_colour == 0.0f &&
+               values.rt_debug_sky_bounce == 1.0f && values.rt_debug_sun_bounce == 1.0f &&
+               values.rt_debug_lamp_bounce == 1.0f;
+    };
+    const Values defaults;
+    Expect(indirect_is_neutral(defaults) && indirect_is_neutral(v), "indirect lighting defaults");
+    v.rt_debug_indirect_strength = 0.5f;
+    v.rt_debug_bounce_brightness = 2.0f;
+    v.rt_debug_bounce_colour = 0.5f;
+    v.rt_debug_sky_bounce = 0.0f;
+    v.rt_debug_sun_bounce = 1.5f;
+    v.rt_debug_lamp_bounce = 2.0f;
+#endif
     Expect(!v.rt_sprite_probe_indirect[0], "no circular particle picked on startup");
     SelectPtQuality(Low);
     Check(Low, low);
@@ -98,11 +121,34 @@ int main() {
     Check(Custom, low);
     SelectPtQuality(Ultra);
     Check(Ultra, ultra);
+#ifndef BB_PT_PUBLIC
+    Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
+           "quality preserves the sampling and skylight comparison");
+    Save();
+    {
+        std::ifstream file(path);
+        const std::string ini{std::istreambuf_iterator<char>(file), {}};
+        Expect(ini.find("light_sampling") == std::string::npos, "light sampling is session-only");
+        Expect(ini.find("restir_sky_gain") == std::string::npos, "ReSTIR skylight is session-only");
+        for (const char* key : {"rt_debug_indirect_strength", "rt_debug_bounce_brightness",
+                                "rt_debug_bounce_colour", "rt_debug_sky_bounce",
+                                "rt_debug_sun_bounce", "rt_debug_lamp_bounce"}) {
+            Expect(ini.find(key) == std::string::npos, "indirect lighting is session-only");
+        }
+    }
+#endif
 
     // An explicit filter choice survives reload. A different profile starts with a fresh status.
     std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\n";
     Load();
     Expect(v.rt_path_denoiser == 0, "explicit built-in denoising with DLSS");
+#ifndef BB_PT_PUBLIC
+    Expect(v.rt_light_sampling == LightSampling::Standard &&
+               v.rt_active_light_sampling == LightSampling::Standard,
+           "a new session clears light sampling selection and status");
+    Expect(v.rt_restir_sky_gain == 1.0f, "a new session resets ReSTIR skylight to 1x");
+    Expect(indirect_is_neutral(v), "a new session resets indirect lighting");
+#endif
     Save();
     v.rt_path_denoiser = 1;
     Load();

@@ -15,10 +15,12 @@ enum class ResourceType : std::uint32_t;
 
 namespace Vulkan {
 
+enum class NrdSignal { Diffuse, Specular };
+
 class RtNrd {
 public:
     RtNrd(vk::PhysicalDevice physical_device, vk::Device device, VmaAllocator_T* allocator,
-          bool half = false);
+          bool half = false, NrdSignal signal = NrdSignal::Diffuse);
     ~RtNrd();
 
     // Record on one ordered compute-capable queue. Keep this object alive until the last

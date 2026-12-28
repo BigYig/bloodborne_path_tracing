@@ -177,6 +177,18 @@ int main() {
     using BbSettings::ActiveDenoiser;
     assert(text.find("Denoiser inactive") != std::string::npos);
     assert(text.find("Active denoiser:") == std::string::npos);
+#ifdef BB_PT_PUBLIC
+    assert(text.find("Light sampling") == std::string::npos);
+    assert(text.find("ReSTIR skylight") == std::string::npos);
+#else
+    using BbSettings::LightSampling;
+    constexpr const char* light_sampling = "Light sampling";
+    constexpr const char* restir_skylight = "ReSTIR skylight";
+    assert(text.find(light_sampling) != std::string::npos);
+    assert(text.find(restir_skylight) == std::string::npos);
+    assert(s.rt_light_sampling == LightSampling::Standard);
+    assert(text.find("Light sampling inactive") != std::string::npos);
+#endif
     s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
     s.rt_rr_problem = "Choose DLSS as the upscaler to use Ray Reconstruction.";
     text = Frame();
@@ -185,6 +197,10 @@ int main() {
     text = choose_combo("Denoiser", "Built-in");
     assert(s.rt_path_denoiser == 0 && s.rt_quality == BbSettings::PtQuality::Low);
     assert(text.find("Choose DLSS as the upscaler") == std::string::npos);
+#ifndef BB_PT_PUBLIC
+    assert(text.find("Built-in denoising always uses Standard sampling.") != std::string::npos);
+    check_disabled_combo(light_sampling);
+#endif
     choose_combo("Denoiser", "DLSS Ray Reconstruction");
     assert(s.rt_path_denoiser == 1 && s.rt_quality == BbSettings::PtQuality::Low);
     s.upscaler = BbSettings::UpscalerDlss;
@@ -193,6 +209,28 @@ int main() {
     text = Frame();
     assert(text.find("Active denoiser: DLSS Ray Reconstruction") != std::string::npos);
     assert(text.find("Active denoiser: Built-in") == std::string::npos);
+#ifndef BB_PT_PUBLIC
+    text = choose_combo(light_sampling, "R2");
+    assert(s.rt_light_sampling == LightSampling::R2 && s.rt_path_denoiser == 1);
+    s.rt_active_light_sampling = LightSampling::R2;
+    assert(Frame().find("Active light sampling: R2") != std::string::npos);
+    text = choose_combo(light_sampling, "Adaptive");
+    assert(text.find("Active light sampling: R2") != std::string::npos);
+    assert(text.find("warming up or unavailable") != std::string::npos);
+    s.rt_active_light_sampling = LightSampling::Adaptive;
+    text = Frame();
+    assert(text.find("Active light sampling: Adaptive") != std::string::npos);
+    assert(s.rt_light_sampling == LightSampling::Adaptive && s.rt_path_denoiser == 1);
+    assert(s.rt_quality == BbSettings::PtQuality::Low && s.upscaler == BbSettings::UpscalerDlss);
+    assert(text.find(restir_skylight) == std::string::npos);
+    text = choose_combo(light_sampling, "ReSTIR GI");
+    assert(s.rt_light_sampling == LightSampling::RestirGi && s.rt_path_denoiser == 1);
+    assert(text.find(restir_skylight) != std::string::npos);
+    assert(text.find("Active light sampling: Adaptive") != std::string::npos);
+    assert(text.find("warming up or unavailable") != std::string::npos);
+    s.rt_active_light_sampling = LightSampling::RestirGi;
+    assert(Frame().find("Active light sampling: ReSTIR GI") != std::string::npos);
+#endif
     constexpr const char* dof_label = "Depth of field (DoF)";
     constexpr const char* live_label = "Live resolution changes";
     const auto* dof = std::find_if(std::begin(BbSettings::Effects), std::end(BbSettings::Effects),
@@ -216,7 +254,18 @@ int main() {
     text = Frame();
     assert(text.find("Apply and restart") == std::string::npos);
     tab("Path tracing");
-    choose_combo("Denoiser", "Built-in");
+#ifndef BB_PT_PUBLIC
+    constexpr float test_restir_sky_gain = 2.0f;
+    s.rt_restir_sky_gain = test_restir_sky_gain;
+#endif
+    text = choose_combo("Denoiser", "Built-in");
+#ifndef BB_PT_PUBLIC
+    check_disabled_combo(light_sampling);
+    assert(s.rt_light_sampling == LightSampling::RestirGi);
+    assert(s.rt_restir_sky_gain == test_restir_sky_gain);
+    assert(text.find(restir_skylight) == std::string::npos);
+    assert(text.find("Built-in denoising always uses Standard sampling.") != std::string::npos);
+#endif
     text = tab("Graphics");
     assert(text.find("Ray Reconstruction uses live resolution.") == std::string::npos);
     assert(text.find("[x] Depth of field (DoF)") != std::string::npos);
@@ -229,7 +278,14 @@ int main() {
     activate(dof_label);
     assert(dof_saved);
     tab("Path tracing");
-    choose_combo("Denoiser", "DLSS Ray Reconstruction");
+    text = choose_combo("Denoiser", "DLSS Ray Reconstruction");
+#ifndef BB_PT_PUBLIC
+    assert(text.find(restir_skylight) != std::string::npos);
+    assert(s.rt_restir_sky_gain == test_restir_sky_gain);
+    s.rt_restir_sky_gain = 1.0f;
+    text = choose_combo(light_sampling, "Adaptive");
+    assert(text.find(restir_skylight) == std::string::npos);
+#endif
     BbOverlay::TogglePathTracing();
     text = tab("Graphics");
     assert(text.find("Ray Reconstruction uses live resolution.") == std::string::npos);
@@ -247,6 +303,10 @@ int main() {
     assert(text.find("Last path-traced frame was unfiltered.") != std::string::npos);
     assert(text.find("Ray Reconstruction could not run for this frame.") != std::string::npos);
     assert(text.find("Active denoiser:") == std::string::npos);
+#ifndef BB_PT_PUBLIC
+    assert(text.find("Light sampling inactive") != std::string::npos);
+    assert(text.find("Active light sampling:") == std::string::npos);
+#endif
     s.upscaler = upscaler;
     s.rt_rr_problem = nullptr;
     s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
@@ -257,10 +317,44 @@ int main() {
     assert(s.rt_path_denoiser == 2 && s.upscaler == upscaler);
     assert(text.find("Active denoiser: Built-in") != std::string::npos);
     assert(text.find("NRD-SH unavailable: Half-rate bouncing is enabled.") != std::string::npos);
+    assert(text.find("Light sampling unavailable. Built-in fallback uses Standard.") != std::string::npos);
+    assert(text.find("Active light sampling:") == std::string::npos);
+    assert(s.rt_light_sampling == LightSampling::Adaptive);
     s.rt_active_denoiser = ActiveDenoiser::Nrd;
+    s.rt_active_light_sampling = LightSampling::Standard;
     text = Frame();
     assert(text.find("Active denoiser: NVIDIA NRD-SH (diffuse)") != std::string::npos);
     assert(text.find("NRD-SH unavailable") == std::string::npos);
+    assert(text.find("Active light sampling: Standard") != std::string::npos);
+    assert(text.find("warming up or unavailable") != std::string::npos);
+    s.rt_active_light_sampling = LightSampling::Adaptive;
+    assert(Frame().find("Active light sampling: Adaptive") != std::string::npos);
+    text = choose_combo(light_sampling, "ReSTIR GI");
+    assert(s.rt_light_sampling == LightSampling::RestirGi && s.rt_path_denoiser == 2);
+    assert(text.find(restir_skylight) != std::string::npos);
+    s.rt_active_light_sampling = LightSampling::RestirGi;
+    assert(Frame().find("Active light sampling: ReSTIR GI") != std::string::npos);
+    // A request alone must never claim that specular filtering ran.
+    constexpr const char* nrd_reflections = "NRD opaque reflections (debug)";
+    assert(text.find(nrd_reflections) != std::string::npos && !s.rt_debug_nrd_reflections);
+    s.rt_nrd_problem = "No reflection guides.";
+    activate(nrd_reflections);
+    text = Frame();
+    assert(s.rt_debug_nrd_reflections && s.rt_path_denoiser == 2 && s.upscaler == upscaler);
+    assert(text.find("NRD reflections inactive: No reflection guides.") != std::string::npos);
+    s.rt_nrd_problem = nullptr;
+    s.rt_nrd_reflections_active = true;
+    text = Frame();
+    assert(text.find("Active denoiser: NVIDIA NRD-SH (diffuse + reflections)") != std::string::npos);
+    assert(text.find("NRD reflections inactive") == std::string::npos);
+    choose_combo(light_sampling, "R2");
+    assert(s.rt_light_sampling == LightSampling::R2 && s.rt_debug_nrd_reflections &&
+           s.rt_path_denoiser == 2 && s.upscaler == upscaler);
+    activate(nrd_reflections);
+    s.rt_nrd_reflections_active = false;
+    assert(s.rt_light_sampling == LightSampling::R2 && !s.rt_debug_nrd_narrow && !s.rt_debug_nrd_detail);
+    choose_combo(light_sampling, "Adaptive");
+    assert(!s.rt_debug_nrd_reflections);
     constexpr const char* nrd_filter = "Narrow NRD prepass (debug)";
     assert(text.find(nrd_filter) != std::string::npos && !s.rt_debug_nrd_narrow);
     constexpr const char* nrd_detail = "NRD directional detail and re-jitter (debug)";
@@ -273,6 +367,8 @@ int main() {
     assert(!s.rt_debug_nrd_detail && s.rt_debug_nrd_narrow);
     text = choose_combo("Denoiser", "DLSS Ray Reconstruction");
     assert(text.find(nrd_filter) == std::string::npos && text.find(nrd_detail) == std::string::npos);
+    assert(text.find(nrd_reflections) == std::string::npos);
+    assert(text.find(light_sampling) != std::string::npos && s.rt_light_sampling == LightSampling::Adaptive);
     s.rt_nrd_problem = nullptr;
     s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
 #endif
@@ -312,16 +408,21 @@ int main() {
     assert(!s.rt_foliage && !s.rt_leaf_light && !s.rt_foliage_solid);
     assert(text.find("Light bounces") == std::string::npos);
     assert(text.find("Mesh marks") == std::string::npos);
+    assert(text.find("Overall indirect strength") == std::string::npos);
+    assert(text.find("Reset indirect lighting") == std::string::npos);
 #ifdef BB_PT_PUBLIC
     assert(text.find("World Editor") == std::string::npos);
+    assert(text.find("Bounce colour retention") == std::string::npos);
+    assert(text.find("Show RT geometry") == std::string::npos);
     assert(text.find("Show hidden meshes") == std::string::npos);
     assert(text.find("The game's sprites and overlays") == std::string::npos);
     assert(text.find("Stabilize rough reflections") == std::string::npos);
 #else
-    assert(text.find("World Editor") != std::string::npos);
-    Frame(window->GetID("World Editor"), window);
-    const auto editor = Frame();
+    assert(text.find("Show local exposure gain map") == std::string::npos);
+    assert(text.find("Path tracing view") == std::string::npos);
+    const auto editor = tab("World Editor");
     assert(editor.find("Mesh marks") != std::string::npos);
+    assert(editor.find("Reset indirect lighting") == std::string::npos);
     constexpr const char* highlight = "Highlight the picked mesh##pt";
     assert(!s.rt_pick_tint);
     activate(highlight);
@@ -354,9 +455,85 @@ int main() {
     assert(editor.find("Water surface view") != std::string::npos);
     assert(editor.find("Path-traced water") == std::string::npos);
     check_moved_controls(editor, false);
-    assert(editor.find("Show local exposure gain map") != std::string::npos);
+    assert(editor.find("Show local exposure gain map") == std::string::npos);
+    assert(editor.find("Path tracing view") == std::string::npos);
+    assert(editor.find("The game's own fog") != std::string::npos);
+    assert(editor.find("Far haze density") != std::string::npos);
+
+    // The editor keeps the pending mark until another tab cancels it.
+    s.rt_sun_action = 0;
+    BbOverlay::sun_marking = true;
+    Frame();
+    assert(BbOverlay::sun_marking && s.rt_sun_action == 0);
+    text = tab("Debug");
+    assert(!BbOverlay::sun_marking && s.rt_sun_action == 7);
+    assert(text.find("Mesh marks") == std::string::npos);
+    assert(text.find("PT Quality") == std::string::npos);
+    constexpr const char* reset_indirect = "Reset indirect lighting";
+    constexpr const char* diffuse_picture = "Use the previous frame for diffuse bounces";
+    constexpr const char* picture_paused = "Previous-frame bounces are paused";
+    assert(s.rt_path_denoiser == 1);
+    const auto saved_sampling = s.rt_light_sampling.load();
+    const auto active_sampling = s.rt_active_light_sampling.load();
+    const auto active_denoiser = s.rt_active_denoiser.load();
+    s.rt_active_denoiser = ActiveDenoiser::RayReconstruction;
+    for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
+                            LightSampling::RestirGi}) {
+        s.rt_light_sampling = s.rt_active_light_sampling = mode;
+        text = Frame();
+        for (const char* label : {"Indirect lighting", "Overall indirect strength",
+                                  "Bounce surface brightness", "Bounce colour retention",
+                                  "Skylight contribution", "Sun/moon bounce", "Lamp bounce",
+                                  reset_indirect}) {
+            assert(text.find(label) != std::string::npos);
+        }
+    }
+    s.rt_light_sampling = saved_sampling;
+    s.rt_active_light_sampling = active_sampling;
+    s.rt_active_denoiser = active_denoiser;
+
+    const bool saved_picture = s.rt_debug_diffuse_picture;
+    s.rt_debug_diffuse_picture = true;
+    assert(Frame().find(std::string("[x] ") + diffuse_picture) != std::string::npos);
+    for (auto* source : {&s.rt_debug_indirect_strength, &s.rt_debug_sun_bounce,
+                         &s.rt_debug_lamp_bounce}) {
+        *source = 0.5f;
+        text = Frame();
+        assert(text.find(picture_paused) != std::string::npos);
+        assert(text.find(std::string("[ ] ") + diffuse_picture) != std::string::npos);
+        activate(diffuse_picture);
+        assert(s.rt_debug_diffuse_picture);
+        *source = 1.0f;
+    }
+    s.rt_debug_indirect_strength = s.rt_debug_sun_bounce = s.rt_debug_lamp_bounce = 0.75f;
+    s.rt_debug_bounce_brightness = s.rt_debug_sky_bounce = 1.25f;
+    s.rt_debug_bounce_colour = 0.25f;
+    activate(reset_indirect);
+    assert(s.rt_debug_indirect_strength == 1.0f && s.rt_debug_bounce_brightness == 1.0f &&
+           s.rt_debug_bounce_colour == 0.0f && s.rt_debug_sky_bounce == 1.0f &&
+           s.rt_debug_sun_bounce == 1.0f && s.rt_debug_lamp_bounce == 1.0f);
+    text = Frame();
+    assert(text.find(picture_paused) == std::string::npos);
+    assert(text.find(std::string("[x] ") + diffuse_picture) != std::string::npos);
+    s.rt_debug_diffuse_picture = saved_picture;
+    constexpr const char* gain_map = "Show local exposure gain map";
     constexpr const char* stabilize = "Stabilize rough reflections";
-    assert(editor.find(stabilize) != std::string::npos);
+    constexpr const char* path_view = "Path tracing view";
+    constexpr const char* rt_geometry = "Show RT geometry";
+    constexpr const char* baked_light = "Hide the game's baked light";
+    constexpr const char* baked_reflections = "Hide the game's baked reflections";
+    constexpr const char* measure_baked = "Measure the game's baked light (log)";
+    assert(text.find(gain_map) != std::string::npos);
+    assert(text.find(stabilize) != std::string::npos);
+    assert(text.find(rt_geometry) != std::string::npos);
+    assert(text.find(baked_light) != std::string::npos);
+    assert(text.find(baked_reflections) != std::string::npos);
+    assert(text.find(measure_baked) != std::string::npos);
+    assert(s.rt_path_view == 0);
+    choose_combo(path_view, "Indirect light only");
+    assert(s.rt_path_view == 2);
+    choose_combo(path_view, "All light");
+    assert(s.rt_path_view == 0);
     assert(s.rt_reflect && s.rt_debug_stable_reflections);
     activate(stabilize);
     assert(!s.rt_debug_stable_reflections);
@@ -366,16 +543,20 @@ int main() {
     s.rt_reflect = true;
     activate(stabilize);
     assert(s.rt_debug_stable_reflections);
-    assert(editor.find("The game's own fog") != std::string::npos);
-    assert(editor.find("Far haze density") != std::string::npos);
-    // Switching away from the editor must restore an unfinished sun mark.
+    assert(tab("World Editor").find("Mesh marks") != std::string::npos);
+    s.rt_sun_action = 0;
     BbOverlay::sun_marking = true;
-    text = tab("Post-processing");
+    text = tab("Path tracing");
     assert(!BbOverlay::sun_marking && s.rt_sun_action == 7);
+    assert(text.find("Mesh marks") == std::string::npos);
+    assert(text.find(path_view) == std::string::npos);
+
+    text = tab("Post-processing");
     assert(text.find("Sharpening (RCAS)") != std::string::npos);
     assert(text.find("After tone mapping") != std::string::npos);
     assert(!s.post.sharpness);
-    assert(text.find("World Editor") == std::string::npos);
+    assert(text.find("Mesh marks") == std::string::npos);
+    assert(text.find(gain_map) == std::string::npos);
     assert(text.find("PT Quality") == std::string::npos);
     assert(text.find("Upscaler") == std::string::npos);
     check_exposure_controls(text, true);
@@ -424,7 +605,6 @@ int main() {
     BbOverlay::SetOpen(true);
     text = tab("Path tracing");
     assert(text.find("Sharpening (RCAS)") == std::string::npos);
-    activate("World Editor");
 #endif
     text = choose_quality("Custom");
     check_sample_controls(text, true);
@@ -454,11 +634,10 @@ int main() {
     activate(keep_game_fog);
     assert(s.rt_keep_game_fog);
 #ifndef BB_PT_PUBLIC
-    activate("World Editor");
-    text = Frame();
+    text = tab("World Editor");
     assert(text.find("Keep game's own fog overrides") != std::string::npos);
     assert(text.find("Far haze density") != std::string::npos);
-    activate("World Editor");
+    tab("Path tracing");
 #endif
     activate(keep_game_fog);
     assert(!s.rt_keep_game_fog);
@@ -538,6 +717,50 @@ int main() {
     text = Frame();
     assert(text.find("Denoiser inactive") != std::string::npos);
     assert(text.find("Active denoiser:") == std::string::npos);
+#ifndef BB_PT_PUBLIC
+    assert(text.find("Light sampling inactive") != std::string::npos);
+    assert(text.find("Active light sampling:") == std::string::npos);
+    assert(s.rt_light_sampling == LightSampling::Adaptive);
+    check_disabled_combo(light_sampling);
+
+    // An existing RT scene can still be inspected with path tracing off.
+    tab("Debug");
+    check_disabled_combo(path_view);
+    s.rt_debug_indirect_strength = 0.5f;
+    Frame();
+    activate(reset_indirect);
+    assert(s.rt_debug_indirect_strength == 0.5f);
+    s.ResetIndirectLighting();
+    const bool stable_before = s.rt_debug_stable_reflections;
+    s.rt_path_restart = false;
+    activate(stabilize);
+    activate(gain_map);
+    activate("Restart lighting");
+    assert(s.rt_debug_stable_reflections == stable_before);
+    assert(!s.rt_debug_local_exposure_map && !s.rt_path_restart && s.rt_path_view == 0);
+    const auto toggle_scene_debug = [&] {
+        for (const char* label : {rt_geometry, baked_light, baked_reflections, measure_baked}) {
+            activate(label);
+        }
+    };
+    const auto check_scene_debug = [&](bool enabled) {
+        assert(s.debug_view == (enabled ? BbSettings::DebugRtDepth : BbSettings::DebugNone));
+        assert(s.rt_hide_baked_diffuse == enabled);
+        assert(s.rt_hide_baked_specular == enabled);
+        assert(s.rt_measure_baked == enabled);
+    };
+    check_scene_debug(false);
+    s.startup_rt_shadows = false;
+    Frame();
+    toggle_scene_debug();
+    check_scene_debug(false);
+    s.startup_rt_shadows = true;
+    Frame();
+    toggle_scene_debug();
+    check_scene_debug(true);
+    toggle_scene_debug();
+    check_scene_debug(false);
+#endif
     text = tab("Graphics");
     assert(text.find("Path tracing replaces the game's ambient occlusion.") == std::string::npos);
     assert(text.find("[x] Ambient occlusion (SSAO)") != std::string::npos);

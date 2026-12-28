@@ -49,6 +49,22 @@ inline bool UsesHostSharpen(int upscaler, bool active) {
     return active && (upscaler == UpscalerFsr411 || upscaler == UpscalerFsr412);
 }
 enum class PtQuality { Low, Med, High, Ultra, Custom };
+#ifndef BB_PT_PUBLIC
+enum class LightSampling { Standard, R2, Adaptive, RestirGi };
+constexpr const char* LightSamplingName(LightSampling mode) {
+    switch (mode) {
+    case LightSampling::Standard: return "Standard";
+    case LightSampling::R2: return "R2";
+    case LightSampling::Adaptive: return "Adaptive";
+    case LightSampling::RestirGi: return "ReSTIR GI";
+    }
+    return "Standard";
+}
+// The previous frame mixes light sources and would feed an adjusted output back into its input.
+constexpr bool AllowsDiffusePicture(float strength, float sun, float lamp) {
+    return strength == 1.0f && sun == 1.0f && lamp == 1.0f;
+}
+#endif
 /// What filtered the last frame. A skipped RR dispatch can leave raw lighting for one frame.
 enum class ActiveDenoiser { Inactive, BuiltIn, RayReconstruction, Unfiltered, Nrd };
 constexpr ActiveDenoiser FrameDenoiser(bool traced, bool raw_light, bool rr_evaluated,
@@ -994,11 +1010,37 @@ struct Values {
     std::atomic<ActiveDenoiser> rt_active_denoiser{ActiveDenoiser::Inactive};
     std::atomic<const char*> rt_rr_problem{nullptr};
     std::atomic<const char*> rt_nrd_problem{nullptr};
+#ifndef BB_PT_PUBLIC
+    // Keep the session preference separate from the sampler used on the last frame.
+    std::atomic<LightSampling> rt_light_sampling{LightSampling::Standard};
+    std::atomic<LightSampling> rt_active_light_sampling{LightSampling::Standard};
+    // Start at the original skylight strength for each session's comparison.
+    std::atomic<float> rt_restir_sky_gain{1.0f};
+    // Keep indirect lighting comparisons session-only so each load starts at the baseline.
+    std::atomic<float> rt_debug_indirect_strength{1.0f};
+    std::atomic<float> rt_debug_bounce_brightness{1.0f};
+    std::atomic<float> rt_debug_bounce_colour{0.0f};
+    std::atomic<float> rt_debug_sky_bounce{1.0f};
+    std::atomic<float> rt_debug_sun_bounce{1.0f};
+    std::atomic<float> rt_debug_lamp_bounce{1.0f};
+
+    void ResetIndirectLighting() {
+        rt_debug_indirect_strength = 1.0f;
+        rt_debug_bounce_brightness = 1.0f;
+        rt_debug_bounce_colour = 0.0f;
+        rt_debug_sky_bounce = 1.0f;
+        rt_debug_sun_bounce = 1.0f;
+        rt_debug_lamp_bounce = 1.0f;
+    }
+#endif
 #ifdef BB_NRD
     // Session-only comparison. Changing the prepass radius resets NRD history.
     std::atomic<bool> rt_debug_nrd_narrow{false};
     // Resolve the same denoised diffuse signal with directional detail for this session.
     std::atomic<bool> rt_debug_nrd_detail{false};
+    // Keep the session request separate from the last successful reflection dispatch.
+    std::atomic<bool> rt_debug_nrd_reflections{false};
+    std::atomic<bool> rt_nrd_reflections_active{false};
 #endif
     /// Hide baked diffuse (G-buffer 4) or specular (G-buffer 5 RGB) before the ambient pass.
     /// BB_RT_MEASURE enables periodic statistics for both buffers at startup.

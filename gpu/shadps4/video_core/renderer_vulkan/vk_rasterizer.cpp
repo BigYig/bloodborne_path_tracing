@@ -1656,6 +1656,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bool nrd_ran = false;
 #ifdef BB_NRD
         nrd_ran = rt_path_recorded && rt_bounce && rt_bounce->NrdRan();
+        settings.rt_nrd_reflections_active = nrd_ran && rt_bounce->NrdReflectionsRan();
         settings.rt_nrd_problem =
             rt_path_recorded && rt_bounce ? rt_bounce->NrdProblem() : nullptr;
 #endif
@@ -1670,6 +1671,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         settings.rt_rr_problem = rt_rr_frame_problem;
         settings.rt_active_denoiser = active_denoiser;
 #ifndef BB_PT_PUBLIC
+        // If RR could not evaluate, the active denoiser already reports that fallback.
+        const bool sampled = active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction ||
+                             active_denoiser == BbSettings::ActiveDenoiser::Nrd;
+        settings.rt_active_light_sampling = sampled && rt_bounce ? rt_bounce->SamplingUsed()
+                                                                : BbSettings::LightSampling::Standard;
         settings.post.graded = rt_grade_recorded;
         rt_grade_recorded = false;
 #endif

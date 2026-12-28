@@ -30,7 +30,7 @@ if(WIN32 AND BB_PT_BUILD STREQUAL "dev" AND EXISTS "${BB_NRD_SDK}/Include/NRD.h"
             message(FATAL_ERROR "Incomplete optional NRD SDK, missing ${input}")
         endif()
     endforeach()
-    message(STATUS "Diffuse NRD-SH enabled")
+    message(STATUS "NRD-SH enabled")
 endif()
 
 set(CMAKE_CXX_STANDARD 23)
@@ -136,6 +136,11 @@ function(add_host_shader FILENAME SHADER_NAME)
     set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
     string(TOUPPER ${SHADER_NAME} SYMBOL)
     set(DEFINES ${ARGN})
+    # Only diffuse rays and their cache updates need the source multipliers.
+    if (BB_PT_BUILD STREQUAL "dev" AND FILENAME STREQUAL "rt_bounce.comp" AND
+        (("TRACE=1" IN_LIST DEFINES AND "PATH=1" IN_LIST DEFINES) OR "CACHE_UPDATE=1" IN_LIST DEFINES))
+        list(APPEND DEFINES INDIRECT_LIGHTING=1)
+    endif()
     list(TRANSFORM DEFINES PREPEND "-D")
     add_custom_command(OUTPUT ${OUT}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
@@ -241,11 +246,28 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
+if (BB_PT_BUILD STREQUAL "dev")
+    # RR sampling variants work without the optional NRD SDK.
+    add_host_shader(rt_bounce.comp rt_bounce_path_r2_comp TRACE=1 PATH=1 NO_PROBES=1 R2_SAMPLING=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_r2_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 R2_SAMPLING=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_rr_adaptive_comp TRACE=1 PATH=1 NO_PROBES=1 RR_ADAPTIVE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_rr_adaptive_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_ADAPTIVE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_sampling_history_comp PATH=1 SAMPLING_HISTORY=1)
+    # Both denoisers use the same first-hit reservoirs. Only NRD consumes the selected guide.
+    add_host_shader(rt_bounce.comp rt_bounce_path_restir_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1 RESTIR_GI=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_restir_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1 RESTIR_GI=1)
+endif()
 if(BB_NRD)
-    # Only these trace variants write a guide. Standard and diagnostic shaders keep their ABI.
+    # NRD needs a first-hit guide for all sampling modes.
     add_host_shader(rt_bounce.comp rt_bounce_path_nrd_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_nrd_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1)
-    foreach(pass IN ITEMS prepare resolve)
+    # Prior diffuse history is sampled only in these optional first-bounce shaders.
+    add_host_shader(rt_bounce.comp rt_bounce_path_nrd_adaptive_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1 NRD_ADAPTIVE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_nrd_adaptive_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1 NRD_ADAPTIVE=1)
+    # Reflection variants share binding 72. Only these two see the extra per-cell records.
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_nrd_comp REFLECT=1 NRD_REFLECT=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_final_nrd_comp REFLECT_FINAL=1 NRD_REFLECT=1)
+    foreach(pass IN ITEMS prepare resolve spec_prepare spec_resolve)
         set(out "${SHADER_DIR}/rt_nrd_${pass}_comp.h")
         string(TOUPPER "${pass}" mode)
         add_custom_command(OUTPUT "${out}"

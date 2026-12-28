@@ -36,6 +36,15 @@
 #include "video_core/host_shaders/rt_bounce_path_filter_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_final_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_temporal_comp.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_rr_adaptive_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_rr_adaptive_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_restir_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_restir_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_sampling_history_comp.h"
+#endif
 #include "video_core/host_shaders/rt_bounce_particle_volume_comp.h"
 #include "video_core/host_shaders/rt_bounce_pre_effects_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_comp.h"
@@ -97,6 +106,18 @@ static_assert(offsetof(RtBounce::FrameData, lights) == FrameHeader);
 /// 3 x MaxLights vec4 of `lights`.
 constexpr u32 FrameShapes = FrameHeader + 48 * RtBounce::MaxLights;
 static_assert(offsetof(RtBounce::FrameData, lamp_shapes) == FrameShapes);
+
+#ifndef BB_PT_PUBLIC
+// Three nine-bit percentages fit in the spare sky-shape word. The marker keeps the
+// bit pattern a normal float and distinguishes zero light from the neutral sentinel.
+constexpr u32 BounceSourceBits(float sky, float sun, float lamps) {
+    const auto percent = [](float x) { return u32(x * 100.0f + 0.5f); };
+    if (sky == 1.0f && sun == 1.0f && lamps == 1.0f) return 0;
+    return 0x20000000u | percent(sky) | (percent(sun) << 9) | (percent(lamps) << 18);
+}
+static_assert(BounceSourceBits(1, 1, 1) == 0 && BounceSourceBits(0, 0, 0) == 0x20000000u);
+static_assert(BounceSourceBits(0.01f, 2.5f, 4) == (0x20000001u | (250u << 9) | (400u << 18)));
+#endif
 
 /// An area light's shape in the lamp table (FrameData::lamp_shapes; docs/RT_SHADOWS.md, "Area
 /// lights"): the unit normal of the lit face with 1/reach^2, then the half-width and half-height
@@ -231,7 +252,7 @@ struct PassPush {
     std::array<s32, 2> step; ///< CACHE_UPDATE uses x for the number of indirect rays per entry.
     s32 spacing = 0;    ///< BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter enabled.
     s32 no_history = 0; ///< TEMPORAL and REFLECT_FINAL: bit 0 discards history, bit 2 enables motion.
-    float metal = 1.0f; ///< REFLECT_FINAL: scales metals' reflections
+    float metal = 1.0f; ///< REFLECT_FINAL: metal reflectivity. RESTIR_GI: skylight gain.
     float glass_reflect = 1.0f; ///< REFLECT(_FINAL): scales see-through glass's reflection
     float glass_clear = 1.0f;   ///< REFLECT(_FINAL): the light behind the glass let through
     float mirror_f0 = 0.7f;     ///< REFLECT(_FINAL): mirrors' reflectance
@@ -829,6 +850,18 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     // BB_RT_PATH_SPAN: the trace pass's timeline (PATH_SPAN only).
     path_bindings.push_back(Binding(75, Type::eStorageBuffer));
     path_bindings.push_back(Binding(79, Type::eSampledImage));
+#ifdef BB_NRD
+    // Only the adaptive trace reads last frame's depth, normal and diffuse SH pair.
+    for (u32 binding = 86; binding <= 89; ++binding) {
+        path_bindings.push_back(Binding(binding, Type::eSampledImage));
+    }
+#endif
+#ifndef BB_PT_PUBLIC
+    // RR keeps its own geometry and light moments in a buffer, independent of the NRD textures.
+    path_bindings.push_back(Binding(90, Type::eStorageBuffer));
+    // ReSTIR GI reads the previous reservoir at 90 and writes the next at 91.
+    path_bindings.push_back(Binding(91, Type::eStorageBuffer));
+#endif
     build(path_bindings, sizeof(PassPush), RT_BOUNCE_PATH_COMP, path_layout, path_pipeline_layout,
           path_pipeline);
     if (capture_stats) {
@@ -1119,7 +1152,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
 #ifdef BB_NRD
-        || nrd_pass
+        || nrd_pass || nrd_reflections
 #endif
 #ifndef BB_PT_PUBLIC
         || water_color
@@ -1140,8 +1173,112 @@ RtBounce::~RtBounce() {
     }
 }
 
+#ifndef BB_PT_PUBLIC
+vk::Pipeline RtBounce::SamplingPass::Get(vk::Device device, vk::PipelineLayout layout,
+                                         std::span<const u32> code) {
+    if (failed) {
+        return {};
+    }
+    if (!pipeline) {
+        auto module = device.createShaderModuleUnique({.codeSize = code.size_bytes(),
+                                                       .pCode = code.data()});
+        if (module.result == vk::Result::eSuccess) {
+            auto result = device.createComputePipelineUnique(
+                {}, vk::ComputePipelineCreateInfo{
+                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                  .module = *module.value,
+                                  .pName = "main"},
+                        .layout = layout,
+                    });
+            if (result.result == vk::Result::eSuccess) {
+                pipeline = std::move(result.value);
+            }
+        }
+        if (!pipeline) {
+            failed = true;
+            std::printf("RT path: optional light sampling pipeline unavailable, using Standard\n");
+            return {};
+        }
+    }
+    return *pipeline;
+}
+#endif
+
 #ifdef BB_NRD
+void RtBounce::RetireNrdReflections() {
+    if (nrd_reflections) {
+        scheduler.DeferOperation([pass = std::move(nrd_reflections),
+                                  hits = std::move(nrd_reflection_hits)] {});
+    }
+}
+
+bool RtBounce::PrepareNrdReflections(vk::CommandBuffer cmd, vk::Extent2D cells,
+                                      vk::Pipeline& trace, vk::Pipeline& final_pass) {
+    if (nrd_reflections && nrd_reflections->Extent() != cells) {
+        RetireNrdReflections();
+    }
+    if (!nrd_reflections) {
+        nrd_reflections = std::make_unique<RtNrdPass>(
+            instance.GetPhysicalDevice(), instance.GetDevice(), instance.GetAllocator(), cells,
+            false, NrdSignal::Specular);
+        // Binding 72 starts with the usual hit distances, followed by five floats per cell.
+        const auto bytes = vk::DeviceSize(cells.width) * cells.height * 6 * sizeof(float);
+        nrd_reflection_hits = RtBuffer::Create(instance, bytes, {}, RtBuffer::Memory::Device);
+    }
+    if (!nrd_reflection_hits) {
+        nrd_problem = "Could not allocate the reflection guides.";
+        return false;
+    }
+    // Both variants must be available before the trace uses the extended buffer.
+    if (nrd_reflections->Prepare(cmd)) {
+        const auto guided = nrd_reflections->Reflect(*reflect_pipeline_layout, false);
+        const auto composite = nrd_reflections->Reflect(*reflect_final_pipeline_layout, true);
+        if (guided && composite) {
+            trace = guided;
+            final_pass = composite;
+            return true;
+        }
+    }
+    nrd_problem = nrd_reflections->Error();
+    return false;
+}
+
+bool RtBounce::ReserveNrdRestir(vk::DeviceSize bytes) {
+    if (nrd_restir_bytes >= bytes) {
+        return true;
+    }
+    if (nrd_restir_failed_bytes == bytes) {
+        return false;
+    }
+    // NRD still uses the built-in history, so reuse requires its own buffers.
+    std::array<std::unique_ptr<RtBuffer>, 2> history;
+    for (auto& buffer : history) {
+        buffer = RtBuffer::Create(instance, bytes, {}, RtBuffer::Memory::Device);
+        if (!buffer) {
+            nrd_restir_failed_bytes = bytes;
+            return false;
+        }
+    }
+    for (auto& buffer : nrd_restir_history) {
+        if (buffer) {
+            scheduler.DeferOperation([old = std::move(buffer)] {});
+        }
+    }
+    nrd_restir_history = std::move(history);
+    nrd_restir_bytes = bytes;
+    nrd_restir_failed_bytes = 0;
+    restir_history_valid = false;
+    return true;
+}
+
 void RtBounce::RetireNrd() {
+    RetireNrdReflections();
+    if (nrd_restir_bytes) {
+        scheduler.DeferOperation([history = std::move(nrd_restir_history)] {});
+        restir_history_valid = false;
+    }
+    nrd_restir_bytes = nrd_restir_failed_bytes = 0;
+    // Keep the last gain until the next trace so leaving NRD resets the built-in filter.
     if (nrd_pass) {
         // Earlier submissions still reference the guide, images, pipeline and descriptor sets.
         scheduler.DeferOperation([pass = std::move(nrd_pass), guide = std::move(nrd_guide)] {});
@@ -1150,13 +1287,19 @@ void RtBounce::RetireNrd() {
 #endif
 
 void RtBounce::OnFrameStart() {
+#ifndef BB_PT_PUBLIC
+    sampling_used = BbSettings::LightSampling::Standard;
+#endif
 #ifdef BB_NRD
     nrd_ran = false;
+    nrd_reflections_ran = false;
     nrd_problem = nullptr;
     const auto& denoising = BbSettings::Get();
     if (nrd_pass && (!denoising.rt_path || !denoising.rt_shadows ||
                      denoising.rt_path_denoiser != 2)) {
         RetireNrd();
+    } else if (nrd_reflections && (!denoising.rt_debug_nrd_reflections || !denoising.rt_reflect)) {
+        RetireNrdReflections();
     }
 #endif
     recorded = false;
@@ -2952,8 +3095,9 @@ bool RtBounce::ReservePath(u32 pixels) {
     const vk::DeviceSize n = pixels;
     path_raw = RtBuffer::Create(instance, n * 16, {}, RtBuffer::Memory::Device);
     path_spec_raw = RtBuffer::Create(instance, n * 8, {}, RtBuffer::Memory::Device);
-    path_history[0] = RtBuffer::Create(instance, n * 48, {}, RtBuffer::Memory::Device);
-    path_history[1] = RtBuffer::Create(instance, n * 48, {}, RtBuffer::Memory::Device);
+    for (auto& buffer : path_history) {
+        buffer = RtBuffer::Create(instance, n * PathHistoryRecordBytes, {}, RtBuffer::Memory::Device);
+    }
     path_filter[0] = RtBuffer::Create(instance, n * 16, {}, RtBuffer::Memory::Device);
     path_filter[1] = RtBuffer::Create(instance, n * 16, {}, RtBuffer::Memory::Device);
     // The list of close hits has room for a quarter of the pixels' paths. A path that does
@@ -2964,13 +3108,18 @@ bool RtBounce::ReservePath(u32 pixels) {
                                   vk::BufferUsageFlagBits::eIndirectBuffer |
                                       vk::BufferUsageFlagBits::eTransferDst,
                                   RtBuffer::Memory::Device);
+#ifndef BB_PT_PUBLIC
+    rr_history_valid = false;
+    restir_history_valid = false;
+#endif
     path_capacity = path_raw && path_spec_raw && path_history[0] && path_history[1] &&
                             path_filter[0] && path_filter[1] && path_close
                         ? pixels
                         : 0;
     path_history_valid = false;
     std::printf("RT path: buffers for %u pixels (%.0f MiB)%s\n", pixels,
-                double(n * (16 + 8 + 2 * 48 + 2 * 16) + close_bytes) / (1024.0 * 1024.0),
+                double(n * (16 + 8 + 2 * PathHistoryRecordBytes + 2 * 16) + close_bytes) /
+                    (1024.0 * 1024.0),
                 path_capacity ? "" : ", creation failed");
     return path_capacity != 0;
 }
@@ -3220,8 +3369,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     // Only a successful dispatch can supply history to the next frame. The first frame
     // since the previous Record is normal, and additional frames mean one was skipped.
-    const bool final_history_available =
-        reflect_final_history_valid && frames_without_record <= 1;
+    const bool missed_frame = frames_without_record > 1;
+    const bool final_history_available = reflect_final_history_valid && !missed_frame;
     reflect_final_history_valid = false;
     if (!options.stable_reflections) {
         reflect_final_failed_bytes = 0;
@@ -5196,6 +5345,36 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     const bool camera_light_fits = bool(camera_classes[2]) == bool(path_camera_classes[2]);
     path_camera_classes = camera_classes;
+#ifndef BB_PT_PUBLIC
+    const auto& settings = BbSettings::Get();
+    const IndirectLighting gains{
+        .strength = std::clamp(settings.rt_debug_indirect_strength.load(), 0.0f, 3.0f),
+        .brightness = std::clamp(settings.rt_debug_bounce_brightness.load(), 1.0f, 4.0f),
+        .colour = std::clamp(settings.rt_debug_bounce_colour.load(), 0.0f, 1.0f),
+        .sky = std::clamp(settings.rt_debug_sky_bounce.load(), 0.0f, 4.0f),
+        .sun = std::clamp(settings.rt_debug_sun_bounce.load(), 0.0f, 4.0f),
+        .lamps = std::clamp(settings.rt_debug_lamp_bounce.load(), 0.0f, 4.0f),
+    };
+    const bool gains_changed = gains != indirect_lighting;
+    if (gains_changed) {
+        // The cache already tracks albedo, colour and picture use. Source gains also
+        // change the light stored there, even when the camera has stayed still.
+        if (gains.sky != indirect_lighting.sky || gains.sun != indirect_lighting.sun ||
+            gains.lamps != indirect_lighting.lamps) {
+            cache_filled = false;
+        }
+        path_history_valid = rr_history_valid = restir_history_valid = false;
+        indirect_lighting = gains;
+        std::printf("RT indirect: strength %.2f, surface %.2f, colour %.2f, sky %.2f, "
+                    "sun %.2f, lamps %.2f\n", gains.strength, gains.brightness, gains.colour,
+                    gains.sky, gains.sun, gains.lamps);
+    }
+    // A changed ray origin can see a different surface even with matching camera depth.
+    if (options.reject_self_floor != path_reject_self_floor ||
+        options.precise_ray_origins != path_precise_origins) {
+        rr_history_valid = false;
+    }
+#endif
     if (options.reject_self_floor != path_reject_self_floor) {
         // Restart built-in accumulation so it does not blend light across the comparison.
         path_history_valid = false;
@@ -5234,6 +5413,26 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     if (reflect_origins) {
         frame.test |= PathTestReflectOrigins;
     }
+#ifndef BB_PT_PUBLIC
+    using BbSettings::LightSampling;
+    const auto sampling = settings.rt_light_sampling.load();
+    const bool sample_r2 = sampling == LightSampling::R2;
+    const bool adaptive = sampling == LightSampling::Adaptive;
+    const bool restir = sampling == LightSampling::RestirGi;
+    const float restir_gain = std::clamp(settings.rt_restir_sky_gain.load(), 1.0f, 3.0f);
+    if (!path) {
+        restir_history_valid = false;
+    }
+    if (sample_r2) {
+        frame.test |= PathTestR2;
+    }
+#endif
+#ifdef BB_NRD
+    const bool narrow = options.path_nrd && settings.rt_debug_nrd_narrow;
+    const bool reset_nrd = !path_fits || missed_frame || fresh_start ||
+                           nrd_mark_revision != options.mark_revision || sample_r2 != nrd_r2 ||
+                           adaptive != nrd_adaptive || narrow != nrd_narrow;
+#endif
     frame.flags = (options.sky ? FlagSky : 0u) | (sun ? FlagSun : 0u);
     frame.light_count = count;
     if (hang_probe) {
@@ -5256,6 +5455,12 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                  RtTuning::WaterClarity, 0.0f,
                  path ? std::clamp(options.moon_size, 0.0f, 20.0f) * (0.5f * 3.14159265f / 180.0f)
                       : 0.0f};
+#ifndef BB_PT_PUBLIC
+    frame.params2[0] = gains.strength;
+    frame.gi[0] = gains.brightness;
+    frame.gi2[0] = gains.colour;
+    frame.sky_shape[3] = std::bit_cast<float>(BounceSourceBits(gains.sky, gains.sun, gains.lamps));
+#endif
     if (options.reflect && options.reflect_only) {
         frame.flags |= FlagReflectOnly;
     }
@@ -5270,15 +5475,19 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     }
     // Diffuse reuse can be switched independently of the picture shared with reflections.
 #ifndef BB_PT_PUBLIC
+    // The picture combines direct sources and includes final strength. Reusing it would
+    // bypass source separation and apply the final multiplier again on later bounces.
     const bool diffuse_picture = RtTuning::LightFromPicture &&
-                                 BbSettings::Get().rt_debug_diffuse_picture.load();
+                                 settings.rt_debug_diffuse_picture.load() &&
+                                 BbSettings::AllowsDiffusePicture(gains.strength, gains.sun, gains.lamps);
 #else
     constexpr bool diffuse_picture = RtTuning::LightFromPicture;
+    constexpr bool gains_changed = false;
 #endif
     // Last frame's picture, when it was captured right after the last Record at this size.
     const bool picture = scene_valid && scene_frame + 1 == frame.frame && scene_width == width &&
                          scene_height == height;
-    const bool screen = diffuse_picture && picture;
+    const bool screen = diffuse_picture && picture && !gains_changed;
     // The picture before the effects, from that same frame (for FireDrawn).
     const bool effects_known = picture && pre_effects && pre_effects_frame == scene_frame;
     if (effects_known) {
@@ -6176,24 +6385,108 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         const auto path_close_info = buffer_info(path_close);
         auto span_or_guide = buffer_info(path_span ? path_span : stats);
         vk::Pipeline guided_trace{};
+        const auto path_in = buffer_info(path_history[path_history_index]);
+        const auto path_out = buffer_info(path_history[path_history_index ^ 1]);
+        const std::array filter_info = {buffer_info(path_filter[0]), buffer_info(path_filter[1])};
+#ifndef BB_PT_PUBLIC
+        const bool sampling_supported =
+            !path_timing_pipeline && !path_span_pipeline && !path_variant_pipeline &&
+            options.path_view != PathViewCost && !hang_probe && !(frame.test & PathTestNoBounce);
+        const bool valid_camera = view.valid && frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
+                                  frame.proj[3] < 0.0f;
+        const bool half = (frame.flags & FlagHalfBounce) != 0;
+        const bool rr_history_fits =
+            rr_history_valid && camera_fits && camera_light_fits && !fresh_start && !missed_frame &&
+            rr_history_frame + 1 == frame.frame && rr_history_half == half &&
+            rr_history_marks == options.mark_revision && rr_history_generation == options.cache_generation;
+        rr_history_valid = false;
+        const auto& previous_moments = filter_info[frame.frame & 1u];
+        const auto& next_moments = filter_info[(frame.frame & 1u) ^ 1u];
+        vk::Pipeline update_moments{};
+        vk::DescriptorBufferInfo restir_in{}, restir_out{};
+        const bool restir_supported = restir && sampling_supported && valid_camera && !path_test;
+        const RestirHistory current_restir{
+            .marks = options.mark_revision,
+            .generation = options.cache_generation,
+            .frame = frame.frame,
+            .bounces = u32(frame.params[2]),
+            .flags = frame.flags & (FlagHalfBounce | FlagSky | FlagSun | FlagScreen | FlagCache |
+                                    FlagGiSkyMap | FlagTextures | FlagAlphaTest | FlagLeafThrough |
+                                    FlagLeafChain | FlagCloseHits | FlagHiddenLayers |
+                                    FlagCoreCharacters | FlagCloseQueue),
+            .test = frame.test & (PathTestRejectSelfFloor | PathPreciseOrigins),
+            .sky_gain = restir_gain,
+            .raw = options.path_raw,
+        };
+        auto expected_restir = current_restir;
+        --expected_restir.frame;
+        bool use_restir = false, restir_fits = false;
+        const auto prepare_restir = [&](const auto& buffers) {
+            const auto code = probing
+                ? std::span<const u32>{RT_BOUNCE_PATH_RESTIR_PROBE_COMP}
+                : std::span<const u32>{RT_BOUNCE_PATH_RESTIR_COMP};
+            const auto trace = restir_trace[probing].Get(device, *path_pipeline_layout, code);
+            if (trace) {
+                guided_trace = trace;
+                restir_in = buffer_info(buffers[frame.frame & 1u]);
+                restir_out = buffer_info(buffers[(frame.frame & 1u) ^ 1u]);
+                use_restir = true;
+                restir_fits = restir_history_valid && restir_history == expected_restir &&
+                              camera_fits && camera_light_fits && !fresh_start && !missed_frame &&
+                              !cache_clear;
+            }
+        };
+        if (options.path_raw && restir_supported) {
+            // RR can borrow the idle built-in history and filter scratch for this trace.
+            prepare_restir(path_history);
+            if (use_restir) {
+                span_or_guide = filter_info[0];
+            }
+        }
+        if (options.path_raw && sampling_supported) {
+            if (sample_r2) {
+                const auto code = probing ? std::span<const u32>{RT_BOUNCE_PATH_R2_PROBE_COMP}
+                                          : std::span<const u32>{RT_BOUNCE_PATH_R2_COMP};
+                guided_trace = r2_trace[probing].Get(device, *path_pipeline_layout, code);
+                if (guided_trace) {
+                    sampling_used = LightSampling::R2;
+                }
+            } else if (adaptive && valid_camera) {
+                const auto code = probing
+                    ? std::span<const u32>{RT_BOUNCE_PATH_RR_ADAPTIVE_PROBE_COMP}
+                    : std::span<const u32>{RT_BOUNCE_PATH_RR_ADAPTIVE_COMP};
+                const auto trace = rr_adaptive_trace[probing].Get(device, *path_pipeline_layout, code);
+                const auto update = rr_history_pass.Get(device, *path_temporal_pipeline_layout,
+                                                        RT_BOUNCE_SAMPLING_HISTORY_COMP);
+                if (trace && update) {
+                    // RR skips both built-in filters. Use their idle scratch for the first hit
+                    // and history, leaving path_raw and the RR guides untouched.
+                    guided_trace = trace;
+                    update_moments = update;
+                    span_or_guide = path_in;
+                    if (rr_history_fits) {
+                        sampling_used = LightSampling::Adaptive;
+                    }
+                }
+            }
+        }
+#endif
 #ifdef BB_NRD
+        std::array<vk::ImageView, 4> previous_guides{};
         // The ordinary trace and pixel probe leave binding 75 unused. A separate shader
         // variant writes the initial segment there before a deferred close hit can resume.
         if (options.path_nrd && !options.path_raw) {
             const vk::Extent2D extent{width, height};
-            const bool half = (frame.flags & FlagHalfBounce) != 0;
             if (nrd_pass && (nrd_pass->Extent() != extent || nrd_pass->HalfRate() != half)) {
                 RetireNrd();
             }
-            if (path_timing_pipeline || path_span_pipeline || path_variant_pipeline ||
-                options.path_view == PathViewCost || hang_probe || (frame.test & PathTestNoBounce)) {
+            if (!sampling_supported) {
                 nrd_problem = "NRD-SH is unavailable in this diagnostic mode.";
-            } else if (!view.valid || !(frame.proj[0] > 0.0f && frame.proj[1] > 0.0f &&
-                                       frame.proj[3] < 0.0f)) {
+            } else if (!valid_camera) {
                 nrd_problem = "NRD-SH needs a valid scene camera.";
             } else {
                 if (!nrd_pass) {
-                    nrd_pass = std::make_unique<RtNrdDiffuse>(
+                    nrd_pass = std::make_unique<RtNrdPass>(
                         instance.GetPhysicalDevice(), device, instance.GetAllocator(), extent, half);
                     nrd_guide = RtBuffer::Create(instance, vk::DeviceSize(width) * height * 8, {},
                                                  RtBuffer::Memory::Device);
@@ -6201,9 +6494,22 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 if (!nrd_guide) {
                     nrd_problem = "Could not allocate the NRD-SH guide.";
                 } else if (nrd_pass->Prepare(cmdbuf)) {
-                    guided_trace = nrd_pass->Trace(*path_pipeline_layout, probing);
+                    // Prepare only allocates or synchronizes here. Apply replaces the previous
+                    // guides after this trace and the deferred close hits have finished reading.
+                    if (adaptive && !reset_nrd) {
+                        guided_trace = nrd_pass->AdaptiveTrace(*path_pipeline_layout, probing,
+                                                               frame.frame, previous_guides);
+                    }
+                    if (!guided_trace) {
+                        guided_trace = nrd_pass->Trace(*path_pipeline_layout, probing);
+                    }
                     if (guided_trace) {
                         span_or_guide = buffer_info(nrd_guide);
+                        if (restir_supported &&
+                            ReserveNrdRestir(vk::DeviceSize(half ? (width + 1) / 2 : width) *
+                                             height * PathHistoryRecordBytes)) {
+                            prepare_restir(nrd_restir_history);
+                        }
                     }
                 }
                 if (!guided_trace && !nrd_problem) {
@@ -6212,9 +6518,14 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             }
         }
 #endif
-        const auto path_in = buffer_info(path_history[path_history_index]);
-        const auto path_out = buffer_info(path_history[path_history_index ^ 1]);
-        const std::array filter_info = {buffer_info(path_filter[0]), buffer_info(path_filter[1])};
+#ifndef BB_PT_PUBLIC
+        // Clear the validity before dispatch so failed or skipped denoising cannot seed reuse.
+        restir_history_valid = false;
+#endif
+#ifdef BB_NRD
+        const float nrd_trace_gain = use_restir && !options.path_raw ? restir_gain : 0.0f;
+        const bool nrd_sampling_changed = nrd_trace_gain != nrd_restir_gain;
+#endif
         // Path-traced specular: the G-buffer gloss and specular colour (the depth stands in
         // when off, as the shader does not read them then) and the specular light target for
         // FINAL (the diffuse stands in; it is never written with the flag off).
@@ -6260,8 +6571,16 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 buffer_write(75, span_or_guide),
                 image_write(79, vk::DescriptorType::eSampledImage, camera_class_info),
             };
-            const PassPush trace_push{.sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
-                                      .wet_gloss = RtTuning::WetGloss};
+            PassPush trace_push{.sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
+                                .wet_gloss = RtTuning::WetGloss};
+#ifndef BB_PT_PUBLIC
+            if (use_restir) {
+                trace_push.no_history = restir_fits ? 0 : 1;
+                trace_push.metal = restir_gain;
+            } else if (update_moments && !rr_history_fits) {
+                trace_push.no_history = 1;
+            }
+#endif
             const bool list_close = (frame.flags & FlagCloseQueue) != 0;
             if (list_close) {
                 // The close hits' list starts empty (the header: no workgroups, y and z 1, no
@@ -6335,7 +6654,34 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     : path_variant_pipeline           ? *path_variant_pipeline
                     : probe_pass && path_probe_pipeline ? *path_probe_pipeline
                                                         : *path_pipeline;
-                dispatch(selected, *path_pipeline_layout, writes, trace_push,
+                std::span<const vk::WriteDescriptorSet> trace_writes = writes;
+#ifndef BB_PT_PUBLIC
+                std::array<vk::WriteDescriptorSet, writes.size() + 4> with_guides;
+                if (use_restir) {
+                    std::copy(writes.begin(), writes.end(), with_guides.begin());
+                    with_guides[writes.size()] = buffer_write(90, restir_in);
+                    with_guides[writes.size() + 1] = buffer_write(91, restir_out);
+                    trace_writes = std::span{with_guides}.first(writes.size() + 2);
+                } else if (update_moments) {
+                    std::copy(writes.begin(), writes.end(), with_guides.begin());
+                    with_guides[writes.size()] = buffer_write(90, previous_moments);
+                    trace_writes = std::span{with_guides}.first(writes.size() + 1);
+                }
+#endif
+#ifdef BB_NRD
+                std::array<vk::DescriptorImageInfo, 4> guides;
+                if (previous_guides[0]) {
+                    std::copy(writes.begin(), writes.end(), with_guides.begin());
+                    for (u32 i = 0; i < guides.size(); ++i) {
+                        guides[i] = vk::DescriptorImageInfo{.imageView = previous_guides[i],
+                                                            .imageLayout = vk::ImageLayout::eGeneral};
+                        with_guides[writes.size() + i] =
+                            image_write(86 + i, vk::DescriptorType::eSampledImage, guides[i]);
+                    }
+                    trace_writes = with_guides;
+                }
+#endif
+                dispatch(selected, *path_pipeline_layout, trace_writes, trace_push,
                          half_layout ? (width + 15) / 16 * 16 : width, height);
             }
             if (path_span_pipeline) {
@@ -6376,8 +6722,42 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 ReportPathNoise();
             }
         }
+#ifndef BB_PT_PUBLIC
+        if (update_moments) {
+            // Deferred hits have finished filling the raw bounce. Only next frame's proposal
+            // reads these moments. The final composite below still consumes the raw light.
+            const RtProfileScope stage{"RT path: light sampling history"};
+            const std::array writes = {
+                buffer_write(0, frame_info),
+                image_write(1, vk::DescriptorType::eSampledImage, depth_info),
+                buffer_write(4, path_raw_info),
+                buffer_write(5, previous_moments),
+                buffer_write(6, next_moments),
+                image_write(17, vk::DescriptorType::eSampledImage, normal_info),
+                buffer_write(37, span_or_guide),
+            };
+            dispatch(update_moments, *path_temporal_pipeline_layout, writes,
+                     {.no_history = rr_history_fits ? 0 : 1}, width, height);
+            rr_history_frame = frame.frame;
+            rr_history_marks = options.mark_revision;
+            rr_history_generation = options.cache_generation;
+            rr_history_half = half;
+            rr_history_valid = true;
+        }
+        if (use_restir && options.path_raw) {
+            restir_history = current_restir;
+            restir_history_valid = true;
+            if (restir_fits) {
+                sampling_used = LightSampling::RestirGi;
+            }
+        }
+#endif
         if (!options.path_raw) {
             const RtProfileScope stage{"RT path: temporal"};
+            bool temporal_fits = path_fits;
+#ifdef BB_NRD
+            temporal_fits &= !nrd_sampling_changed;
+#endif
             const std::array writes = {
                 buffer_write(0, frame_info),
                 image_write(1, vk::DescriptorType::eSampledImage, depth_info),
@@ -6389,7 +6769,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 buffer_write(38, path_spec_info),
             };
             dispatch(*path_temporal_pipeline, *path_temporal_pipeline_layout, writes,
-                     {.no_history = path_fits ? 0 : 1}, width, height);
+                     {.no_history = temporal_fits ? 0 : 1}, width, height);
         }
         if (!options.path_raw) {
             const RtProfileScope stage{"RT path: filter"};
@@ -6406,7 +6786,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             }
         }
 #ifdef BB_NRD
-        if (guided_trace) {
+        if (guided_trace && options.path_nrd && !options.path_raw) {
             // The adapter reads the raw indirect signal after all listed hits have finished.
             // Retain built-in lighting for unsupported surfaces and all direct/specular terms.
             static_assert(offsetof(FrameData, inv_view) == 0 && offsetof(FrameData, proj) == 96 &&
@@ -6430,15 +6810,28 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 .prev_proj = frame.prev_proj,
                 .prev_jitter = frame.prev_jitter,
                 .frame_index = frame.frame,
-                .reset = !path_fits || nrd_mark_revision != options.mark_revision,
-                .narrow_prepass = BbSettings::Get().rt_debug_nrd_narrow,
+                .reset = reset_nrd || nrd_sampling_changed,
+                .narrow_prepass = narrow,
                 .directional_detail = BbSettings::Get().rt_debug_nrd_detail,
             });
             nrd_mark_revision = options.mark_revision;
-            if (!nrd_ran) {
+            nrd_r2 = sample_r2;
+            nrd_adaptive = adaptive;
+            nrd_narrow = narrow;
+            if (nrd_ran) {
+                if (use_restir) {
+                    restir_history = current_restir;
+                    restir_history_valid = true;
+                }
+                sampling_used = use_restir && restir_fits ? LightSampling::RestirGi
+                                : previous_guides[0]       ? LightSampling::Adaptive
+                                : sample_r2                ? LightSampling::R2
+                                                           : LightSampling::Standard;
+            } else {
                 nrd_problem = nrd_pass->Error();
             }
         }
+        nrd_restir_gain = nrd_trace_gain;
 #endif
         {
             const RtProfileScope stage{"RT path: final"};
@@ -6879,7 +7272,17 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                                     .imageLayout = vk::ImageLayout::eGeneral};
         const auto material_info = buffer_info(material);
         const auto reflect_raw_info = buffer_info(reflect_raw);
-        const auto reflect_hit_info = buffer_info(reflect_hit);
+        auto reflect_hit_info = buffer_info(reflect_hit);
+        auto cell_trace = *reflect_pipeline;
+        auto cell_composite = *reflect_final_pipeline;
+#ifdef BB_NRD
+        const bool guided_reflections =
+            nrd_ran && BbSettings::Get().rt_debug_nrd_reflections &&
+            PrepareNrdReflections(cmdbuf, {half_width, half_height}, cell_trace, cell_composite);
+        if (guided_reflections) {
+            reflect_hit_info = buffer_info(nrd_reflection_hits);
+        }
+#endif
         const vk::DescriptorImageInfo spec_hit_info{.imageView = *spec_hit_view,
                                                     .imageLayout = vk::ImageLayout::eGeneral};
         const auto pane_cells_info = buffer_info(pane_cells);
@@ -6922,7 +7325,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             };
             const auto rays =
                 BbSettings::ReflectRaysByTier(s32(options.reflect_rays), options.extra_rough);
-            dispatch(*reflect_pipeline, *reflect_pipeline_layout, writes,
+            dispatch(cell_trace, *reflect_pipeline_layout, writes,
                      {.glass_reflect = std::clamp(options.glass_reflect, 0.0f, 4.0f),
                       .glass_clear = std::clamp(options.glass_clear, 0.0f, 1.0f),
                       .mirror_f0 = std::clamp(options.mirror_reflect, 0.0f, 1.0f),
@@ -6935,6 +7338,38 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                       .wet_gloss = RtTuning::WetGloss},
                      half_width, half_height);
         }
+#ifdef BB_NRD
+        if (guided_reflections) {
+            // Read the raw cells before the built-in blur reuses them. Keep the built-in history
+            // warm for excluded surfaces, a failed dispatch and switching back during play.
+            const RtProfileScope part{"RT reflect: NRD specular SH"};
+            nrd_reflections_ran = nrd_reflections->Apply(cmdbuf, {
+                .frame = frame_info,
+                .guide = reflect_hit_info,
+                .raw = reflect_raw_info,
+                .filtered = reflect_hit_info,
+                .depth = depth_view,
+                .normals = normal_view,
+                .object_motion = object_motion_info.imageView,
+                .has_motion = object_motion_valid,
+                .view = frame.view,
+                .proj = frame.proj,
+                .jitter = frame.jitter,
+                .prev_view = frame.prev_view,
+                .prev_proj = frame.prev_proj,
+                .prev_jitter = frame.prev_jitter,
+                .frame_index = frame.frame,
+                .reset = !reflect_fits || fresh_start || missed_frame ||
+                         nrd_reflection_revision != options.mark_revision,
+                .scene_extent = {width, height},
+            });
+            nrd_reflection_revision = options.mark_revision;
+            if (!nrd_reflections_ran) {
+                nrd_problem = nrd_reflections->Error();
+                cell_composite = *reflect_final_pipeline;
+            }
+        }
+#endif
         {
             const RtProfileScope part{"RT reflect: temporal + filter"};
             const std::array writes = {
@@ -7031,7 +7466,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 buffer_write(83, final_history_in),
                 buffer_write(84, final_history_out),
             };
-            dispatch(*reflect_final_pipeline, *reflect_final_pipeline_layout, writes,
+            dispatch(cell_composite, *reflect_final_pipeline_layout, writes,
                      {.spacing = s32(filter_final),
                       .no_history = (final_history_fits ? 0 : 1) | (object_motion_valid ? 4 : 0),
                       .metal = std::clamp(options.reflect_metal, 0.0f, 1.0f),

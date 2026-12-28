@@ -106,6 +106,7 @@ layout(binding = 0, std430) readonly buffer Frame {
     vec4 sky_shape;    // x, y: gain on the sky's light at the horizon and straight overhead
                        // (SkyShape; 1, 1: the game's sky); z: gain on the sun's light, the
                        // brightness of the area's sun mark (SunDiffuse; 1: the game's)
+                       // w: packed diffuse sky, sun and lamp gains (0: defaults)
     vec4 window_light[128]; // four per window light (RtBounce::MaxWindowLights): its box's
                        // centre and cache entry; the box's half extents and the light's reach
                        // (m; 0: no light); the beam's unit direction and the tangent of its
@@ -281,6 +282,12 @@ float LampSeenShare(uint i, vec3 p, float alpha) {
 // The per-frame switches in `flags`, shared with RtBounce (one list, both languages).
 #include "rt_bounce_flags.h"
 
+#if defined(NRD_GUIDES) || defined(RR_ADAPTIVE) || defined(SAMPLING_HISTORY)
+// The trace and the history update share these hit codes. Keep misses and checkerboard
+// holes in sync with the NRD reader in rt_nrd.hlsl.
+const uint GuideMiss = 0xfffffffeu, GuideHole = 0xfffffffbu;
+#endif
+
 #if defined(EYE)
 layout(push_constant) uniform Push {
     float use_effects; // Learn the lamps' glow from picture minus PreEffects.
@@ -293,8 +300,8 @@ layout(push_constant) uniform Push {
                     // CACHE_UPDATE: step.x is the number of bounce rays per entry
     int spacing;    // BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter rough reflections.
     int no_history; // TEMPORAL and REFLECT_FINAL: 1 = start over, 4 = object motion valid.
-                    // SKY: 1 = a new map.
-    float metal;    // REFLECT_FINAL: scales the reflections on metal (Metal reflections)
+                    // SKY: 1 = a new map. Adaptive and ReSTIR GI: 1 = ignore previous samples.
+    float metal;    // REFLECT_FINAL: metal reflectivity. RESTIR_GI: first-bounce skylight gain.
     float glass_reflect; // REFLECT, REFLECT_FINAL: scales the reflection on see-through glass
     float glass_clear;   // REFLECT, REFLECT_FINAL: the light behind the glass let through
     float mirror_f0;     // REFLECT, REFLECT_FINAL: mirrors' reflectance (Mirror reflectance)
@@ -1076,6 +1083,21 @@ vec3 GiSky(vec3 d) {
     }
     return SkyMapLight(d) * (Luminance(sky.rgb) / up.a) * SkyTint(up.rgb) * SkyShape(d);
 }
+
+#if defined(INDIRECT_LIGHTING)
+uvec3 IndirectSourcePercents() {
+    const uint packed = floatBitsToUint(sky_shape.w);
+    return (packed & 0x20000000u) != 0u
+               ? uvec3(packed, packed >> 9u, packed >> 18u) & uvec3(0x1ffu)
+               : uvec3(100u);
+}
+
+vec3 DiffuseGiSky(vec3 direction) {
+    return GiSky(direction) * (float(IndirectSourcePercents().x) * 0.01);
+}
+#else
+#define DiffuseGiSky GiSky
+#endif
 #endif
 
 uint Hash(uint x) { // PCG
@@ -1489,7 +1511,18 @@ float LampDice(vec3 p, uint i) {
 // others; B: 600f86b0 and others). Each lamp of the LampsNear list that is in range gets a
 // shadow ray toward its centre, which stops at the source sphere (`lamp size` short).
 // `with_sun`: the sun's (moon's) light too, in a last round through the same shadow ray.
+#if defined(INDIRECT_LIGHTING)
+vec2 IndirectDirectGains() {
+    return vec2(IndirectSourcePercents().yz) * 0.01;
+}
+
+vec3 LampLight(vec3 position, vec3 normal, bool with_sun, vec2 source_gains,
+               bool keep_ordinary, out vec3 ordinary) {
+    const bool adjusted = any(notEqual(source_gains, vec2(1.0)));
+    ordinary = vec3(0.0);
+#else
 vec3 LampLight(vec3 position, vec3 normal, bool with_sun) {
+#endif
     vec3 sum = vec3(0.0);
     const vec3 origin = position + normal * 0.01;
     // leaf_through.y over 0: one lamp gets a shadow ray, picked at random in proportion to its
@@ -1629,7 +1662,19 @@ vec3 LampLight(vec3 position, vec3 normal, bool with_sun) {
             LampCoreBlocked(origin, direction, t_shadow, t_end)) {
             through = vec3(0.0);
         }
+#if defined(INDIRECT_LIGHTING)
+        const vec3 visible = lit * through;
+        if (adjusted) {
+            if (keep_ordinary) {
+                ordinary += visible;
+            }
+            sum += visible * (stage == 2u ? source_gains.x : source_gains.y);
+        } else {
+            sum += visible;
+        }
+#else
         sum += lit * through;
+#endif
     }
     for (uint j = 0u; j < MaxWindowLights && window_light[4u * j + 1u].w > 0.0; ++j) {
         vec3 direction;
@@ -1644,12 +1689,44 @@ vec3 LampLight(vec3 position, vec3 normal, bool with_sun) {
         }
         const float n_l = dot(normal, direction);
         if (n_l > 0.0) {
+#if defined(INDIRECT_LIGHTING)
+            const vec3 visible =
+                window_light[4u * j + 3u].rgb * (share * n_l * UnderWater(direction)) *
+                WindowLightThrough(j, origin, direction, t_max);
+            sum += visible;
+            if (adjusted && keep_ordinary) {
+                ordinary += visible;
+            }
+#else
             sum += window_light[4u * j + 3u].rgb * (share * n_l * UnderWater(direction)) *
                    WindowLightThrough(j, origin, direction, t_max);
+#endif
         }
     }
+#if defined(INDIRECT_LIGHTING)
+    if (!adjusted) {
+        ordinary = sum;
+    }
+#endif
     return sum;
 }
+
+#if defined(INDIRECT_LIGHTING)
+vec3 LampLight(vec3 position, vec3 normal, bool with_sun) {
+    vec3 ordinary;
+    return LampLight(position, normal, with_sun, vec2(1.0), false, ordinary);
+}
+
+// Reuse the same visibility rays to keep the unscaled direct light for other cache readers.
+vec3 DirectLight(vec3 position, vec3 normal, vec2 source_gains, bool keep_ordinary,
+                 out vec3 ordinary) {
+    const vec3 outer_layer_normal = layer_normal;
+    layer_normal = normal;
+    const vec3 light = LampLight(position, normal, true, source_gains, keep_ordinary, ordinary);
+    layer_normal = outer_layer_normal;
+    return light;
+}
+#endif
 
 // The direct light at a surface: the lamps' and, with FlagSun, the sun's.
 vec3 DirectLight(vec3 position, vec3 normal) {
@@ -2912,7 +2989,7 @@ layout(binding = 15, std430) coherent buffer CacheKeys {
 };
 // Per slot two uvec4: [0] a position on the patch (float bits) and its packed normal; [1] the
 // light arriving there (rg, then b and the number of updates averaged, as halfs), the frame it
-// was last looked up and 1 once written.
+// was last looked up and a nonzero word once written.
 layout(binding = 16, std430) coherent buffer CacheEntries {
     uvec4 cache[];
 };
@@ -2940,6 +3017,9 @@ uint cache_added = 0u, cache_full = 0u, cache_replaced = 0u; // this invocation'
 // its light, for callers that trace the direct light themselves (close bounces).
 bool cache_bounced_only = false;
 vec3 CacheIndirectOf(uint slot);
+#if defined(INDIRECT_LIGHTING)
+bool CacheAdjustedDirect(uint slot, uint packed_rg, out vec3 direct);
+#endif
 
 struct CacheKey {
     uint home;
@@ -3050,6 +3130,16 @@ bool CacheLookupAxis(vec3 hit, vec3 n, bool camera_ray, inout uint seed, out vec
     if (camera_ray && e.z != frame) {
         cache[2u * uint(slot) + 1u].z = frame;
     }
+#if defined(INDIRECT_LIGHTING)
+    if (!cache_bounced_only && any(notEqual(IndirectDirectGains(), vec2(1.0)))) {
+        vec3 adjusted;
+        if (NonFinite(b_samples.y) || !CacheAdjustedDirect(uint(slot), e.w, adjusted)) {
+            return false;
+        }
+        light = adjusted + CacheIndirectOf(uint(slot));
+        return !NonFinite(light);
+    }
+#endif
     light = cache_bounced_only ? CacheIndirectOf(uint(slot)) : vec3(unpackHalf2x16(e.x), b_samples.x);
     return true;
 }
@@ -3088,6 +3178,27 @@ bool CacheLookup(vec3 hit, vec3 n, bool camera_ray, inout uint seed, out vec3 li
 // from CACHE's rays, without the direct light, as halfs. Sharp rays that trace the direct light
 // at their hit themselves use it (FlagWater, FlagWet).
 const uint CacheIndirectBase = 2u * CacheSlots;
+
+#if defined(INDIRECT_LIGHTING)
+const uint CacheAdjustedMarker = 0x80000000u;
+
+bool CacheAdjustedDirect(uint slot, uint packed_rg, out vec3 direct) {
+    if ((packed_rg & CacheAdjustedMarker) == 0u) {
+        return false;
+    }
+    const uvec4 q = cache[CacheIndirectBase + (slot >> 1u)];
+    const uint packed_b = (slot & 1u) == 0u ? q.y : q.w;
+    direct = vec3(unpackHalf2x16(packed_rg & ~CacheAdjustedMarker),
+                  unpackHalf2x16(packed_b).y);
+    return !NonFinite(direct) && all(greaterThanEqual(direct, vec3(0.0)));
+}
+
+// Positive half floats leave the high bit free to mark the adjusted direct light as valid.
+uvec2 CacheAdjustedDirectBits(vec3 direct) {
+    return uvec2(packHalf2x16(direct.rg) | CacheAdjustedMarker,
+                 packHalf2x16(vec2(0.0, direct.b)));
+}
+#endif
 
 vec3 CacheIndirectOf(uint slot) {
     const uvec4 q = cache[CacheIndirectBase + (slot >> 1u)];
@@ -4303,27 +4414,45 @@ vec2 NoiseParts(uvec4 r) {
                 Luminance(vec3(c, b.y)) * params2.x);
 }
 
-#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
-// The initial trace writes one guide per pixel. Its NRD variant reuses the span timing slot.
-layout(std430, binding = 75) writeonly buffer NrdGuides {
-    uvec2 nrd_guides[];
+#if defined(NRD_ADAPTIVE) || defined(RR_ADAPTIVE)
+#include "rt_light_sampling.glsl"
+#endif
+
+#if defined(NRD_GUIDES) || defined(R2_SAMPLING)
+// Give each pixel a separate random shift of the two-dimensional R2 sequence. Use fixed-point
+// addition so late frames retain precision and checkerboard holes never consume a sample.
+vec2 R2BounceSample(uint index, bool half_bounce) {
+    const uint sample_index = half_bounce ? frame >> 1u : frame;
+    const uvec2 shift = uvec2(Hash(index ^ 0xa511e9b3u), Hash(index ^ 0x63d83595u));
+    const uvec2 pair = shift + sample_index * uvec2(0xc13fa9a9u, 0x91e10da6u);
+    return vec2(pair >> 8u) * (1.0 / 16777216.0);
+}
+#endif
+
+#if (defined(NRD_GUIDES) || defined(RR_ADAPTIVE)) && !defined(PATH_CLOSE)
+// The initial diffuse ray records its direction and distance in the unused span timing slot.
+layout(std430, binding = 75) writeonly buffer BounceGuides {
+    uvec2 bounce_guides[];
 };
 
 // Word zero is an octahedral world direction. Word one is the original hit distance's
 // float bits or an integer sentinel. A miss keeps its direction and has no distance.
-const uint GuideNoSample = 0xffffffffu, GuideMiss = 0xfffffffeu,
-           GuideTransmission = 0xfffffffdu, GuideInvalid = 0xfffffffcu, GuideHole = 0xfffffffbu;
+const uint GuideNoSample = 0xffffffffu, GuideTransmission = 0xfffffffdu, GuideInvalid = 0xfffffffcu;
 
-void StoreNrdGuide(uint index, vec3 direction, bool hit, float distance) {
+void StoreBounceGuide(uint index, vec3 direction, bool hit, float distance) {
     if (NonFinite(direction) || !(dot(direction, direction) > 0.0) ||
         (hit && (NonFinite(distance) || distance < 0.0))) {
-        nrd_guides[index] = uvec2(0u, GuideInvalid);
+        bounce_guides[index] = uvec2(0u, GuideInvalid);
         return;
     }
-    nrd_guides[index] =
+    bounce_guides[index] =
         uvec2(PackNormal(direction), hit ? floatBitsToUint(distance) : GuideMiss);
 }
 #endif
+#ifdef RESTIR_GI
+#include "rt_restir_gi.glsl"
+#endif
+
 // TRACE PATH: one invocation per pixel. PATH_CLOSE: one per listed path (dispatched indirectly,
 // 64 a workgroup), which goes on from its close hit and adds its light to the pixel's.
 void main() {
@@ -4370,8 +4499,13 @@ void main() {
     const float depth = DepthAt(pixel);
     const bool specular = (flags & FlagPathSpec) != 0u;
     if (depth >= 1.0) {
-#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
-        nrd_guides[index] = uvec2(0u, GuideNoSample);
+#ifdef RESTIR_GI
+        if (!half_bounce || ((uint(pixel.x + pixel.y) + frame) & 1u) == 0u) {
+            GiDiscard(pixel);
+        }
+#endif
+#if (defined(NRD_GUIDES) || defined(RR_ADAPTIVE)) && !defined(PATH_CLOSE)
+        bounce_guides[index] = uvec2(0u, GuideNoSample);
 #endif
         raw[index] = uvec4(0u);
         if (specular) {
@@ -4466,16 +4600,22 @@ void main() {
         }
     }
     const bool leaf = leaf_factor > 0.0 && !LeafCovered(world, ng, offset);
-#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
-    if (NonFinite(leaf_factor)) {
-        nrd_guides[index] = uvec2(0u, GuideInvalid);
+#if (defined(NRD_GUIDES) || defined(RR_ADAPTIVE)) && !defined(PATH_CLOSE)
+#ifdef RR_ADAPTIVE
+    // Camera reprojection alone cannot track animated surfaces.
+    const bool invalid_guide = animated || leaf_sheen != 0.0 || NonFinite(leaf_factor);
+#else
+    const bool invalid_guide = NonFinite(leaf_factor);
+#endif
+    if (invalid_guide) {
+        bounce_guides[index] = uvec2(0u, GuideInvalid);
     } else if (leaf_factor > 0.0) {
         // Conservatively exclude pixels classified for transmission, even if covered.
-        nrd_guides[index] = uvec2(0u, GuideTransmission);
+        bounce_guides[index] = uvec2(0u, GuideTransmission);
     } else if (skip_bounce) {
-        // A checkerboard hole still provides geometry to the denoiser.
+        // Untraced checkerboard pixels can still carry matching history.
         const bool no_bounce = ((test | ForcedTest) & PathTestNoBounce) != 0u;
-        nrd_guides[index] = uvec2(0u, no_bounce ? GuideNoSample : GuideHole);
+        bounce_guides[index] = uvec2(0u, no_bounce ? GuideNoSample : GuideHole);
     }
 #endif
     const float front_sheen = leaf_sheen;
@@ -4554,18 +4694,34 @@ void main() {
     // left at 0, not filled in from the traced ones: copied samples are correlated noise, which
     // Ray Reconstruction keeps as detail (glitter in dark places).
     SpanDirectDone();
-    const float weight =
+    float weight =
         (!leaf ? 1.0 : back ? leaf_factor / back_share : 1.0 / (1.0 - back_share)) *
         (half_bounce ? 2.0 : 1.0);
     const vec3 side = back ? -ng : ng;
     vec3 t0, b0;
     Basis(back ? -n : n, t0, b0);
+#if defined(NRD_GUIDES) || defined(R2_SAMPLING)
+    // Consume the original pair even when replacing it, so later draws keep their positions.
+    vec2 bounce_sample = vec2(Random(), Random());
+    if ((test & PathTestR2) != 0u && leaf_factor <= 0.0 && !skip_bounce) {
+        bounce_sample = R2BounceSample(index, half_bounce);
+    }
+    vec3 direction = CosineDirection(bounce_sample, back ? -n : n, t0, b0);
+#else
     vec3 direction = CosineDirection(vec2(Random(), Random()), back ? -n : n, t0, b0);
+#endif
     const bool use_origin = precise_origin_found && !back && leaf_factor <= 0.0;
     const vec3 launch_normal = use_origin ? precise_origin.normal : side;
     if (dot(direction, launch_normal) <= 0.0) {
         direction = reflect(direction, launch_normal); // below the surface (a normal map's slope)
     }
+#if defined(NRD_ADAPTIVE) || defined(RR_ADAPTIVE)
+    // Weight the already clamped estimate on both inline and queued paths. Changing throughput
+    // here would also change the firefly clamp and when a path stops bouncing.
+    if (!skip_bounce && !animated && leaf_factor <= 0.0 && front_sheen == 0.0) {
+        weight *= SelectBounceDirection(index, world, n, t0, b0, launch_normal, direction);
+    }
+#endif
     const bool check_floor =
         !use_origin && !skip_bounce && !back && leaf_factor <= 0.0 && side.y < -0.7;
     // Search twice the bias so the origin can always keep half the gap to a detected floor.
@@ -4621,6 +4777,18 @@ void main() {
         min(SheenGain(n, direction, max(dot(n, direction), 1e-3)), SheenMost);
     // What the path's light is scaled by in the pixel's indirect light.
     const float path_scale = diffuse_keep * weight * sheen_gain;
+#ifdef RESTIR_GI
+    // Only plain diffuse receivers have the same response when we move the path.
+    // Keep the actual biased ray origin for visibility, and the raster point for reprojection.
+    const uint excluded = MarkFoliage | MarkGlass | MarkMirror | MarkWater | MarkWindow | MarkCloth;
+    const vec3 gi_origin = from;
+    bool gi_eligible = !skip_bounce && !invalid_guide && !animated && leaf_factor <= 0.0 &&
+                       front_sheen == 0.0 && floor_t == 0.0 && diffuse_keep > 0.0 &&
+                       (leaf_marks & excluded) == 0u &&
+                       !GlassByMarks(leaf_marks, IsGlass(spec_colour)) &&
+                       (leaf_probe_custom == ~0u || leaf_probe_custom < SurfaceEntries);
+    GiSample gi_fresh;
+#endif
     // A close first hit is listed for PATH_CLOSE, except at the pixels whose path this pass
     // reports on (the probe, the noise measurement).
     const bool list_close =
@@ -4665,12 +4833,24 @@ void main() {
             sky_probe_segment = path_probing;
 #endif
             const bool hit_any = FirstHit(from, direction, ray_length, t, hit_normal);
-#if defined(NRD_GUIDES) && !defined(PATH_CLOSE)
-            if (b == 0u && !NonFinite(leaf_factor) && leaf_factor <= 0.0) {
-                if (hit_any && HitIsLeaf()) {
-                    nrd_guides[index] = uvec2(0u, GuideTransmission);
+#ifdef RESTIR_GI
+            if (b == 0u && gi_eligible) {
+                if (!hit_any) {
+                    gi_eligible = use_sky;
+                    gi_fresh = GiSample(direction, GiSkyEntry, vec3(0.0), vec3(0.0));
                 } else {
-                    StoreNrdGuide(index, direction, hit_any, t);
+                    gi_eligible = hit_entry < SurfaceEntries && !HitIsLeaf() &&
+                                  (EntryMarks(hit_entry) & excluded) == 0u;
+                    gi_fresh = GiSample(from + direction * t, hit_entry, hit_normal, vec3(0.0));
+                }
+            }
+#endif
+#if (defined(NRD_GUIDES) || defined(RR_ADAPTIVE)) && !defined(PATH_CLOSE)
+            if (b == 0u && !invalid_guide && leaf_factor <= 0.0) {
+                if (hit_any && HitIsLeaf()) {
+                    bounce_guides[index] = uvec2(0u, GuideTransmission);
+                } else {
+                    StoreBounceGuide(index, direction, hit_any, t);
                 }
             }
 #endif
@@ -4687,8 +4867,14 @@ void main() {
                     path_probe[98] = 0u;
                 }
                 if (use_sky) {
+#ifdef RESTIR_GI
+                    // Scale only first-segment sky escapes, before the usual firefly limit.
+                    if (b == 0u && gi_eligible) {
+                        throughput *= GiSkyGain();
+                    }
+#endif
 #if defined(SKY_ESCAPE_PROBE)
-                    const vec3 escaped_light = throughput * GiSky(direction);
+                    const vec3 escaped_light = throughput * DiffuseGiSky(direction);
                     path += escaped_light;
                     if (path_probing) {
                         sky_light = escaped_light;
@@ -4696,7 +4882,7 @@ void main() {
                         sky_hidden = sky_probe_hidden;
                     }
 #else
-                    path += throughput * GiSky(direction);
+                    path += throughput * DiffuseGiSky(direction);
 #endif
                 }
                 TimingCount(3u);
@@ -4731,6 +4917,12 @@ void main() {
                 path_probe[101] = (close ? 1u : 0u) | (HitIsLeaf() ? 2u : 0u);
             }
             if (close) {
+#ifdef RESTIR_GI
+                // A near hit can finish later in PATH_CLOSE. Never share its unfinished path.
+                if (b == 0u) {
+                    gi_eligible = false;
+                }
+#endif
                 throughput *= BounceAlbedo(albedo);
 #if !defined(PATH_CLOSE)
                 if (list_close && b == 0u) {
@@ -4816,7 +5008,12 @@ void main() {
         }
         vec3 hit_direct = vec3(0.0);
         if (kind == HitClose || kind == HitLeafOn || !in_cache) {
+#if defined(INDIRECT_LIGHTING)
+            vec3 ordinary;
+            hit_direct = DirectLight(hit, gather_normal, IndirectDirectGains(), false, ordinary);
+#else
             hit_direct = DirectLight(hit, gather_normal);
+#endif
             TimingLap(9u);
         }
         if (kind == HitLeafEnd) {
@@ -4895,10 +5092,32 @@ void main() {
     raw[index].z = packHalf2x16(indirect.rg);
 }
 #else
+#ifdef RESTIR_GI
+    // The probe groups fresh paths by their own endpoint. Keep that measurement
+    // separate from the resampled contribution written to the indirect buffer.
+    vec3 resampled = path;
+    if (gi_eligible) {
+        gi_fresh.radiance = path;
+        vec3 selected;
+        float selected_t;
+        resampled = GiResample(pixel, world, gi_origin, n, launch_normal, abs(front),
+                               gi_fresh, selected, selected_t);
+        // The denoiser's direction and distance must follow the winning path.
+        if (no_history == 0) {
+            StoreBounceGuide(index, selected, selected_t >= 0.0, selected_t);
+        }
+    } else if (!skip_bounce) {
+        GiDiscard(pixel);
+    }
+#endif
     direct *= diffuse_keep;
     unshadowed *= diffuse_keep;
     path *= diffuse_keep;
+#ifdef RESTIR_GI
+    vec3 indirect = (resampled * diffuse_keep) * weight;
+#else
     vec3 indirect = path * weight;
+#endif
     if (use_cache) {
         CacheStats(0u, 0u);
     }
@@ -5088,6 +5307,11 @@ void CacheUpdate(uint slot, uint bounce_rays) {
     const float front = -proj.w;
     uint seed = Hash(slot * 9781u + frame * 6271u);
     vec3 bounced = vec3(0.0);
+#if defined(INDIRECT_LIGHTING)
+    const vec2 source_gains = IndirectDirectGains();
+    const bool adjusted = any(notEqual(source_gains, vec2(1.0)));
+    vec3 adjusted_direct = vec3(0.0);
+#endif
     // Round 0 is the entry's own direct light, then one round per bounce ray. One DirectLight
     // call serves both; a second call site would raise the pass's register count sharply.
     [[dont_unroll]] for (uint i = 0u; i < (bounces ? bounce_rays + 1u : 1u); ++i) {
@@ -5106,7 +5330,7 @@ void CacheUpdate(uint slot, uint bounce_rays) {
             layer_normal = vec3(0.0);
             if (!hit_any) {
                 if (use_sky) {
-                    bounced += Finite(GiSky(direction), NanCacheSky);
+                    bounced += Finite(DiffuseGiSky(direction), NanCacheSky);
                 }
                 continue;
             }
@@ -5125,7 +5349,18 @@ void CacheUpdate(uint slot, uint bounce_rays) {
             cached = CacheLookup(at, side, false, seed, there);
         }
         if (!cached) {
+#if defined(INDIRECT_LIGHTING)
+            vec3 ordinary;
+            there = DirectLight(at, side, source_gains, i == 0u, ordinary);
+            if (i == 0u) {
+                if (adjusted) {
+                    adjusted_direct = Finite(there, NanCacheDirect);
+                }
+                there = ordinary;
+            }
+#else
             there = DirectLight(at, side);
+#endif
         }
         if (i == 0u) {
             light = Finite(there, NanCacheDirect);
@@ -5148,12 +5383,20 @@ void CacheUpdate(uint slot, uint bounce_rays) {
     if (luminance > params2.y) {
         light *= params2.y / luminance;
         indirect *= params2.y / luminance;
+#if defined(INDIRECT_LIGHTING)
+        adjusted_direct *= params2.y / luminance;
+#endif
     }
     // An entry already broken (by a source the guards do not cover) starts over, so its
     // neighbours' rays stop reading NaN.
     const vec3 old_light = vec3(unpackHalf2x16(state.x), b_samples.x);
     const vec3 old_indirect = CacheIndirectOf(slot);
+#if defined(INDIRECT_LIGHTING)
+    const bool broken = NonFinite(old_light) || NonFinite(old_indirect) ||
+                        (adjusted && NonFinite(b_samples.y));
+#else
     const bool broken = NonFinite(old_light) || NonFinite(old_indirect);
+#endif
     NanCount(NanCacheReset, broken);
     const float before = broken ? 0.0 : b_samples.y;
     const float samples = min(before + 1.0, CacheMaxSamples);
@@ -5163,8 +5406,26 @@ void CacheUpdate(uint slot, uint bounce_rays) {
     }
     cache[2u * slot + 1u].xy =
         uvec2(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, samples)));
+#if defined(INDIRECT_LIGHTING)
+    uvec2 packed_indirect =
+        uvec2(packHalf2x16(indirect.rg), packHalf2x16(vec2(indirect.b, 0.0)));
+    if (adjusted) {
+        vec3 old_adjusted;
+        if (before > 0.0 && CacheAdjustedDirect(slot, state.w, old_adjusted)) {
+            adjusted_direct = mix(old_adjusted, adjusted_direct, 1.0 / samples);
+        }
+        const uvec2 packed_direct =
+            CacheAdjustedDirectBits(clamp(adjusted_direct, vec3(0.0), vec3(65504.0)));
+        packed_indirect.y |= packed_direct.y;
+        cache[2u * slot + 1u].w = packed_direct.x;
+    } else if ((state.w & CacheAdjustedMarker) != 0u) {
+        // Replacing the blue half below also invalidates the saved red and green.
+        cache[2u * slot + 1u].w = 1u;
+    }
+#else
     const uvec2 packed_indirect =
         uvec2(packHalf2x16(indirect.rg), packHalf2x16(vec2(indirect.b, 0.0)));
+#endif
     if ((slot & 1u) == 0u) {
         cache[CacheIndirectBase + (slot >> 1u)].xy = packed_indirect;
     } else {
@@ -5352,6 +5613,14 @@ layout(binding = 72, std430) buffer ReflectHit {
     float reflect_hit[];
 };
 
+#ifdef NRD_REFLECT
+// Keep the original distances first. The guided trace appends a hit, roughness and directional
+// moment per cell. NRD replaces those records with incoming radiance and a validity flag.
+uint NrdReflectionOffset(uint cell) {
+    return uint(half_size.x) * uint(half_size.y) + 5u * cell;
+}
+#endif
+
 // The gloss threshold for water also bounds GGX sampling on ordinary rough surfaces.
 #define WATER_MIN_GLOSS 0.65
 
@@ -5476,6 +5745,14 @@ bool SceneSky(vec3 d, float front, out vec3 light) {
     return true;
 }
 
+#ifdef NRD_REFLECT
+// Track the first segment even when a ray continues through glass. The direction is the
+// original outgoing ray, weighted by the same clamped YCoCg luminance as NRD's first moment.
+vec3 nrd_direction;
+vec3 nrd_moment = vec3(0.0);
+float nrd_hit = 0.0;
+#endif
+
 // Adds a ray's light to the cell's sums: the firefly limit, the stats and its share of the hit
 // distance. `kind`: 97 sky, 98 picture, 99 cache, 100 direct. `glow` is the lamp glow along the
 // ray, already in `light`; `way` is the distance from the cell's surface to what the ray shows.
@@ -5512,6 +5789,9 @@ void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, flo
     // NaN guard per ray, so a bad ray cannot reach the cell's history.
     const vec3 ray_light = Finite(light, NanReflect);
     sum += ray_light * sample_weight;
+#ifdef NRD_REFLECT
+    nrd_moment += nrd_direction * (dot(ray_light, vec3(0.25, 0.5, 0.25)) * sample_weight);
+#endif
     const float hit_w = (Luminance(ray_light) + SpecHitMinWeight) * sample_weight;
     hit_weight += hit_w;
     hit_parallax += kind == 97u ? 0.0 : hit_w * SpecParallax(way, distance);
@@ -5535,6 +5815,14 @@ void main() {
         return;
     }
     const uint index = CellIndex(cell);
+#ifdef NRD_REFLECT
+    const uint guide = NrdReflectionOffset(index);
+    // Clear skipped cells too, since this buffer held last frame's resolved light.
+    for (uint k = 0u; k < 5u; ++k) {
+        reflect_hit[guide + k] = 0.0;
+    }
+    vec3 deferred_direction[ReflectRaysMax];
+#endif
     const ivec2 pixel = CellPixel(cell);
     const float depth = DepthAt(pixel);
     const float game_gloss = texelFetch(gloss_tex, pixel, 0).x;
@@ -5689,6 +5977,9 @@ void main() {
         if (use_origin && dot(direction, launch_normal) < 0.0) {
             direction = reflect(direction, launch_normal);
         }
+#ifdef NRD_REFLECT
+        nrd_direction = direction;
+#endif
         const bool sampled = sampled_cell && i == 0u;
         uint kind = 97u;
         bool sky_from_picture = false;
@@ -5706,6 +5997,15 @@ void main() {
             layer_normal = b == 0 && !pane && !contact_floor ? launch_normal : vec3(0.0);
             first_floor_segment = b == 0 && plain && !window;
             const bool hit_any = FirstHit(ray_origin, ray_dir, sky.w, t, hit_normal);
+#ifdef NRD_REFLECT
+            // NRD specular distance reduction keeps the nearest nonzero first hit.
+            if (b == 0) {
+                const float first_t = hit_any ? t : SpecHitSky;
+                if (first_t > 0.0) {
+                    nrd_hit = nrd_hit == 0.0 ? first_t : min(nrd_hit, first_t);
+                }
+            }
+#endif
             first_floor_segment = false;
             layer_normal = vec3(0.0);
             if (!hit_any) {
@@ -5748,6 +6048,9 @@ void main() {
                 light = albedo * cached;
                 kind = 99u;
             } else {
+#ifdef NRD_REFLECT
+                deferred_direction[directs] = direction;
+#endif
                 direct[directs++] = ReflectDirect(hit, hit_normal, albedo * throughput, glow, t,
                                                   travelled + t, sample_weight, sampled);
                 kind = 100u;
@@ -5762,6 +6065,9 @@ void main() {
     }
     for (uint k = 0u; k < directs; ++k) {
         const ReflectDirect d = direct[k];
+#ifdef NRD_REFLECT
+        nrd_direction = deferred_direction[k];
+#endif
         ReflectRayDone(d.weight * DirectLight(d.hit, d.normal) + d.glow, d.glow, 100u, false, d.t,
                        d.way, d.sampled, probed, distance, d.sample_weight, sum, hit_weight,
                        hit_parallax);
@@ -5771,6 +6077,21 @@ void main() {
         PackCell(Cell(sum / (ggx ? sum_weight : float(rays)), distance, normal,
                       ReflectHistoryCap(base_gloss)));
     reflect_hit[index] = SpecHitOf(hit_parallax / hit_weight, distance);
+#ifdef NRD_REFLECT
+    // The cell guide describes the visible opaque surface. Water and wet ground have their
+    // own full-resolution rays, so leave possible water cells to the existing filter.
+    if (plain && !window && ((flags & FlagWater) == 0u || game_gloss < WATER_MIN_GLOSS) &&
+        ((flags & FlagWet) == 0u ||
+         WetAmountAt(base_gloss, normalize(surface_normal), wet_gloss) == 0.0)) {
+        const float y = dot(sum, vec3(0.25, 0.5, 0.25));
+        const vec3 moment = y > 0.0 ? nrd_moment / y : vec3(0.0);
+        reflect_hit[guide] = nrd_hit;
+        reflect_hit[guide + 1u] = sqrt(GgxAlpha(gloss));
+        reflect_hit[guide + 2u] = moment.x;
+        reflect_hit[guide + 3u] = moment.y;
+        reflect_hit[guide + 4u] = moment.z;
+    }
+#endif
 }
 #endif // REFLECT
 
@@ -7000,6 +7321,14 @@ void main() {
         float weight = 0.0, nearest_gap = 1e30;
         // The cells' hit distances blended as their light is, as parallax (SpecParallax).
         float parallax_sum = 0.0, nearest_parallax = SpecParallax(SpecHitNone, distance);
+#ifdef NRD_REFLECT
+        // Only replace the soft opaque reflection. Keep the built-in cells for special surfaces
+        // and the nearest-depth fallback, including the grime seen on glass.
+        const bool use_nrd =
+            !glass && !mirror && !window && !water && !water_maybe &&
+            ((flags & FlagWet) == 0u || WetAmount(base_gloss, normalize(surface_normal)) == 0.0);
+        bool nrd_contributed = false;
+#endif
         uint on_surface = 0u; // for the probe: cells within the depth test
         for (int y = 0; y < 2; ++y) {
             for (int x = 0; x < 2; ++x) {
@@ -7017,7 +7346,19 @@ void main() {
                 }
                 const float b = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
                 const float d = max(0.0, 1.0 - gap / (0.05 * distance));
+#ifdef NRD_REFLECT
+                const uint guide = NrdReflectionOffset(CellIndex(c));
+                if (use_nrd && b * d > 0.0 && reflect_hit[guide + 3u] == 1.0) {
+                    const vec3 filtered = vec3(reflect_hit[guide], reflect_hit[guide + 1u],
+                                               reflect_hit[guide + 2u]);
+                    sum += filtered * b * d;
+                    nrd_contributed = true;
+                } else {
+                    sum += s.light * b * d;
+                }
+#else
                 sum += s.light * b * d;
+#endif
                 parallax_sum += cell_parallax * b * d;
                 weight += b * d;
                 on_surface += d > 0.0 ? 1u : 0u;
@@ -7194,6 +7535,10 @@ void main() {
         // Accumulate only the soft reflection. Water, glass and sharp highlights have
         // their own paths and motion, so their pixels invalidate the previous sample.
         if (spacing != 0 && !glass && !mirror && !window && !water && wet == 0.0 &&
+#ifdef NRD_REFLECT
+            // Do not accumulate NRD's already filtered reflection again in the optional stabilizer.
+            !(nrd_contributed && weight > 1e-3) &&
+#endif
             metalness == 0.0 && gloss < WaterMinGloss && !NonFinite(reflection)) {
             reflection = ResolveRoughReflection(pixel, depth, world, view_pos.z, reflection);
             const vec3 saved = clamp(reflection, vec3(0.0), vec3(65504.0));
@@ -11728,6 +12073,9 @@ void main() {
     atomicAdd(entry_albedo[slot].w, game.b);
 }
 #endif // LEARN_ALBEDO
+
+#elif defined(SAMPLING_HISTORY)
+#include "rt_sampling_history.glsl"
 
 #elif defined(TEMPORAL)
 // ---------------------------------------------------------------------------------------------
