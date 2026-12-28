@@ -285,7 +285,7 @@ struct PassPush {
     float mirror_f0 = 0.7f;     ///< REFLECT(_FINAL): mirrors' reflectance
     float glass_refraction = 0.0f; ///< REFLECT(_FINAL): flat glass thickness in metres.
     s32 reflect_bounces = 1;       ///< REFLECT(_FINAL): surfaces a reflection ray may follow
-    float glass_grime = 1.0f;      ///< REFLECT_FINAL: scales the pane's own texture (scuffs)
+    float glass_grime = 0.3f;      ///< REFLECT_FINAL: scales the pane's own texture (scuffs)
     float water_plane_y = 0.0f;    ///< MIRROR: the height of the reflecting water
     s32 mirror_opaque = 0;         ///< MIRROR flags: 1 = the game's view was not drawn (alpha 1),
                                    ///< 2 = BB_RT_MIRROR_DEBUG, magenta where the pass writes.

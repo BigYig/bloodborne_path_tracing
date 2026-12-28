@@ -574,6 +574,8 @@ void Load() {
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
     v.rt_active_light_sampling = LightSampling::Standard;
     v.rt_stable_reflections = defaults.rt_stable_reflections.load();
+    v.rt_glass_reflect = defaults.rt_glass_reflect.load();
+    v.rt_glass_grime = defaults.rt_glass_grime.load();
     v.rt_rr_problem = nullptr;
     v.rt_nrd_problem = nullptr;
 #ifndef BB_PT_PUBLIC

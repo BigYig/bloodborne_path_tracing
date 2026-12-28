@@ -442,11 +442,11 @@ public:
         bool show_glass = false; ///< debug: tint the TLAS's glass (RT reflections on)
         /// See-through glass: its draws are left out and its reflection covers what is behind.
         bool see_through = false;
-        float glass_reflect = 1.5f; ///< scales see-through glass's reflection and highlights
+        float glass_reflect = 1.0f; ///< scales see-through glass's reflection and highlights
         float glass_clear = 0.85f;  ///< the share of the light behind the glass let through
         /// Scales the pane's own texture over see-through glass. Its scuff marks scatter the
         /// soft reflection and dim what shows through, so the hidden draw's grime stays.
-        float glass_grime = 1.0f;
+        float glass_grime = 0.3f;
         float mirror_reflect = 0.7f; ///< mirrors' reflectance (the game's mirror glass: 0.03)
         /// Glass and mirrors: one exact ray per pixel (full resolution, no history) instead of
         /// the half-resolution cells.

@@ -31,6 +31,9 @@ to adjust bounce count, reflection rays, fog quality and foliage separately.
   fallback.
 - **Volumetric fog** and PT Water both require reflections. With reflections enabled,
   fog can remain active while PT Water is off.
+- Under **Path tracing > Reflections**, adjust metal highlights, glass transparency,
+  refraction and mirror detail. Glass reflections default to 1.00 and glass grime to 0.30.
+  Their sliders and the overall reflection strength slider are in the developer Debug tab.
 - **Keep game’s own fog** restores the original fog and disables PT far haze. Local mist and
   authored area settings remain active.
 - **F10** switches to stock game lighting. Re-enable PT with F10. If the RT scene was not prepared

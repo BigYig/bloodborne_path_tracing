@@ -77,6 +77,8 @@ int main() {
         ~RemoveIni() { std::remove(path.c_str()); }
     } remove_ini{path};
     Environment("BB_CONFIG", path.c_str());
+    Environment("BB_RT_GLASS_REFLECT", nullptr);
+    Environment("BB_RT_GLASS_GRIME", nullptr);
     Environment("BB_RT_FOG_REST", nullptr);
     Environment("BB_RT_PATH_DENOISER", nullptr);
 
@@ -89,6 +91,8 @@ int main() {
     Expect(v.rt_path_denoiser == 1 && v.rt_active_denoiser == ActiveDenoiser::Inactive,
            "prefer RR without claiming it is running");
     Expect(!v.rt_stable_reflections, "rough reflection stabilization defaults off");
+    Expect(v.rt_glass_reflect == 1.0f && v.rt_glass_grime == 0.3f,
+           "glass starts with full reflections and light grime");
     Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
                v.rt_active_light_sampling == LightSampling::Standard,
            "RR starts with Probabilistic requested and no active frame");
@@ -678,9 +682,18 @@ int main() {
                    "restore both saved ray origin preferences");
         }
     }
+    std::ofstream(path) << "rt_quality=custom\nrt_reflect=0\nrt_fog=1\n"
+                          "rt_glass_reflect=1.50\nrt_glass_grime=0.00\n";
+    Load();
+    Save();
+    Load();
+    Expect(!v.rt_reflect && v.rt_fog && v.rt_glass_reflect == 1.5f && v.rt_glass_grime == 0.0f,
+           "fog and saved glass settings survive with reflections off");
     std::ofstream(path) << "rt_quality=low\nrt_reflect=0\n";
     Load();
     Check(Low, low);
+    Expect(v.rt_glass_reflect == 1.0f && v.rt_glass_grime == 0.3f,
+           "missing glass values use the defaults");
     Expect(!v.rt_reflect && !v.rt_precise_ray_origins && !v.rt_precise_reflection_origins,
            "older configurations retain reflections off and load missing preferences as off");
 }

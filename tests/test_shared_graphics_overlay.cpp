@@ -182,6 +182,20 @@ int main() {
         assert(frame.find("Compare classic exposure") == std::string::npos);
     };
     const auto activate = [&](const char* label) { Frame(window->GetID(label), window); };
+    constexpr const char* reflections = "RT reflections";
+    const auto check_reflection_controls = [&](const std::string& frame, bool checkboxes,
+                                               bool sliders) {
+        for (const char* label : {reflections, "Metal reflections", "Sharp metal highlights",
+                                  "Light through glass", "See-through glass", "Glass refraction",
+                                  "Full-res mirror reflections"}) {
+            const bool found = frame.find(std::string("[x] ") + label) != std::string::npos ||
+                               frame.find(std::string("[ ] ") + label) != std::string::npos;
+            assert(found == checkboxes);
+        }
+        for (const char* label : {"Reflection strength", "Glass reflections", "Glass grime"}) {
+            assert((frame.find(label) != std::string::npos) == sliders);
+        }
+    };
     const auto check_disabled_combo = [&](const char* label) {
         activate(label);
         assert(ImGui::GetCurrentContext()->OpenPopupStack.empty());
@@ -201,6 +215,7 @@ int main() {
     tab("Path tracing");
     text = choose_quality("Low");
     assert(s.rt_quality == BbSettings::PtQuality::Low && !s.rt_fog);
+    check_reflection_controls(text, true, false);
     // The preference is available with FSR and independent of the PT sampling preset.
     using BbSettings::ActiveDenoiser;
     assert(text.find("Denoiser inactive") != std::string::npos);
@@ -237,7 +252,8 @@ int main() {
     assert(Frame().find("Active light sampling: Probabilistic") != std::string::npos);
     choose_combo(light_sampling, "Standard");
     assert(s.rt_light_sampling == LightSampling::Standard);
-    s.rt_reflect = false;
+    activate(reflections);
+    assert(!s.rt_reflect);
     assert(Frame().find("Enable reflections to use Probabilistic") != std::string::npos);
     activate(light_sampling);
     text = Frame();
@@ -252,7 +268,8 @@ int main() {
     assert(s.rt_light_sampling == LightSampling::Standard && !sampling_stack.empty());
     Frame(sampling_choices->GetID("Standard"), sampling_choices);
     assert(sampling_stack.empty());
-    s.rt_reflect = true;
+    activate(reflections);
+    assert(s.rt_reflect);
     choose_combo(light_sampling, "Probabilistic");
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
 #ifndef BB_PT_PUBLIC
@@ -640,6 +657,7 @@ int main() {
     assert(text.find(baked_light) != std::string::npos);
     assert(text.find(baked_reflections) != std::string::npos);
     assert(text.find(measure_baked) != std::string::npos);
+    check_reflection_controls(text, false, true);
     assert(s.rt_path_view == 0);
     choose_combo(path_view, "Indirect light only");
     assert(s.rt_path_view == 2);
@@ -744,6 +762,7 @@ int main() {
     text = choose_quality("Custom");
     check_sample_controls(text, true);
     check_moved_controls(text, true);
+    check_reflection_controls(text, true, false);
     assert(text.find("Disable fill lights") != std::string::npos);
     assert(text.find("Show local exposure gain map") == std::string::npos);
     assert(text.find("The game's own fog") == std::string::npos);
@@ -875,7 +894,31 @@ int main() {
     assert(s.rt_extra_indirect && s.rt_extra_rough);
     activate(pt_water);
     assert(!s.rt_water && s.rt_fog && s.rt_fog_quality == 1);
-    s.rt_reflect = false;
+    activate("Glass refraction");
+    assert(!s.rt_glass_refraction_on);
+    activate("See-through glass");
+    activate("Glass refraction");
+    assert(!s.rt_glass_see_through && !s.rt_glass_refraction_on);
+    activate("Light through glass");
+    activate("See-through glass");
+    assert(!s.rt_glass_through && !s.rt_glass_see_through);
+    activate("Light through glass");
+    activate("See-through glass");
+    activate("Glass refraction");
+    assert(s.rt_glass_through && s.rt_glass_see_through && s.rt_glass_refraction_on);
+    activate("Metal reflections");
+    activate("Full-res mirror reflections");
+    assert(!s.rt_metal_reflections && !s.rt_reflect_sharp);
+    activate("Metal reflections");
+    activate("Full-res mirror reflections");
+    assert(s.rt_metal_reflections && s.rt_reflect_sharp);
+    activate(reflections);
+    assert(!s.rt_reflect && s.rt_fog);
+    const bool original_metal_highlights = s.rt_sharp_metal;
+    activate("Sharp metal highlights");
+    assert(s.rt_sharp_metal != original_metal_highlights);
+    activate("Sharp metal highlights");
+    assert(s.rt_sharp_metal == original_metal_highlights);
     activate(stabilize);
     assert(s.rt_stable_reflections);
     activate(extra_rough);

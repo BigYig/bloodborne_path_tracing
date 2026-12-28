@@ -1311,21 +1311,12 @@ void PtQualityControls(BbSettings::Values& s) {
     }
     Hint("Changes lighting, reflection samples and fog. Select Custom to edit these settings "
          "and return to them later. Upscaling is independent.");
-    if (!s.rt_reflect) {
-        ImGui::TextWrapped("Reflections are off. Volumetric fog and traced water need them.");
-#ifdef BB_PT_PUBLIC
-        // A player can bring an older developer INI with reflections disabled.
-        if (ImGui::Button("Enable reflections")) {
-            Store(s.rt_reflect, true, true);
-        }
-#endif
-    }
     if (s.rt_quality != PtQuality::Custom) {
-        const char* fog = !s.rt_fog || !s.rt_reflect ? "off"
-                        : s.rt_fog_physics ? "dynamic" : "lit";
+        const char* fog = !s.rt_fog || !s.rt_reflect ? "off" : s.rt_fog_physics ? "dynamic" : "lit";
+        const int reflection_rays = s.rt_reflect ? s.rt_reflect_rays.load() : 0;
         ImGui::TextDisabled("%d light bounce%s  /  %d reflection ray%s  /  Fog %s",
                             s.rt_bounce_count.load(), s.rt_bounce_count == 1 ? "" : "s",
-                            s.rt_reflect_rays.load(), s.rt_reflect_rays == 1 ? "" : "s", fog);
+                            reflection_rays, reflection_rays == 1 ? "" : "s", fog);
         return;
     }
 
@@ -1392,32 +1383,60 @@ void PtQualityControls(BbSettings::Values& s) {
     Hint("Stops light reflected from nearby surfaces from passing through gaps between leaves. "
          "This can improve performance and make shade under plants darker.");
     ImGui::EndDisabled();
+}
+
+void ReflectionControls(BbSettings::Values& s) {
+    ImGui::SeparatorText("Reflections");
+    Checkbox("RT reflections", s.rt_reflect);
+    Hint("Reflects nearby surfaces and lights in wet stone, polished metal and glass.");
+
+    // Sharp metal highlights also affect direct lighting.
+    Checkbox("Sharp metal highlights", s.rt_sharp_metal);
+    Hint("Sharpens glints on metal surfaces such as weapons and railings.");
 
     ImGui::BeginDisabled(!s.rt_reflect);
-    ImGui::SeparatorText("Reflections");
-    SliderInt("Reflection rays", s.rt_reflect_rays, 1, BbSettings::ReflectRaysMax);
-    const auto tiers = BbSettings::ReflectRaysByTier(s.rt_reflect_rays, s.rt_extra_rough);
-    char hint[192];
-    std::snprintf(hint, sizeof(hint),
-                  "Rays per cell by surface finish. Glossy %d, medium %d, rough %d. "
-                  "More rays reduce grain in wet stone, metal and glass.",
-                  tiers.glossy, tiers.mid, tiers.rough);
-    Hint(hint);
-    ImGui::BeginDisabled(s.rt_reflect_rays <= 1);
-    Checkbox("Extra rough reflection samples##pt", s.rt_extra_rough);
-    Hint("Adds a ray on medium and rough surfaces to reduce grain, up to the glossy ray count. "
-         "Requires at least two reflection rays.");
+    Checkbox("Metal reflections", s.rt_metal_reflections);
+    Hint("Lets metal surfaces reflect nearby objects and lights.");
+    Checkbox("Light through glass", s.rt_glass_through);
+    Hint("Lets light pass through glass panes and lamp covers marked as glass.");
+    ImGui::BeginDisabled(!s.rt_glass_through);
+    Checkbox("See-through glass", s.rt_glass_see_through);
+    Hint("Shows the view behind glass along with reflections on the pane. "
+         "Requires Light through glass.");
+    ImGui::BeginDisabled(!s.rt_glass_see_through);
+    Checkbox("Glass refraction", s.rt_glass_refraction_on);
+    Hint("Slightly shifts the view through glass, as a real pane would. "
+         "Requires See-through glass.");
     ImGui::EndDisabled();
-    SliderInt("Reflection bounces", s.rt_reflect_bounces, 1, 4);
-    Hint("Sets how many surfaces a reflection can follow through glass or between mirrors.");
+    ImGui::EndDisabled();
+    Checkbox("Full-res mirror reflections", s.rt_reflect_sharp);
+    Hint("Sharpens reflections in mirrors and glass. Turning it off can improve frame rate "
+         "and soften reflections.");
 
-    Checkbox("Stabilize rough reflections", s.rt_stable_reflections);
-    Hint("Smooths rough reflections across frames. With Probabilistic light sampling, "
-         "it can cause bright flickering while moving.");
-    Checkbox("PT Water##pt", s.rt_water);
-    Hint("Traces water reflections and refraction. Switching presets keeps your choice. "
-         "Some water changes take full effect at the next game start.");
+    if (s.rt_quality == BbSettings::PtQuality::Custom) {
+        SliderInt("Reflection rays", s.rt_reflect_rays, 1, BbSettings::ReflectRaysMax);
+        const auto tiers = BbSettings::ReflectRaysByTier(s.rt_reflect_rays, s.rt_extra_rough);
+        char hint[192];
+        std::snprintf(hint, sizeof(hint),
+                      "Rays per cell by surface finish. Glossy %d, medium %d, rough %d. "
+                      "More rays reduce grain in wet stone, metal and glass.",
+                      tiers.glossy, tiers.mid, tiers.rough);
+        Hint(hint);
+        ImGui::BeginDisabled(s.rt_reflect_rays <= 1);
+        Checkbox("Extra rough reflection samples##pt", s.rt_extra_rough);
+        Hint("Adds a ray on medium and rough surfaces to reduce grain, up to the glossy ray count. "
+             "Requires at least two reflection rays.");
+        ImGui::EndDisabled();
+        SliderInt("Reflection bounces", s.rt_reflect_bounces, 1, 4);
+        Hint("Sets how many surfaces a reflection can follow through glass or between mirrors.");
 
+        Checkbox("Stabilize rough reflections", s.rt_stable_reflections);
+        Hint("Smooths rough reflections across frames. With Probabilistic light sampling, "
+             "it can cause bright flickering while moving.");
+        Checkbox("PT Water##pt", s.rt_water);
+        Hint("Traces water reflections and refraction. Requires RT reflections. Some water changes "
+             "take full effect at the next game start.");
+    }
     ImGui::EndDisabled();
 }
 
@@ -1705,6 +1724,7 @@ void PathTracingControls(BbSettings::Values& s) {
          "This can increase GPU cost.");
     ImGui::EndDisabled();
     PtQualityControls(s);
+    ReflectionControls(s);
     ImGui::Unindent();
     ImGui::EndDisabled();
 }
@@ -3853,73 +3873,7 @@ bool WorldEditorTab(BbSettings::Values& s, ImVec2 content_size) {
                  "of the Hunter's Nightmare's blood).");
         }
 
-        ImGui::SeparatorText("Reflections");
-        {
-            bool reflect = s.rt_reflect;
-            if (ImGui::Checkbox("RT reflections", &reflect)) {
-                LogToggle("RT reflections", reflect);
-                Store(s.rt_reflect, reflect, true);
-            }
-        }
-        Hint("Glossy surfaces (polished wood, metal, glass) reflect what is really around them: "
-             "the lamps, the light from doors and windows, the room. How much and how sharp "
-             "comes from the game's own material values.");
-        ImGui::BeginDisabled(!s.rt_reflect);
-        Slider("Reflection strength", s.rt_reflect_strength, 0.0f, 4.0f);
-        Hint("1: as the game's materials say. Higher: stronger reflections, for taste.");
-        Checkbox("Metal reflections", s.rt_metal_reflections);
-        Hint("Enables reflections on metal surfaces at half the game's material strength.");
-        ImGui::EndDisabled();
-        // Metal highlights also affect direct lighting when RT reflections are off.
-        Checkbox("Sharp metal highlights", s.rt_sharp_metal);
-        Hint("Sharpens glints on metal such as weapons, buckles and railings. If stone looks "
-             "metallic, mark it as Not metal under Mesh marks.");
-        ImGui::BeginDisabled(!s.rt_reflect);
-        {
-            bool through = s.rt_glass_through;
-            if (ImGui::Checkbox("Light through glass", &through)) {
-                LogToggle("Light through glass", through);
-                Store(s.rt_glass_through, through, true);
-            }
-        }
-        Hint("Window and door panes and lamp cases marked Glass (Mesh marks) let the moonlight "
-             "and lamp light through without a shadow. Off: glass blocks light like a wall.");
-        ImGui::BeginDisabled(!s.rt_glass_through);
-        {
-            bool see = s.rt_glass_see_through;
-            if (ImGui::Checkbox("See-through glass", &see)) {
-                LogToggle("See-through glass", see);
-                Store(s.rt_glass_see_through, see, true);
-            }
-        }
-        ImGui::EndDisabled();
-        Hint("Marked glass becomes transparent: you see the room or street behind it, with the "
-             "glass's reflection on top (strong at grazing angles, faint head-on). Newly marked "
-             "glass turns clear within a couple of seconds. Needs 'Light through glass'.");
-        ImGui::BeginDisabled(!s.rt_glass_through || !s.rt_glass_see_through);
-        Slider("Glass reflections", s.rt_glass_reflect, 0.0f, 4.0f);
-        Hint("How strongly see-through glass reflects the room and the lamps (their highlights "
-             "on the glass). 1: physical glass; higher: more visible, like old glass in a dark "
-             "room.");
-        Slider("Glass grime", s.rt_glass_grime, 0.0f, 2.0f);
-        Hint("Keeps the pane's own texture over see-through glass: scuff marks and crackle "
-             "catch the room's reflection and dim what shows through them. 0: perfectly "
-             "clean glass; 1: the texture as drawn; higher: dirtier.");
-        Checkbox("Glass refraction", s.rt_glass_refraction_on);
-        Hint("Ray-traces the view through glass with a small sideways shift, like looking "
-             "through a flat window. Distant objects stay aligned.");
-        ImGui::EndDisabled();
-        {
-            bool sharp = s.rt_reflect_sharp;
-            if (ImGui::Checkbox("Full-res mirror reflections", &sharp)) {
-                LogToggle("Full-res mirror reflections", sharp);
-                Store(s.rt_reflect_sharp, sharp, true);
-            }
-        }
-        Hint("Glass and mirrors trace their own exact reflection ray for every pixel: a sharp, "
-             "steady image. Off: they share the softer half-resolution reflections of other "
-             "surfaces (blurrier, can shimmer).");
-        ImGui::EndDisabled(); // RT reflections off
+        ImGui::SeparatorText("Reflection diagnostics");
         {
             bool only = s.rt_reflect_only;
             if (ImGui::Checkbox("Show reflections only", &only)) {
@@ -4022,7 +3976,21 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         ImGui::EndDisabled();
 #ifndef BB_PT_PUBLIC
         DebugLightSamplingControls(s);
+
+        ImGui::SeparatorText("Reflections");
         ImGui::BeginDisabled(!s.rt_reflect);
+        Slider("Reflection strength", s.rt_reflect_strength, 0.0f, 4.0f);
+        Hint("1: as the game's materials say. Higher: stronger reflections, for taste.");
+        ImGui::BeginDisabled(!s.rt_glass_through || !s.rt_glass_see_through);
+        Slider("Glass reflections", s.rt_glass_reflect, 0.0f, 4.0f);
+        Hint("How strongly see-through glass reflects the room and the lamps (their highlights "
+             "on the glass). 1: physical glass; higher: more visible, like old glass in a dark "
+             "room.");
+        Slider("Glass grime", s.rt_glass_grime, 0.0f, 2.0f);
+        Hint("Keeps the pane's own texture over see-through glass: scuff marks and crackle "
+             "catch the room's reflection and dim what shows through them. 0: perfectly "
+             "clean glass; 1: the texture as drawn; higher: dirtier.");
+        ImGui::EndDisabled();
         bool marked_glass = s.rt_debug_marked_glass;
         if (ImGui::Checkbox("Marked glass only", &marked_glass)) {
             LogToggle("Marked glass only", marked_glass);
@@ -4031,6 +3999,8 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Limits glass to marked meshes and skips pane searches outside their projected "
              "bounds. Mirrors and tinted windows keep their own rules. Applies for this session.");
         ImGui::EndDisabled();
+
+        ImGui::Separator();
         bool stagger_indices = s.rt_debug_stagger_indices;
         if (ImGui::Checkbox("Stagger mesh index checks", &stagger_indices)) {
             LogToggle("Stagger mesh index checks", stagger_indices);

@@ -67,6 +67,9 @@ def check(root, msys2_root=None):
                    b"Keep game's own fog##pt", b'rt_keep_game_fog=', b'Eye adaptation##pt',
                    b'Exposure compensation##pt', b'Depth-aware local exposure', b'Glare##pt',
                    b'Light sampling', b'Probabilistic', b'Stabilize rough reflections',
+                   b'RT reflections', b'Metal reflections', b'Sharp metal highlights',
+                   b'Light through glass', b'See-through glass', b'Glass refraction',
+                   b'Full-res mirror reflections',
                    b'Foliage classification', b'Fog physics area', b'Fewer nearby fog layers',
                    b'Update still fog every other frame', b'rt_fog_rest=',
                    b'Update offscreen fog lighting less often', b'Parallel fog filter',
@@ -78,6 +81,7 @@ def check(root, msys2_root=None):
         if marker in probe:
             raise ValueError(f'Obsolete PT option in bb-probe.exe ({marker!r})')
     for marker in (b'World Editor', b'Water surface view', b'BB_CAPTURE_TRIGGER', b'BB_VIEW_LOG',
+                   b'Reflection strength', b'Glass reflections', b'Glass grime',
                    b'Experimental light sampling', b'Stronger Realism contrast',
                    b'SHaRC', b'NRD-SH', b'ReSTIR GI',
                    b'Show local exposure gain map', b'Far haze density##pt',

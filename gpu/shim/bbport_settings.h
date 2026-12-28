@@ -984,8 +984,8 @@ struct Values {
     /// behind it shows, drawn and lit by the game) and the glass's RT reflection goes over it.
     std::atomic<bool> rt_glass_see_through{true};
     /// See-through glass: scales its RT reflection and the lamps' highlights on it (0-4).
-    std::atomic<float> rt_glass_reflect{1.5f};
-    std::atomic<float> rt_glass_grime{1.0f};
+    std::atomic<float> rt_glass_reflect{1.0f};
+    std::atomic<float> rt_glass_grime{0.3f};
     /// Glass and mirrors reflect with one exact ray per pixel (full resolution, no history);
     /// off: the half-resolution reflections of other surfaces.
     std::atomic<bool> rt_reflect_sharp{true};
