@@ -66,7 +66,6 @@ const char* RequestedDenoiserName(int choice) {
 std::mutex pt_mutex;
 std::optional<PtQualityValues> custom_pt;
 std::optional<LightSampling> saved_light_sampling;
-LightSampling default_light_sampling = LightSampling::Standard;
 
 PtQualityValues ReadPtQuality(const Values& v) {
     return {v.rt_bounce_count, v.rt_reflect_rays, v.rt_reflect_bounces,
@@ -513,12 +512,12 @@ void SelectLightSampling(LightSampling mode) {
 
 LightSampling RegularLightSampling() {
     std::scoped_lock lock{pt_mutex};
-    return saved_light_sampling.value_or(default_light_sampling);
+    return saved_light_sampling.value_or(DefaultLightSampling);
 }
 
 void RestoreRegularLightSampling() {
     std::scoped_lock lock{pt_mutex};
-    Get().rt_light_sampling = saved_light_sampling.value_or(default_light_sampling);
+    Get().rt_light_sampling = saved_light_sampling.value_or(DefaultLightSampling);
 }
 
 void SelectPtQuality(PtQuality quality) {
@@ -771,14 +770,11 @@ void Load() {
             Set(v, key, value);
         }
     }
-    // Keep the default tied to the final startup denoiser selection.
-    const auto default_sampling = v.rt_path_denoiser == 1 ? LightSampling::Probabilistic
-                                                          : LightSampling::Standard;
+    // Keep the requested sampling preference independent of the startup denoiser.
     {
         std::scoped_lock lock{pt_mutex};
         saved_light_sampling = light_sampling;
-        default_light_sampling = default_sampling;
-        v.rt_light_sampling = light_sampling.value_or(default_light_sampling);
+        v.rt_light_sampling = light_sampling.value_or(DefaultLightSampling);
     }
     // Direct engine launches retain the explicit A/B overrides. Launcher starts refresh
     // their derived environment from this file in run.py, including after an overlay restart.

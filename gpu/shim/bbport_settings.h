@@ -52,6 +52,7 @@ enum class PtQuality { Low, Med, High, Ultra, Custom };
 // Keep the airflow width in metres consistent across the menu, saved settings and renderer.
 constexpr int FogPhysicsMin = 16, FogPhysicsMax = 32;
 enum class LightSampling { Standard, R2, Adaptive, RestirGi, Probabilistic };
+inline constexpr LightSampling DefaultLightSampling = LightSampling::Probabilistic;
 constexpr const char* LightSamplingName(LightSampling mode) {
     switch (mode) {
     case LightSampling::Standard: return "Standard";
@@ -1060,7 +1061,7 @@ struct Values {
     std::atomic<const char*> rt_rr_problem{nullptr};
     std::atomic<const char*> rt_nrd_problem{nullptr};
     // Keep the requested sampler separate from the sampler used on the last frame.
-    std::atomic<LightSampling> rt_light_sampling{LightSampling::Standard};
+    std::atomic<LightSampling> rt_light_sampling{DefaultLightSampling};
     std::atomic<LightSampling> rt_active_light_sampling{LightSampling::Standard};
 #ifndef BB_PT_PUBLIC
     // Start at the original skylight strength for each session's comparison.

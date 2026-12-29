@@ -82,6 +82,12 @@ int main() {
     Environment("BB_RT_FOG_REST", nullptr);
     Environment("BB_RT_PATH_DENOISER", nullptr);
 
+    // The implicit preference exists before a profile is loaded.
+    Expect(Get().rt_light_sampling == LightSampling::Probabilistic &&
+               RegularLightSampling() == LightSampling::Probabilistic &&
+               Get().rt_active_light_sampling == LightSampling::Standard,
+           "requested sampling starts at Probabilistic with no active frame");
+
     // An empty settings file selects High without enabling path tracing.
     std::ofstream(path).close();
     Load();
@@ -157,6 +163,8 @@ int main() {
     {
         std::ifstream file(path);
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
+        Expect(ini.find("rt_light_sampling=") == std::string::npos,
+               "saving unrelated preferences does not write the implicit sampling choice");
         Expect(ini.find("rt_prioritize_sharp_reflections=1") != std::string::npos,
                "the sharp reflection preference is saved");
         for (const char* key : {"fast_probabilistic_trace", "roughness_sampling",
@@ -210,9 +218,10 @@ int main() {
     std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\n";
     Load();
     Expect(v.rt_path_denoiser == 0, "explicit built-in denoising with DLSS");
-    Expect(v.rt_light_sampling == LightSampling::Standard &&
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
+               RegularLightSampling() == LightSampling::Probabilistic &&
                v.rt_active_light_sampling == LightSampling::Standard,
-           "a new session clears light sampling selection and status");
+           "built-in startup keeps an implicit Probabilistic request and resets active sampling");
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
     Expect(!v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
@@ -242,17 +251,19 @@ int main() {
     Environment("BB_RT_PATH_DENOISER", "0");
     Load();
     Expect(v.rt_path_denoiser == 0, "denoiser environment override");
-    Expect(v.rt_light_sampling == LightSampling::Standard,
-           "sampling default follows the denoiser environment override");
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
+               RegularLightSampling() == LightSampling::Probabilistic,
+           "the built-in denoiser environment override preserves the implicit request");
     Environment("BB_RT_PATH_DENOISER", nullptr);
 
     std::ofstream(path) << "rt_path_denoiser=2\n";
     Load();
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
+               RegularLightSampling() == LightSampling::Probabilistic &&
+               v.rt_active_light_sampling == LightSampling::Standard,
+           "NRD startup keeps an implicit Probabilistic request and resets active sampling");
 #ifdef BB_NRD
     Expect(v.rt_path_denoiser == 2, "optional NRD selection");
-    Expect(v.rt_light_sampling == LightSampling::Standard &&
-               v.rt_active_light_sampling == LightSampling::Standard,
-           "NRD starts with Standard sampling");
     Expect(!v.rt_debug_nrd_detail && !v.rt_debug_nrd_narrow, "NRD comparisons default off");
     v.rt_debug_nrd_detail = v.rt_debug_nrd_narrow = true;
     Save();
@@ -274,6 +285,9 @@ int main() {
     Environment("BB_RT_PATH_DENOISER", "2");
     Load();
     Expect(v.rt_path_denoiser == expected_nrd, "NRD environment override follows build support");
+    Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
+               RegularLightSampling() == LightSampling::Probabilistic,
+           "the NRD denoiser environment override preserves the implicit request");
     Environment("BB_RT_PATH_DENOISER", nullptr);
     std::ofstream(path) << "rt_path_denoiser=3\n";
     Load();
@@ -503,10 +517,14 @@ int main() {
                "standalone lighting preferences preserve the default preset");
         SelectLightSampling(stabilize ? Standard : Probabilistic);
         SelectLightSampling(mode);
+        for (auto quality : {Low, Med, High, Ultra, Custom}) {
+            SelectPtQuality(quality);
+            Expect(v.rt_light_sampling == mode && RegularLightSampling() == mode &&
+                       v.rt_stable_reflections == stabilize,
+                   "all quality presets preserve explicit sampling and stabilization choices");
+        }
         SelectPtQuality(Low);
         Check(Low, low);
-        Expect(v.rt_light_sampling == mode && v.rt_stable_reflections == stabilize,
-               "lighting preferences survive named quality selection");
 #ifndef BB_PT_PUBLIC
         SelectLightSampling(RestirGi);
         Expect(v.rt_light_sampling == RestirGi, "experimental sampling applies for the session");
@@ -534,8 +552,18 @@ int main() {
                           "rt_path_denoiser=0\nrt_quality=high\n";
     Load();
     Check(High, high);
-    Expect(v.rt_light_sampling == Standard && !v.rt_stable_reflections,
+    Expect(v.rt_light_sampling == Probabilistic && RegularLightSampling() == Probabilistic &&
+               v.rt_active_light_sampling == Standard && !v.rt_stable_reflections,
            "ignore unsupported and retired values and use startup defaults");
+    RestoreRegularLightSampling();
+    Expect(v.rt_light_sampling == Probabilistic, "restore the implicit choice after an invalid key");
+
+    for (auto quality : {Low, Med, High, Ultra, Custom}) {
+        SelectPtQuality(quality);
+        Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
+                   RegularLightSampling() == LightSampling::Probabilistic,
+               "all quality presets keep the implicit sampling preference");
+    }
 
     // Keep each old numeric mode when moving between presets and saving.
     for (int level = 0; level < FogQualityCount; ++level) {
