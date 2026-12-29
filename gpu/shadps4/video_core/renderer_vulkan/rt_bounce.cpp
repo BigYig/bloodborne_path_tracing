@@ -86,6 +86,8 @@
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_raygen_full_comp.h"
 #include "video_core/host_shaders/rt_bounce_later_probe_comp.h"
+#include "video_core/host_shaders/rt_bounce_leaf_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_leaf_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_share_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
@@ -1024,7 +1026,7 @@ struct RtBounce::RaygenPipelines {
 struct RtBounce::MainPipelines : RaygenPipelines {
     SamplingPass mask, full_mask, publish;
 #ifndef BB_PT_PUBLIC
-    Pass full_raygen;
+    Pass full_raygen, leaf_raygen;
 #endif
     Pass expanded_raygen, full_expanded_raygen;
     Pass sharp_raygen, full_sharp_raygen;
@@ -1045,6 +1047,11 @@ struct RtBounce::MainPipelines : RaygenPipelines {
             }
             return pass.pipeline ? &pass : nullptr;
         };
+#ifndef BB_PT_PUBLIC
+        if (lobes.leaf_direct) {
+            return prepare(leaf_raygen, RT_BOUNCE_LEAF_RAYGEN_COMP);
+        }
+#endif
         if (lobes.later_lobes) {
             return full ? prepare(full_later_raygen, RT_BOUNCE_LATER_FULL_RAYGEN_COMP)
                         : prepare(later_raygen, RT_BOUNCE_LATER_RAYGEN_COMP);
@@ -1931,12 +1938,17 @@ bool RtBounce::ConsumeRrLobeTransition() {
     bool changed = active != std::exchange(rr_lobe_active, active);
     const bool expanded = active && rr_expanded_recorded;
     const auto lobes = expanded ? lobe_sampling_recorded : LobeSampling{};
-    if (lobes != std::exchange(lobe_sampling_active, lobes)) {
+    const auto previous_lobes = std::exchange(lobe_sampling_active, lobes);
+    if (lobes != previous_lobes) {
 #ifndef BB_PT_PUBLIC
         std::printf("RT path: later lobes %s, weak path roulette %s, mixed-cell reuse %s, "
                     "sharp reflection priority %s\n",
                     lobes.later_lobes ? "on" : "off", lobes.roulette ? "on" : "off",
                     lobes.share_cell_ray ? "on" : "off", lobes.prioritize_sharp ? "on" : "off");
+        if (lobes.leaf_direct != previous_lobes.leaf_direct) {
+            std::printf("RT path: Probabilistic leaf direct lighting %s\n",
+                        lobes.leaf_direct ? "on" : "off");
+        }
 #endif
         changed = true;
     }
@@ -6932,8 +6944,18 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                         } else
 #endif
                         {
-                            lobe_trace = trace(later_passes.trace, RT_BOUNCE_LATER_TRACE_COMP,
-                                               later_passes.fast, RT_BOUNCE_LATER_FAST_COMP);
+#ifndef BB_PT_PUBLIC
+                            // Require actual leaf transmission. Windows can set FlagLeafThrough on their own.
+                            if (fast && frame.leaf[0] > 0.0f && settings.rt_debug_leaf_direct) {
+                                lobe_trace = leaf_fast_trace.Get(device, *path_pipeline_layout,
+                                                                 RT_BOUNCE_LEAF_FAST_COMP);
+                                lobes.leaf_direct = fast_probabilistic_trace = bool(lobe_trace);
+                            }
+#endif
+                            if (!lobe_trace) {
+                                lobe_trace = trace(later_passes.trace, RT_BOUNCE_LATER_TRACE_COMP,
+                                                   later_passes.fast, RT_BOUNCE_LATER_FAST_COMP);
+                            }
                         }
                         if (lobe_trace) {
                             continuation_close = close;

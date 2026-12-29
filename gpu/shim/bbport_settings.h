@@ -933,6 +933,8 @@ struct Values {
     // Compare path termination and reflection reuse independently.
     std::atomic<bool> rt_debug_bounce_roulette{false};
     std::atomic<bool> rt_debug_share_cell_ray{false};
+    // Compare sampling one side for direct light on uncovered leaves.
+    std::atomic<bool> rt_debug_leaf_direct{false};
     // Compare half-rate main trace backends for this session and show the active backend.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_main_pipeline{1};

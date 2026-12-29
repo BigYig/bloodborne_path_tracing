@@ -150,6 +150,7 @@ int main() {
     constexpr const char* later_lobes = "Probabilistic later bounces";
     constexpr const char* bounce_roulette = "End weak paths early";
     constexpr const char* share_cell_ray = "Reuse mixed-cell reflection rays";
+    constexpr const char* leaf_direct = "Sample one foliage side";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
@@ -508,6 +509,7 @@ int main() {
     assert(text.find(sharp_priority) != std::string::npos);
     assert(text.find(bounce_roulette) == std::string::npos);
     assert(text.find(share_cell_ray) == std::string::npos);
+    assert(text.find(leaf_direct) == std::string::npos);
     assert(text.find(full_rate_raygen) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
     assert(text.find(main_pipeline) == std::string::npos);
@@ -682,13 +684,18 @@ int main() {
     assert(Frame().find("Reflection pipeline in use: Compute") != std::string::npos);
 
     const int saved_bounce_count = s.rt_bounce_count;
+    const bool saved_foliage = s.rt_foliage;
+    const bool saved_leaf_light = s.rt_leaf_light;
     s.rt_bounce_count = 2;
+    s.rt_foliage = true;
+    s.rt_leaf_light = true;
     auto check_experiments_disabled = [&] {
-        for (const char* label : {bounce_roulette, share_cell_ray}) {
+        for (const char* label : {bounce_roulette, share_cell_ray, leaf_direct}) {
             assert(Frame().find(label) != std::string::npos);
             activate(label);
         }
         assert(!s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+        assert(!s.rt_debug_leaf_direct);
     };
     // The legacy reflection comparison pauses the expanded-sampling experiments.
     check_experiments_disabled();
@@ -718,6 +725,8 @@ int main() {
     s.rt_light_sampling = LightSampling::Probabilistic;
 
     s.rt_bounce_count = 1;
+    activate(leaf_direct);
+    assert(!s.rt_debug_leaf_direct);
     activate(bounce_roulette);
     assert(!s.rt_debug_bounce_roulette);
     activate(share_cell_ray);
@@ -728,6 +737,10 @@ int main() {
     s.rt_bounce_count = 2;
     for (bool half_rate : {false, true}) {
         s.rt_half_bounce = half_rate;
+        activate(leaf_direct);
+        assert(s.rt_debug_leaf_direct == half_rate);
+        activate(leaf_direct);
+        assert(!s.rt_debug_leaf_direct);
         activate(bounce_roulette);
         assert(s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
         activate(share_cell_ray);
@@ -736,6 +749,20 @@ int main() {
         activate(share_cell_ray);
         assert(!s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
     }
+    for (auto* required : {&s.rt_foliage, &s.rt_leaf_light}) {
+        *required = false;
+        activate(leaf_direct);
+        assert(!s.rt_debug_leaf_direct);
+        *required = true;
+    }
+    for (auto* diagnostic : {&s.rt_debug_solid_moon, &s.rt_debug_cutout_mask}) {
+        *diagnostic = true;
+        activate(leaf_direct);
+        assert(!s.rt_debug_leaf_direct);
+        *diagnostic = false;
+    }
+    s.rt_foliage = saved_foliage;
+    s.rt_leaf_light = saved_leaf_light;
     s.rt_prioritize_sharp_reflections = true;
     s.rt_bounce_count = saved_bounce_count;
     s.rt_reflect = saved_reflect;

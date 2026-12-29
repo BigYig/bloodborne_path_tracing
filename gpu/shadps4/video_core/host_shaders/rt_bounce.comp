@@ -5401,10 +5401,31 @@ void main() {
     // larger and slower. The subgroup runs the back side's shadow rays as a second round.
     const uint sides =
         no_direct ? 0u : leaf && RR_TRACE_VALUE((test & PathTestNoLeafBack) == 0u, true) ? 2u : 1u;
+#ifdef RR_LEAF_DIRECT
+    const uint special_leaf_marks =
+        MarkNotFoliage | MarkWindow | MarkCloth | MarkGlass | MarkMirror | MarkWater;
+    const bool sample_leaf_side = sides == 2u && !leaf_cloth && !leaf_not_metal &&
+                                  (leaf_marks & special_leaf_marks) == 0u;
+    float face_weight = 1.0;
+    bool sampled_back = false;
+    if (sample_leaf_side) {
+        // Choose one face independently of the bounce phase and weight it by its chance.
+        const float p_back = clamp(leaf_factor / (1.0 + leaf_factor), 0.25, 0.5);
+        const uint face_hash = Hash(Hash(index) ^ Hash(frame ^ 0xca78b3e5u));
+        sampled_back = float(face_hash >> 8u) * (1.0 / 16777216.0) < p_back;
+        face_weight = sampled_back ? 1.0 / p_back : 1.0 / (1.0 - p_back);
+    }
+    const uint direct_sides = sample_leaf_side ? 1u : sides;
+#endif
     const float front_power = spec_power;
     vec3 direct = vec3(0.0);
+#ifdef RR_LEAF_DIRECT
+    [[dont_unroll]] for (uint s = 0u; s < direct_sides; ++s) {
+        const bool back_side = sampled_back || s == 1u;
+#else
     [[dont_unroll]] for (uint s = 0u; s < sides; ++s) {
         const bool back_side = s == 1u;
+#endif
         if (back_side) {
             TimingCount(2u);
         }
@@ -5416,10 +5437,18 @@ void main() {
         vec3 side_unshadowed = vec3(0.0), side_spec = vec3(0.0);
         const vec3 side_direct =
             PathDirect(world, sign * n, sign * ng, offset, side_unshadowed, side_spec);
+#ifdef RR_LEAF_DIRECT
+        const float weight = (back_side ? leaf_factor : 1.0) * face_weight;
+#else
         const float weight = back_side ? leaf_factor : 1.0;
+#endif
         direct += weight * side_direct;
         unshadowed += weight * side_unshadowed;
+#ifdef RR_LEAF_DIRECT
+        spec_light += face_weight * side_spec; // (none from behind)
+#else
         spec_light += side_spec; // (none from behind)
+#endif
     }
     // The game lights the character from the camera without a shadow ray.
     vec3 camera_direct = vec3(0.0), camera_gloss = vec3(0.0);
