@@ -42,6 +42,44 @@ vec3 DirectMaterialBlend(vec3 top, vec3 bottom, float weight, vec3 tint) {
     return clamp(tint * blended, 0.0, 1.0);
 }
 
+#ifdef RR_ROUGH_ESTIMATE
+// For broad reflections, use the vertex blend to pick a single tinted layer. This skips
+// the detail mask and the other layer, so transitions between materials can shift.
+vec3 RoughMaterialColor(uint shape, uvec4 info, SurfaceUvs uvs, uint ia, uint ib, uint ic,
+                        vec3 w3, float lod) {
+    const uint base = info.x;
+    const bool simple = shape == 2u;
+    const bool top = DirectMaterialInput(uvs, ia, ib, ic, w3, simple ? 1u : 3u).y >= 0.5;
+    const uint shift = (simple ? 0u : 8u) + (top ? 0u : 8u);
+    uint pair;
+    vec2 scale, offset;
+    vec3 tint;
+    if (simple) {
+        pair = top ? 3u : 2u;
+        const uint row = top ? 1u : 7u;
+        scale = vec2(DirectMaterialW(base, row), DirectMaterialY(base, row + 3u));
+        offset = vec2(DirectMaterialW(base, row + 1u), DirectMaterialY(base, row + 4u));
+        tint = vec3(DirectMaterialY(base, 0u), DirectMaterialY(base, 15u), DirectMaterialW(base, 18u));
+    } else {
+        const bool shared_uv = shape == 3u;
+        pair = shared_uv ? 0u : (top ? 5u : 4u);
+        if (shared_uv && !top) {
+            scale = vec2(DirectMaterialY(base, 26u), DirectMaterialY(base, 28u));
+            offset = vec2(DirectMaterialY(base, 27u), DirectMaterialY(base, 29u));
+        } else {
+            const uint row = top ? 20u : 26u;
+            scale = vec2(DirectMaterialW(base, row), DirectMaterialY(base, row + 3u));
+            offset = vec2(DirectMaterialW(base, row + 1u), DirectMaterialY(base, row + 4u));
+        }
+        const uint green = shared_uv ? 33u : 34u;
+        tint = vec3(DirectMaterialY(base, 0u), DirectMaterialY(base, green),
+                    DirectMaterialW(base, green + 3u));
+    }
+    const vec2 uv = DirectMaterialInput(uvs, ia, ib, ic, w3, pair);
+    return clamp(tint * DirectMaterialSample(info.z, shift, lod, uv, scale, offset), 0.0, 1.0);
+}
+#endif
+
 vec3 RunDirectMaterial(uint shape, uvec4 info, SurfaceUvs uvs, uint ia, uint ib, uint ic,
                        vec3 w3, float lod) {
     const uint base = info.x;

@@ -1306,10 +1306,32 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
                         "session.");
     sampling_experiment("Direct material evaluation", s.rt_debug_direct_materials,
                         fast_trace_experiments_available,
-                        "Evaluates matched static material programs directly. Other programs use "
-                        "the interpreter. Requires half-rate Probabilistic tracing with at least "
-                        "two light bounces. Unavailable during incompatible diagnostics. Applies "
-                        "for this session.");
+                        "Evaluates matched static material programs directly in the main light "
+                        "trace. Other programs use the interpreter. Requires half-rate "
+                        "Probabilistic tracing with at least two light bounces. Unavailable "
+                        "during incompatible diagnostics. Applies for this session.");
+
+    const bool reflection_materials_available = expanded_available &&
+        !s.rt_debug_solid_moon && !s.rt_debug_cutout_mask && !s.rt_debug_share_cell_ray;
+    sampling_experiment("Direct materials for regular reflections", s.rt_debug_direct_reflect,
+                        reflection_materials_available,
+                        "Evaluates matched static material programs directly in the regular "
+                        "reflection pass. Requires Probabilistic reflections with surface "
+                        "textures. Unavailable during incompatible diagnostics or mixed-cell "
+                        "ray reuse. Applies for this session.");
+    sampling_experiment("Direct materials for sharp reflections", s.rt_debug_direct_sharp,
+                        reflection_materials_available,
+                        "Evaluates matched static material programs directly in the final "
+                        "reflection pass, including wet surfaces, water and glass. Requires "
+                        "Probabilistic reflections with surface textures. Unavailable during "
+                        "incompatible diagnostics or mixed-cell ray reuse. Applies for this "
+                        "session.");
+    sampling_experiment("Estimate color for rough reflections", s.rt_debug_rough_estimate,
+                        reflection_materials_available && s.rt_debug_direct_reflect,
+                        "Samples one coarse tinted texture layer on matched materials for "
+                        "rough reflections from dry, nonmetal surfaces. Keeps screen-space "
+                        "hits and sharp reflections. Requires Direct materials for regular "
+                        "reflections. Applies for this session.");
 
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
                                    bool enabled, bool show_status, std::atomic<int>& requested_mode,

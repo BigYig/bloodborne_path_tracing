@@ -92,6 +92,9 @@
 #include "video_core/host_shaders/rt_bounce_direct_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_direct_leaf_fast_comp.h"
 #include "video_core/host_shaders/rt_bounce_direct_leaf_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_direct_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_final_direct_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_rough_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_share_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
@@ -1957,6 +1960,14 @@ bool RtBounce::ConsumeRrLobeTransition() {
         if (lobes.direct_materials != previous_lobes.direct_materials) {
             std::printf("RT path: direct material evaluation %s\n",
                         lobes.direct_materials ? "on" : "off");
+        }
+        if (lobes.direct_reflect != previous_lobes.direct_reflect ||
+            lobes.direct_sharp != previous_lobes.direct_sharp ||
+            lobes.rough_estimate != previous_lobes.rough_estimate) {
+            std::printf("RT path: regular reflection direct material evaluation %s, "
+                        "sharp reflection direct material evaluation %s, rough estimate %s\n",
+                        lobes.direct_reflect ? "on" : "off", lobes.direct_sharp ? "on" : "off",
+                        lobes.rough_estimate ? "on" : "off");
         }
         if (lobes.leaf_direct != previous_lobes.leaf_direct) {
             std::printf("RT path: Probabilistic leaf direct lighting %s\n",
@@ -7019,11 +7030,41 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     lobe_composite = composite;
                     expanded_probabilistic = true;
 #ifndef BB_PT_PUBLIC
-                    if (!probing && !diagnostics && settings.rt_debug_share_cell_ray) {
+                    const bool share_cell_requested = settings.rt_debug_share_cell_ray;
+                    if (!probing && !diagnostics && share_cell_requested) {
                         if (const auto shared = shared_cell_reflect.Get(
                                 device, *reflect_pipeline_layout, RT_BOUNCE_REFLECT_SHARE_COMP)) {
                             lobe_reflect = shared;
                             lobes.share_cell_ray = true;
+                        }
+                    }
+                    // Keep regular and sharp reflection experiments independent. An unavailable
+                    // estimate falls back to full direct evaluation, then to the original pass.
+                    if (!probing && !diagnostics && (frame.flags & FlagTextures) &&
+                        !share_cell_requested) {
+                        if (settings.rt_debug_direct_reflect) {
+                            vk::Pipeline regular{};
+                            if (settings.rt_debug_rough_estimate) {
+                                regular = rough_reflect.Get(device, *reflect_pipeline_layout,
+                                                            RT_BOUNCE_REFLECT_ROUGH_COMP);
+                                lobes.rough_estimate = bool(regular);
+                            }
+                            if (!regular) {
+                                regular = direct_reflect.Get(device, *reflect_pipeline_layout,
+                                                             RT_BOUNCE_REFLECT_DIRECT_COMP);
+                            }
+                            if (regular) {
+                                lobe_reflect = regular;
+                                lobes.direct_reflect = true;
+                            }
+                        }
+                        if (settings.rt_debug_direct_sharp) {
+                            if (const auto direct = direct_composite.Get(
+                                    device, *reflect_final_pipeline_layout,
+                                    RT_BOUNCE_REFLECT_FINAL_DIRECT_COMP)) {
+                                lobe_composite = direct;
+                                lobes.direct_sharp = true;
+                            }
                         }
                     }
 #endif

@@ -2307,6 +2307,12 @@ vec3 RunProgram(uvec4 info, SurfaceUvs uvs, uint ia, uint ib, uint ic, vec3 w3, 
 #include "rt_direct_material.glsl"
 #endif
 
+#ifdef RR_ROUGH_ESTIMATE
+// Only the primary reflection hit may use a coarse color. Leaf transmission also calls
+// SurfaceAlbedo during traversal and always needs the original material.
+bool estimate_rough_hit = false;
+#endif
+
 const float AlbedoSize = 256.0, AlbedoLevels = 5.0; // RtAlbedoTextures::Size, Levels
 
 // Parts of the last SurfaceAlbedo, for ALBEDO_DEBUG's character stats: the texture alone, the
@@ -2420,7 +2426,15 @@ bool SurfaceAlbedo(float lod, float footprint, out vec3 albedo) {
     if (row.z == SurfaceProgram) {
 #ifdef RR_DIRECT_MATERIALS
         const uint shape = hit_entry < SurfaceEntries && !alpha_coords ? row.w >> 8u : 0u;
-        albedo = RunDirectMaterial(shape, surface_table[row_index + 1u], uvs, ia, ib, ic, w3, lod);
+#ifdef RR_ROUGH_ESTIMATE
+        if (estimate_rough_hit && shape >= 1u && shape <= 3u) {
+            albedo = RoughMaterialColor(shape, surface_table[row_index + 1u], uvs, ia, ib, ic,
+                                        w3, AlbedoLevels - 1.0);
+        } else
+#endif
+        {
+            albedo = RunDirectMaterial(shape, surface_table[row_index + 1u], uvs, ia, ib, ic, w3, lod);
+        }
 #else
         albedo = RunProgram(surface_table[row_index + 1u], uvs, ia, ib, ic, w3, lod);
 #endif
@@ -7195,7 +7209,13 @@ void main() {
                 travelled += t;
                 continue;
             }
+#ifdef RR_ROUGH_ESTIMATE
+            estimate_rough_hit = b == 0 && ggx && ReflectTier(gloss) == TierRough;
+#endif
             const vec3 albedo = HitAlbedo(hit, front, ReflectAlbedoLod, 0.0);
+#ifdef RR_ROUGH_ESTIMATE
+            estimate_rough_hit = false;
+#endif
             vec3 cached;
             if (use_cache && CacheLookup(hit, hit_normal, true, seed, cached)) {
                 light = albedo * cached;

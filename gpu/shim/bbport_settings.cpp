@@ -585,6 +585,9 @@ void Load() {
     v.rt_debug_share_cell_ray = defaults.rt_debug_share_cell_ray.load();
     v.rt_debug_leaf_direct = defaults.rt_debug_leaf_direct.load();
     v.rt_debug_direct_materials = defaults.rt_debug_direct_materials.load();
+    v.rt_debug_direct_reflect = defaults.rt_debug_direct_reflect.load();
+    v.rt_debug_direct_sharp = defaults.rt_debug_direct_sharp.load();
+    v.rt_debug_rough_estimate = defaults.rt_debug_rough_estimate.load();
     v.rt_debug_main_pipeline = defaults.rt_debug_main_pipeline.load();
     v.rt_active_main_pipeline = defaults.rt_active_main_pipeline.load();
     v.rt_debug_reflection_pipeline = defaults.rt_debug_reflection_pipeline.load();

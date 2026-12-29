@@ -152,6 +152,9 @@ int main() {
     constexpr const char* share_cell_ray = "Reuse mixed-cell reflection rays";
     constexpr const char* leaf_direct = "Sample one foliage side";
     constexpr const char* direct_materials = "Direct material evaluation";
+    constexpr const char* direct_reflect = "Direct materials for regular reflections";
+    constexpr const char* direct_sharp = "Direct materials for sharp reflections";
+    constexpr const char* rough_estimate = "Estimate color for rough reflections";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
@@ -512,6 +515,9 @@ int main() {
     assert(text.find(share_cell_ray) == std::string::npos);
     assert(text.find(leaf_direct) == std::string::npos);
     assert(text.find(direct_materials) == std::string::npos);
+    assert(text.find(direct_reflect) == std::string::npos);
+    assert(text.find(direct_sharp) == std::string::npos);
+    assert(text.find(rough_estimate) == std::string::npos);
     assert(text.find(full_rate_raygen) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
     assert(text.find(main_pipeline) == std::string::npos);
@@ -691,7 +697,15 @@ int main() {
     s.rt_bounce_count = 2;
     s.rt_foliage = true;
     s.rt_leaf_light = true;
+    auto check_reflection_materials_disabled = [&] {
+        for (const char* label : {direct_reflect, direct_sharp, rough_estimate}) {
+            assert(Frame().find(label) != std::string::npos);
+            activate(label);
+        }
+        assert(!s.rt_debug_direct_reflect && !s.rt_debug_direct_sharp && !s.rt_debug_rough_estimate);
+    };
     auto check_experiments_disabled = [&] {
+        check_reflection_materials_disabled();
         for (const char* label : {bounce_roulette, share_cell_ray, leaf_direct, direct_materials}) {
             assert(Frame().find(label) != std::string::npos);
             activate(label);
@@ -765,6 +779,34 @@ int main() {
         assert(!s.rt_debug_direct_materials);
         *required = true;
     }
+    for (auto* diagnostic : {&s.rt_debug_solid_moon, &s.rt_debug_cutout_mask,
+                             &s.rt_debug_share_cell_ray}) {
+        *diagnostic = true;
+        check_reflection_materials_disabled();
+        *diagnostic = false;
+    }
+    const bool saved_half_rate = s.rt_half_bounce;
+    s.rt_bounce_count = 1;
+    for (bool half_rate : {false, true}) {
+        s.rt_half_bounce = half_rate;
+        activate(rough_estimate);
+        assert(!s.rt_debug_rough_estimate);
+        activate(direct_sharp);
+        assert(s.rt_debug_direct_sharp && !s.rt_debug_direct_reflect);
+        activate(rough_estimate);
+        assert(!s.rt_debug_rough_estimate);
+        activate(direct_reflect);
+        assert(s.rt_debug_direct_reflect && s.rt_debug_direct_sharp);
+        activate(direct_sharp);
+        assert(s.rt_debug_direct_reflect && !s.rt_debug_direct_sharp);
+        activate(rough_estimate);
+        assert(s.rt_debug_rough_estimate && !s.rt_debug_direct_materials);
+        activate(rough_estimate);
+        activate(direct_reflect);
+        assert(!s.rt_debug_rough_estimate && !s.rt_debug_direct_reflect);
+    }
+    s.rt_half_bounce = saved_half_rate;
+    s.rt_bounce_count = 2;
     for (auto* diagnostic : {&s.rt_debug_solid_moon, &s.rt_debug_cutout_mask}) {
         *diagnostic = true;
         activate(leaf_direct);

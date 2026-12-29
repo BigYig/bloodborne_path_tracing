@@ -403,6 +403,13 @@ if (BB_PT_BUILD STREQUAL "dev")
         ${later_close} SKY_ESCAPE_PROBE=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_reflect_share_comp
         REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_SHARE_CELL_RAY=1)
+    # Compare static material evaluation independently in the regular and sharp passes.
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_direct_comp
+        REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_DIRECT_MATERIALS=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_final_direct_comp
+        REFLECT_FINAL=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_DIRECT_MATERIALS=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_rough_comp
+        REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_DIRECT_MATERIALS=1 RR_ROUGH_ESTIMATE=1)
     # Compare the two reflection dispatches with the same inline queries in ray generation.
     add_host_shader(rt_bounce.comp rt_bounce_reflect_raygen_comp
         REFLECT=1 RR_LOBE=1 REFLECTION_RAYGEN=1)

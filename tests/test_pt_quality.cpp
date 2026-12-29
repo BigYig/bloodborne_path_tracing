@@ -118,6 +118,9 @@ int main() {
     v.rt_debug_leaf_direct = true;
     Expect(!v.rt_debug_direct_materials, "direct material evaluation defaults off");
     v.rt_debug_direct_materials = true;
+    Expect(!v.rt_debug_direct_reflect && !v.rt_debug_direct_sharp && !v.rt_debug_rough_estimate,
+           "reflection material experiments default off");
+    v.rt_debug_direct_reflect = v.rt_debug_direct_sharp = v.rt_debug_rough_estimate = true;
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "main tracing requests ray generation before any frame runs");
     v.rt_debug_main_pipeline = 2;
@@ -184,6 +187,8 @@ int main() {
            "quality preserves path termination and reflection reuse experiments");
     Expect(v.rt_debug_leaf_direct, "quality preserves the foliage side sampling experiment");
     Expect(v.rt_debug_direct_materials, "quality preserves the direct material experiment");
+    Expect(v.rt_debug_direct_reflect && v.rt_debug_direct_sharp && v.rt_debug_rough_estimate,
+           "quality preserves the reflection material experiments");
     Expect(v.rt_debug_main_pipeline == 2, "quality preserves the main pipeline comparison");
     Expect(v.rt_debug_reflection_pipeline == 2, "quality preserves the reflection comparison");
     Expect(v.rt_debug_selective_origins, "quality preserves the ray origin comparison");
@@ -193,7 +198,9 @@ int main() {
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
         Expect(ini.find("combined_lamp_core") == std::string::npos,
                "combined lamp shadow checks are session-only");
-        for (const char* key : {"bounce_roulette", "share_cell_ray", "leaf_direct", "direct_materials"}) {
+        for (const char* key : {"bounce_roulette", "share_cell_ray", "leaf_direct",
+                                "direct_materials", "direct_reflect", "direct_sharp",
+                                "rough_estimate"}) {
             Expect(ini.find(key) == std::string::npos, "sampling experiments are session-only");
         }
         Expect(ini.find("main_pipeline") == std::string::npos,
@@ -234,6 +241,8 @@ int main() {
            "a new session disables path termination and reflection reuse experiments");
     Expect(!v.rt_debug_leaf_direct, "a new session disables foliage side sampling");
     Expect(!v.rt_debug_direct_materials, "a new session disables direct material evaluation");
+    Expect(!v.rt_debug_direct_reflect && !v.rt_debug_direct_sharp && !v.rt_debug_rough_estimate,
+           "a new session disables the reflection material experiments");
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "a new session requests ray generation and clears active pipeline status");
     Expect(v.rt_debug_reflection_pipeline == 0 && v.rt_active_reflection_pipeline == 0,

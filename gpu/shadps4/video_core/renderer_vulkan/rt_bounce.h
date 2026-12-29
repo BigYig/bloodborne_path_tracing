@@ -2134,6 +2134,7 @@ private:
     int reflection_pipeline_used = 0;
     SamplingPass rr_lobe_fast_trace, expanded_probe_trace, later_probe_trace, shared_cell_reflect;
     SamplingPass leaf_fast_trace, direct_fast_trace, direct_leaf_fast_trace;
+    SamplingPass direct_reflect, direct_composite, rough_reflect;
 #endif
     bool rr_lobe_fast_active = false;
     SamplingPass expanded_trace, expanded_fast_trace, expanded_reflect, expanded_composite;
@@ -2146,6 +2147,7 @@ private:
         bool later_lobes{}, prioritize_sharp{};
 #ifndef BB_PT_PUBLIC
         bool roulette{}, share_cell_ray{}, leaf_direct{}, direct_materials{};
+        bool direct_reflect{}, direct_sharp{}, rough_estimate{};
 #endif
         bool operator==(const LobeSampling&) const = default;
     };
