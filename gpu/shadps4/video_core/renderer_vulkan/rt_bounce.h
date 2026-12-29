@@ -663,6 +663,9 @@ public:
                 const CameraMotion::View& view, vk::AccelerationStructureKHR tlas,
                 const Options& options);
     [[nodiscard]] BbSettings::LightSampling SamplingUsed() const { return sampling_used; }
+#ifndef BB_PT_PUBLIC
+    [[nodiscard]] int ReflectionPipelineUsed() const { return reflection_pipeline_used; }
+#endif
     bool ConsumeRrLobeTransition();
 #ifndef BB_PT_PUBLIC
 #ifdef BB_SHARC
@@ -2122,6 +2125,9 @@ private:
     };
     SamplingPass rr_lobe_trace, rr_lobe_reflect, rr_lobe_composite;
 #ifndef BB_PT_PUBLIC
+    struct ReflectionPipelines;
+    std::unique_ptr<ReflectionPipelines> reflection_pipelines;
+    int reflection_pipeline_used = 0;
     SamplingPass rr_lobe_fast_trace;
     bool rr_lobe_fast_active = false;
 #endif

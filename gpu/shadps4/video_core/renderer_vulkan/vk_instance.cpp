@@ -306,6 +306,12 @@ bool Instance::CreateDevice(bool presentation) {
         vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
         vk::PhysicalDeviceRayQueryFeaturesKHR,
         vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR,
+#ifndef BB_PT_PUBLIC
+        vk::PhysicalDeviceRayTracingPipelineFeaturesKHR,
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+        vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT,
+#endif
+#endif
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     features = feature_chain.get().features;
 
@@ -698,8 +704,40 @@ bool Instance::CreateDevice(bool presentation) {
         LOG_INFO(Render_Vulkan, "fsr4vk: {} found, its device features are enabled",
                  Fsr4Vk::LibraryPathUtf8());
     }
+#ifndef BB_PT_PUBLIC
+    // Ray generation uses the same inline queries and subgroup lamp filtering as compute.
+    const auto reflection_subgroups =
+        vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eArithmetic;
+    reflection_raygen = IsRayPositionFetchSupported() &&
+                        (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eRaygenKHR) &&
+                        (vk11_props.subgroupSupportedOperations & reflection_subgroups) ==
+                            reflection_subgroups &&
+                        feature_chain.get<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>()
+                            .rayTracingPipeline &&
+                        enabled_extensions.size() < enabled_extensions.capacity() &&
+                        add_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+    // Exposing the extension alone does not imply that the implementation reorders work.
+    if (reflection_raygen && enabled_extensions.size() < enabled_extensions.capacity() &&
+        feature_chain.get<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>()
+            .rayTracingInvocationReorder &&
+        std::ranges::find(available_extensions,
+                          VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) !=
+            available_extensions.end()) {
+        const auto reorder_properties =
+            physical_device.getProperties2<vk::PhysicalDeviceProperties2,
+                                           vk::PhysicalDeviceRayTracingInvocationReorderPropertiesEXT>();
+        if (reorder_properties.get<vk::PhysicalDeviceRayTracingInvocationReorderPropertiesEXT>()
+                .rayTracingInvocationReorderReorderingHint ==
+            vk::RayTracingInvocationReorderModeEXT::eReorder) {
+            reflection_ser = add_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+        }
+    }
+#endif
+#endif
+
     // bbport: DLSS (optional bridge DLL) needs its own device extensions on NVIDIA GPUs.
-    const size_t renderer_extension_count = enabled_extensions.size();
+    size_t renderer_extension_count = enabled_extensions.size();
     std::vector<const char*> dlss_extensions;
     if (Dlss* dlss = Dlss::Get()) {
         dlss->AppendDeviceExtensions(*instance, physical_device, dlss_extensions);
@@ -911,6 +949,16 @@ bool Instance::CreateDevice(bool presentation) {
         vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR{
             .rayTracingPositionFetch = true,
         },
+#ifndef BB_PT_PUBLIC
+        vk::PhysicalDeviceRayTracingPipelineFeaturesKHR{
+            .rayTracingPipeline = true,
+        },
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+        vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT{
+            .rayTracingInvocationReorder = true,
+        },
+#endif
+#endif
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
             .pipelineExecutableInfo = true,
         },
@@ -1005,7 +1053,47 @@ bool Instance::CreateDevice(bool presentation) {
         device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     }
 
+#ifndef BB_PT_PUBLIC
+    if (!reflection_raygen) {
+        device_chain.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
+    }
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+    if (!reflection_ser) {
+        device_chain.unlink<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>();
+    }
+#endif
+#endif
+
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
+#ifndef BB_PT_PUBLIC
+    if (device_result != vk::Result::eSuccess && reflection_raygen) {
+        // Keep the compute path available on drivers that fail with the optional features.
+        LOG_WARNING(Render_Vulkan, "Device creation with reflection ray generation failed: {}; "
+                                   "retrying with compute reflections", vk::to_string(device_result));
+        const auto remove_reflection_extension = [&](std::string_view name) {
+            const auto it = std::ranges::find_if(enabled_extensions,
+                                                 [&](const char* extension) { return name == extension; });
+            if (it != enabled_extensions.end()) {
+                enabled_extensions.erase(it);
+                --renderer_extension_count;
+            }
+        };
+#ifdef VK_EXT_ray_tracing_invocation_reorder
+        if (reflection_ser) {
+            device_chain.unlink<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>();
+            remove_reflection_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+            reflection_ser = false;
+        }
+#endif
+        device_chain.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
+        remove_reflection_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        reflection_raygen = false;
+        device_chain.get().enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
+        auto retry = physical_device.createDeviceUnique(device_chain.get());
+        device_result = retry.result;
+        dev = std::move(retry.value);
+    }
+#endif
     if (device_result != vk::Result::eSuccess && enabled_extensions.size() > renderer_extension_count) {
         // bbport: NGX can list its extensions while a driver part they need is missing or out
         // of date. DLSS is optional: retry without its extensions, with DLSS off for this run.
@@ -1028,6 +1116,11 @@ bool Instance::CreateDevice(bool presentation) {
         return false;
     }
     device = std::move(dev);
+#ifndef BB_PT_PUBLIC
+    LOG_INFO(Render_Vulkan, "Reflection ray generation: {}; invocation reordering: {}",
+             reflection_raygen ? "enabled" : "unavailable",
+             reflection_ser ? "enabled" : "unavailable");
+#endif
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
     LowLatency::Init(*this);

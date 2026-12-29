@@ -1678,6 +1678,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                              active_denoiser == BbSettings::ActiveDenoiser::Nrd;
         settings.rt_active_light_sampling = sampled && rt_bounce ? rt_bounce->SamplingUsed()
                                                                 : BbSettings::LightSampling::Standard;
+#ifndef BB_PT_PUBLIC
+        const bool rr_recorded =
+            active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction && rt_path_recorded;
+        const int reflection_pipeline =
+            rr_recorded && rt_bounce ? rt_bounce->ReflectionPipelineUsed() : 0;
+        if (settings.rt_active_reflection_pipeline.exchange(reflection_pipeline) != reflection_pipeline) {
+            std::printf("RT reflections: active pipeline %s\n",
+                        reflection_pipeline == 2 ? "ray generation + SER"
+                        : reflection_pipeline == 1 ? "ray generation" : "compute");
+        }
+#endif
         settings.post.graded = rt_grade_recorded;
         rt_grade_recorded = false;
         BbPtLog::ReportFrame(rt_cache->Map());

@@ -1273,6 +1273,29 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
     Hint("Compares a faster shader for Probabilistic sampling. Requires Ray Reconstruction and "
          "Bounced light at half rate. Probes use the regular shader. Applies for this session.");
     ImGui::EndDisabled();
+
+    constexpr const char* pipelines[] = {"Compute", "Ray generation", "Ray generation + SER"};
+    const int last_pipeline = int(std::size(pipelines)) - 1;
+    const int pipeline = std::clamp(s.rt_debug_reflection_pipeline.load(), 0, last_pipeline);
+    const bool can_select =
+        denoiser == 1 && requested == LightSampling::Probabilistic && s.rt_reflect;
+    ImGui::BeginDisabled(!can_select);
+    if (ImGui::BeginCombo("Reflection tracing pipeline", pipelines[pipeline])) {
+        for (int i = 0; i <= last_pipeline; ++i) {
+            if (ImGui::Selectable(pipelines[i], i == pipeline)) {
+                s.rt_debug_reflection_pipeline = i;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    Hint("Compares reflection tracing with Ray Reconstruction and Probabilistic sampling. "
+         "SER groups similar work and checks lights separately for each hit. Experimental. "
+         "Probes, other modes and unsupported devices use Compute. Applies for this session.");
+    ImGui::EndDisabled();
+    if (can_select && pipeline != 0) {
+        const int active = std::clamp(s.rt_active_reflection_pipeline.load(), 0, last_pipeline);
+        ImGui::TextDisabled("Reflection pipeline in use: %s", pipelines[active]);
+    }
 }
 #endif
 

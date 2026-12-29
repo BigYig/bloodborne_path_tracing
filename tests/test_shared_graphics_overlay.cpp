@@ -146,6 +146,7 @@ int main() {
     constexpr const char* stabilize = "Stabilize rough reflections";
     constexpr const char* light_sampling = "Light sampling";
     constexpr const char* fast_probabilistic_trace = "Fast Probabilistic trace";
+    constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
 #ifndef BB_PT_PUBLIC
     constexpr const char* experimental_sampling = "Experimental light sampling";
 #endif
@@ -481,6 +482,7 @@ int main() {
     assert(text.find("Reset indirect lighting") == std::string::npos);
 #ifdef BB_PT_PUBLIC
     assert(text.find(fast_probabilistic_trace) == std::string::npos);
+    assert(text.find(reflection_pipeline) == std::string::npos);
     assert(text.find("World Editor") == std::string::npos);
     assert(text.find("Bounce colour retention") == std::string::npos);
     assert(text.find("Show RT geometry") == std::string::npos);
@@ -599,6 +601,31 @@ int main() {
             s.rt_half_bounce = true;
         }
     }
+    const bool saved_reflect = s.rt_reflect;
+    s.rt_reflect = true;
+    assert(s.rt_debug_reflection_pipeline == 0);
+    assert(Frame().find(reflection_pipeline) != std::string::npos);
+    choose_combo(reflection_pipeline, "Ray generation");
+    assert(s.rt_debug_reflection_pipeline == 1);
+    s.rt_active_reflection_pipeline = 1;
+    assert(Frame().find("Reflection pipeline in use: Ray generation") != std::string::npos);
+    choose_combo(reflection_pipeline, "Ray generation + SER");
+    assert(s.rt_debug_reflection_pipeline == 2);
+    s.rt_active_reflection_pipeline = 2;
+    assert(Frame().find("Reflection pipeline in use: Ray generation + SER") != std::string::npos);
+    s.rt_active_reflection_pipeline = 0;
+    assert(Frame().find("Reflection pipeline in use: Compute") != std::string::npos);
+    choose_combo(reflection_pipeline, "Compute");
+    assert(s.rt_debug_reflection_pipeline == 0);
+    s.rt_reflect = false;
+    check_disabled_combo(reflection_pipeline);
+    s.rt_reflect = true;
+    s.rt_path_denoiser = 0;
+    check_disabled_combo(reflection_pipeline);
+    s.rt_path_denoiser = 1;
+    s.rt_light_sampling = LightSampling::Standard;
+    check_disabled_combo(reflection_pipeline);
+    s.rt_reflect = saved_reflect;
     s.rt_half_bounce = saved_half_bounce;
     s.rt_light_sampling = saved_sampling;
     s.rt_active_light_sampling = active_sampling;

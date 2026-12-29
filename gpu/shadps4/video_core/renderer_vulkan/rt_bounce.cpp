@@ -60,6 +60,8 @@
 #include "video_core/host_shaders/rt_sharc_shared_update_comp.h"
 #include "video_core/host_shaders/rt_sharc_shared_water_comp.h"
 #endif
+#include "video_core/host_shaders/rt_bounce_reflect_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_ser_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_fast_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
@@ -822,6 +824,166 @@ bool RtBounce::PrepareCutouts(vk::CommandBuffer cmd, const Options& options,
 }
 #endif
 
+#ifndef BB_PT_PUBLIC
+// Both reflection dispatches still use inline queries. Only the ray generation group
+// needs a shader binding table record, since the queries handle all hits and misses.
+struct RtBounce::ReflectionPipelines {
+    struct Pass {
+        vk::UniquePipeline pipeline;
+        std::unique_ptr<RtBuffer> table;
+        vk::StridedDeviceAddressRegionKHR record{};
+        bool failed = false;
+    };
+    vk::UniqueDescriptorSetLayout descriptors;
+    vk::UniquePipelineLayout layout;
+    vk::PhysicalDeviceRayTracingPipelinePropertiesKHR limits;
+    Pass raygen;
+    Pass reordered;
+
+    bool Init(const Instance& instance, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+        auto device = instance.GetDevice();
+        limits = instance.GetPhysicalDevice()
+                     .getProperties2<vk::PhysicalDeviceProperties2,
+                                     vk::PhysicalDeviceRayTracingPipelinePropertiesKHR>()
+                     .get<vk::PhysicalDeviceRayTracingPipelinePropertiesKHR>();
+        std::vector<vk::DescriptorSetLayoutBinding> ray_bindings(bindings.begin(), bindings.end());
+        for (auto& binding : ray_bindings) {
+            binding.stageFlags = vk::ShaderStageFlagBits::eRaygenKHR;
+        }
+        auto set = device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(ray_bindings.size()),
+            .pBindings = ray_bindings.data(),
+        });
+        if (set.result != vk::Result::eSuccess) {
+            return false;
+        }
+        descriptors = std::move(set.value);
+        const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eRaygenKHR,
+                                          .size = sizeof(PassPush)};
+        auto pl = device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*descriptors,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        });
+        if (pl.result != vk::Result::eSuccess) {
+            return false;
+        }
+        layout = std::move(pl.value);
+        return true;
+    }
+
+    bool Build(const Instance& instance, Pass& pass, std::span<const u32> code) {
+        const auto device = instance.GetDevice();
+        auto module = device.createShaderModuleUnique({.codeSize = code.size_bytes(),
+                                                        .pCode = code.data()});
+        if (module.result != vk::Result::eSuccess) {
+            return false;
+        }
+        const vk::PipelineShaderStageCreateInfo stage{
+            .stage = vk::ShaderStageFlagBits::eRaygenKHR, .module = *module.value, .pName = "main"};
+        const vk::RayTracingShaderGroupCreateInfoKHR group{
+            .type = vk::RayTracingShaderGroupTypeKHR::eGeneral,
+            .generalShader = 0,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+        };
+        auto result = device.createRayTracingPipelineKHRUnique({}, {}, {
+            .stageCount = 1,
+            .pStages = &stage,
+            .groupCount = 1,
+            .pGroups = &group,
+            .maxPipelineRayRecursionDepth = 1,
+            .layout = *layout,
+        });
+        if (result.result != vk::Result::eSuccess) {
+            return false;
+        }
+        // The record's stride and the table's base address have independent alignments.
+        const vk::DeviceSize align = limits.shaderGroupHandleAlignment;
+        const vk::DeviceSize stride = (limits.shaderGroupHandleSize + align - 1) & ~(align - 1);
+        const vk::DeviceSize mask = limits.shaderGroupBaseAlignment - 1;
+        auto table = RtBuffer::Create(instance, stride + mask,
+                                      vk::BufferUsageFlagBits::eShaderBindingTableKHR,
+                                      RtBuffer::Memory::Upload);
+        if (!table) {
+            return false;
+        }
+        const auto address = (table->address + mask) & ~mask;
+        auto* record = static_cast<u8*>(table->mapped) + (address - table->address);
+        if (device.getRayTracingShaderGroupHandlesKHR(*result.value, 0, 1,
+                                                      limits.shaderGroupHandleSize, record) !=
+            vk::Result::eSuccess) {
+            return false;
+        }
+        pass.record = vk::StridedDeviceAddressRegionKHR{address, stride, stride};
+        pass.table = std::move(table);
+        pass.pipeline = std::move(result.value);
+        return true;
+    }
+
+    const Pass* Get(const Instance& instance, int mode, u32 width, u32 height) {
+        if ((mode != 1 && mode != 2) || u64(width) * height > limits.maxRayDispatchInvocationCount) {
+            return nullptr;
+        }
+        // Compilers without reorder support emit the plain module for both variants.
+        // A failed or unsupported selection must fall back before either dispatch.
+        const bool ser = mode == 2;
+        if (ser) {
+            static const bool compiled = !std::ranges::equal(RT_BOUNCE_REFLECT_RAYGEN_COMP,
+                                                              RT_BOUNCE_REFLECT_SER_COMP);
+            if (!compiled || !instance.SupportsReflectionSer()) {
+                return nullptr;
+            }
+        }
+        auto& pass = ser ? reordered : raygen;
+        if (!pass.pipeline && !pass.failed) {
+            const auto code = ser ? std::span<const u32>{RT_BOUNCE_REFLECT_SER_COMP}
+                                  : std::span<const u32>{RT_BOUNCE_REFLECT_RAYGEN_COMP};
+            pass.failed = !Build(instance, pass, code);
+            if (pass.failed) {
+                std::printf("RT reflections: pipeline %d unavailable, using compute\n", mode);
+            }
+        }
+        return pass.pipeline ? &pass : nullptr;
+    }
+
+    void Trace(vk::CommandBuffer cmd, const Pass& pass,
+               std::span<const vk::WriteDescriptorSet> writes, const PassPush& push,
+               u32 width, u32 height) const {
+        using Stage = vk::PipelineStageFlagBits2;
+        using Access = vk::AccessFlagBits2;
+        // The existing barriers target compute. Make the TLAS, material images and lobe
+        // choices visible to ray generation, then return the hits to the compute composite.
+        const bool pixels = push.step[0] != 0;
+        const vk::MemoryBarrier2 before{
+            .srcStageMask = pixels ? Stage::eRayTracingShaderKHR : Stage::eAllCommands,
+            .srcAccessMask = Access::eMemoryWrite,
+            .dstStageMask = Stage::eRayTracingShaderKHR,
+            .dstAccessMask = Access::eShaderRead | Access::eShaderWrite |
+                             Access::eAccelerationStructureReadKHR,
+        };
+        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+        cmd.bindPipeline(vk::PipelineBindPoint::eRayTracingKHR, *pass.pipeline);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eRayTracingKHR, *layout, 0, writes);
+        cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eRaygenKHR, 0, sizeof(push), &push);
+        const vk::StridedDeviceAddressRegionKHR empty{};
+        cmd.traceRaysKHR(pass.record, empty, empty, empty, width, height, 1);
+        if (pixels) {
+            const vk::MemoryBarrier2 after{
+                .srcStageMask = Stage::eRayTracingShaderKHR,
+                .srcAccessMask = Access::eShaderWrite,
+                .dstStageMask = Stage::eComputeShader,
+                .dstAccessMask = Access::eShaderRead | Access::eShaderWrite,
+            };
+            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+        }
+    }
+};
+#endif
+
 RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
                    VideoCore::TextureCache& texture_cache_, Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
@@ -993,6 +1155,16 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     };
     build(reflect_bindings, sizeof(PassPush), RT_BOUNCE_REFLECT_COMP, reflect_layout,
           reflect_pipeline_layout, reflect_pipeline);
+#ifndef BB_PT_PUBLIC
+    if (instance.SupportsReflectionRaygen()) {
+        auto pipelines = std::make_unique<ReflectionPipelines>();
+        if (pipelines->Init(instance, reflect_bindings)) {
+            reflection_pipelines = std::move(pipelines);
+        } else {
+            std::printf("RT reflections: ray generation layout unavailable, using compute\n");
+        }
+    }
+#endif
     const std::array reflect_final_bindings = {
         Binding(0, Type::eStorageBuffer),  Binding(1, Type::eSampledImage),
         Binding(4, Type::eStorageBuffer),  Binding(7, Type::eStorageImage),
@@ -1450,6 +1622,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
+#ifndef BB_PT_PUBLIC
+        || reflection_pipelines
+#endif
         || fog_counters.readback || material
 #ifdef BB_NRD
         || nrd_pass || nrd_reflections
@@ -1596,6 +1771,7 @@ bool RtBounce::ConsumeRrLobeTransition() {
 void RtBounce::OnFrameStart() {
     sampling_used = BbSettings::LightSampling::Standard;
 #ifndef BB_PT_PUBLIC
+    reflection_pipeline_used = 0;
 #ifdef BB_SHARC
     sharc.active = false;
     sharc.problem = nullptr;
@@ -7994,16 +8170,35 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                           .reflect_rays_rough = rays.rough,
                           .sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
                           .wet_gloss = RtTuning::WetGloss};
+            // Select one backend for the entire pair. Probes and other sampling modes
+            // retain the compute pipeline and its original data layout.
+            const u32 pixel_width = (frame.flags & FlagHalfBounce) ? half_width : width;
+#ifndef BB_PT_PUBLIC
+            const int requested = settings.rt_debug_reflection_pipeline.load();
+            const bool can_trace = requested != 0 && reflection_pipelines && lobe_trace &&
+                                   cell_trace == lobe_reflect && !probing && !hang_probe;
+            const auto* raygen = can_trace
+                                     ? reflection_pipelines->Get(instance, requested, pixel_width, height)
+                                     : nullptr;
+            reflection_pipeline_used = raygen ? requested : 0;
+#endif
+            const auto trace = [&](u32 w, u32 h) {
+#ifndef BB_PT_PUBLIC
+                if (raygen) {
+                    reflection_pipelines->Trace(cmdbuf, *raygen, writes, push, w, h);
+                    return;
+                }
+#endif
+                dispatch(cell_trace, *reflect_pipeline_layout, writes, push, w, h);
+            };
             {
                 const RtProfileScope part{"RT reflect: trace (cells)"};
-                dispatch(cell_trace, *reflect_pipeline_layout, writes, push, half_width,
-                         half_height);
+                trace(half_width, half_height);
             }
             if (lobe_trace) {
                 const RtProfileScope part{"RT reflect: trace (pixels)"};
                 push.step[0] = 1;
-                dispatch(cell_trace, *reflect_pipeline_layout, writes, push,
-                         (frame.flags & FlagHalfBounce) ? half_width : width, height);
+                trace(pixel_width, height);
             }
         }
 #ifdef BB_NRD

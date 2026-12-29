@@ -367,6 +367,15 @@ public:
         return IsRayQuerySupported() && ray_position_fetch;
     }
 
+#ifndef BB_PT_PUBLIC
+    bool SupportsReflectionRaygen() const {
+        return reflection_raygen;
+    }
+    bool SupportsReflectionSer() const {
+        return reflection_ser;
+    }
+#endif
+
     /// bbport: acceleration structure limits (scratch alignment, geometry counts).
     const vk::PhysicalDeviceAccelerationStructurePropertiesKHR&
     GetAccelerationStructureProperties() const {
@@ -735,6 +744,10 @@ private:
     mutable FsrSupportCache fsr412_support_cache;
     bool ray_query{}; // bbport: acceleration structure + ray query + deferred host operations
     bool ray_position_fetch{}; // bbport: VK_KHR_ray_tracing_position_fetch
+#ifndef BB_PT_PUBLIC
+    bool reflection_raygen{};
+    bool reflection_ser{};
+#endif
     bool pipeline_executable_info{}; // bbport: VK_KHR_pipeline_executable_properties
     bool supports_memory_budget{};
     bool buffer_marker{};

@@ -201,6 +201,10 @@ function(add_host_shader FILENAME SHADER_NAME)
         "FOG_INTEGRATE=1" IN_LIST DEFINES)
         list(APPEND DEFINES FOG_PARALLEL_FILTER=1)
     endif()
+    set(STAGE_ARGS "")
+    if ("REFLECTION_RAYGEN=1" IN_LIST DEFINES)
+        set(STAGE_ARGS "-S" "rgen")
+    endif()
     list(TRANSFORM DEFINES PREPEND "-D")
     set(INCLUDE_ARGS "")
     set(EXTRA_INCLUDES "")
@@ -214,7 +218,7 @@ function(add_host_shader FILENAME SHADER_NAME)
     endif()
     add_custom_command(OUTPUT ${OUT}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
-        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o ${OUT} --vn ${SYMBOL} ${DEFINES} ${INCLUDE_ARGS} ${SHADER_SRC}/${FILENAME}
+        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 ${STAGE_ARGS} -o ${OUT} --vn ${SYMBOL} ${DEFINES} ${INCLUDE_ARGS} ${SHADER_SRC}/${FILENAME}
         COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
         DEPENDS ${SHADER_SRC}/${FILENAME} ${HOST_SHADER_INCLUDES} ${EXTRA_INCLUDES} VERBATIM)
     set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
@@ -335,6 +339,12 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_fast_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1)
+    # Compare the two reflection dispatches with the same inline queries in ray generation.
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_raygen_comp
+        REFLECT=1 RR_LOBE=1 REFLECTION_RAYGEN=1)
+    # Keep the subgroup-free reordering experiment available only in dev builds.
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_ser_comp
+        REFLECT=1 RR_LOBE=1 REFLECTION_RAYGEN=1 REFLECTION_SER=1)
     # Both denoisers use the same first-hit reservoirs. Only NRD consumes the selected guide.
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_comp TRACE=1 PATH=1 NO_PROBES=1 NRD_GUIDES=1 RESTIR_GI=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_restir_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 NRD_GUIDES=1 RESTIR_GI=1)

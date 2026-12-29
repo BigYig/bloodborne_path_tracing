@@ -32,6 +32,13 @@
 //             an edge-aware filter, and the sum replaces the game's diffuse light.
 // The reflection, water and fog variants are described with their code further down.
 #version 460
+#if defined(REFLECTION_RAYGEN) && defined(REFLECTION_SER) && defined(GL_EXT_shader_invocation_reorder)
+#extension GL_EXT_shader_invocation_reorder : require
+#define REFLECTION_REORDER 1
+#endif
+#ifdef REFLECTION_RAYGEN
+#extension GL_EXT_ray_tracing : require
+#endif
 // The specialized trace is selected only when the frame matches these fixed values.
 #ifdef RR_LOBE_FAST_TRACE
 #define RR_TRACE_VALUE(value, fixed) fixed
@@ -65,7 +72,12 @@
 #include "rt_sharc.glsl"
 #endif
 
+#ifdef REFLECTION_RAYGEN
+#define DispatchInvocationID gl_LaunchIDEXT
+#else
+#define DispatchInvocationID gl_GlobalInvocationID
 layout(local_size_x = 8, local_size_y = 8) in;
+#endif
 
 // RtBounce::FrameData, written in the command stream before the passes.
 layout(binding = 0, std430) readonly buffer Frame {
@@ -998,10 +1010,17 @@ layout(binding = 10, std430) buffer Stats {
 // NaN guards. NanCount counts `bad` at `site`, one atomic per subgroup (every invocation that
 // reaches the site must call it). Finite returns `v`, or 0 with a count when it is not finite.
 void NanCount(uint site, bool bad) {
+#ifdef REFLECTION_REORDER
+    // Count rejected results directly so this path never reduces across a subgroup.
+    if (bad) {
+        atomicAdd(stats[NanCounts + site], 1u);
+    }
+#else
     const uint n = subgroupAdd(bad ? 1u : 0u);
     if (subgroupElect() && n > 0u) {
         atomicAdd(stats[NanCounts + site], n);
     }
+#endif
 }
 
 // A count or a largest value for the log, with one atomic per subgroup; every invocation that
@@ -1515,6 +1534,19 @@ LampSet LampsNear(vec3 p) {
         return LampSet(uvec4(words[0], words[1], words[2], words[3]),
                        uvec4(words[4], words[5], words[6], words[7]));
     }
+#ifdef REFLECTION_REORDER
+    // Test lamp reach per hit and retain the existing slot order.
+    const vec3 q = any(isnan(p)) || any(isinf(p)) ? vec3(0.0) : p;
+    for (uint i = 0u; i < count; ++i) {
+        const vec4 light = lights[3u * i];
+        const vec3 d = q - light.xyz;
+        if (light.w * dot(d, d) < 1.0 || LampBall(i) || LampPanel(i)) {
+            words[i >> 5u] |= 1u << (i & 31u);
+        }
+    }
+    return LampSet(uvec4(words[0], words[1], words[2], words[3]),
+                   uvec4(words[4], words[5], words[6], words[7]));
+#else
     const vec3 q = any(isnan(p)) || any(isinf(p)) ? vec3(0.0) : p; // keeps the box finite
     const vec3 lo = subgroupMin(q), hi = subgroupMax(q);
     const uint rank = subgroupExclusiveAdd(1u), testers = subgroupAdd(1u);
@@ -1527,6 +1559,7 @@ LampSet LampsNear(vec3 p) {
     }
     return LampSet(subgroupOr(uvec4(words[0], words[1], words[2], words[3])),
                    subgroupOr(uvec4(words[4], words[5], words[6], words[7])));
+#endif
 }
 
 // The next (lowest) slot of a LampsNear set, taken out of it.
@@ -3485,7 +3518,7 @@ const float CacheSpread = 4.0;
 
 // The spot for this pixel and frame, round `hit` in the plane across `n`'s main axis.
 vec3 CacheSpreadSpot(vec3 hit, vec3 n) {
-    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    const uvec2 pixel = DispatchInvocationID.xy;
     uint seed = Hash(Hash(Hash(pixel.x) ^ pixel.y) ^ frame ^ 0x7F4A7C15u);
 #ifdef BB_SHARC_SHARED
     const float r = CacheSpread * BbVoxelSize(hit) * sqrt(float(seed >> 8u) / 16777216.0);
@@ -6451,12 +6484,35 @@ bool NeedsReflectionCell(ivec2 top) {
 }
 #endif
 
+#ifdef REFLECTION_REORDER
+// Sort by estimated work before any ray queries. The hint never changes which
+// pixels are shaded, their sampling coordinates or their actual ray budgets.
+uint ReflectionWorkHint() {
+    const bool per_pixel = step.x != 0;
+    ivec2 p = ivec2(gl_LaunchIDEXT.xy);
+    if (!per_pixel) {
+        p *= 2;
+    } else if ((flags & FlagHalfBounce) != 0u) {
+        p.x = 2 * p.x + ((p.y ^ int(frame & 1u)) & 1);
+    }
+    if (any(greaterThanEqual(p, ivec2(size))) ||
+        (per_pixel && reflect_hit[LobeOffset(p)] <= 0.0)) {
+        return 3u;
+    }
+    return ReflectTier(texelFetch(gloss_tex, p, 0).x);
+}
+#endif
+
 void main() {
+#ifdef REFLECTION_REORDER
+    // One uniform reorder point. Keep the traversal loop and its state on one side of it.
+    reorderThreadEXT(ReflectionWorkHint(), 2u);
+#endif
 #ifdef RR_LOBE
     // The second dispatch uses one lane per sampled pixel. Keep the original
     // pixel coordinates for the origin, orientation, random sequence and guide.
     const bool pixel_pass = step.x != 0;
-    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 cell = ivec2(DispatchInvocationID.xy);
     if (pixel_pass && (flags & FlagHalfBounce) != 0u) {
         cell.x = 2 * cell.x + ((cell.y ^ int(frame & 1u)) & 1);
     }
