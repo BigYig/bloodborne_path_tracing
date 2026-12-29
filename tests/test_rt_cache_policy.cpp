@@ -8,12 +8,14 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <random>
 #include <vector>
 
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_cache_policy.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_cutout_plan.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_direct_material.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_foliage_merge_policy.h"
+#include "gpu/shadps4/video_core/renderer_vulkan/rt_lamp_grid.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_pose_overlap.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_tree_overlap.h"
 
@@ -818,7 +820,163 @@ static void TestCutoutMasks() {
     assert(plan.Update(entries, 2, copied) && plan.table[0].count == 0);
 }
 
+static void TestLampGrid() {
+    const auto contains = [](const LampGrid::Grid& grid, const std::array<float, 3>& point,
+                             uint32_t slot) {
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+            const float relative = point[axis] - grid.origin[axis];
+            const auto bin = uint32_t(std::clamp(std::floor(relative), 0.0f, 127.0f));
+            if ((grid.masks[128 * axis + bin][slot / 32] & (uint32_t{1} << (slot % 32))) == 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const std::array<float, 3> camera{0.9f, -0.2f, 10.25f};
+    const auto empty = LampGrid::Build(camera, nullptr, nullptr, 0, 1);
+    assert((empty.origin == std::array<float, 4>{-64, -65, -54, 1}));
+    for (const auto& mask : empty.masks) {
+        assert((mask == std::array<uint32_t, 8>{}));
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    assert(LampGrid::Build({nan, 0, 0}, nullptr, nullptr, 0, 1).origin[3] == 0);
+    assert(LampGrid::Build({0, 1.0e20f, 0}, nullptr, nullptr, 0, 1).origin[3] == 0);
+    assert(LampGrid::Build(camera, nullptr, nullptr, 0, 0).origin[3] == 0);
+
+    std::array<float, 12 * 256> lights{};
+    std::array<float, 12 * 256> shapes{};
+    for (uint32_t slot = 0; slot < 256; ++slot) {
+        lights[12 * slot] = (slot & 1) ? -200.0f : 200.0f;
+        lights[12 * slot + 3] = 4.0f;
+    }
+    const auto edges = LampGrid::Build(camera, lights.data(), shapes.data(), 256, 2);
+    assert(edges.origin[3] == 2);
+    for (uint32_t slot : {0u, 31u, 32u, 127u, 128u, 255u}) {
+        const float side = (slot & 1) ? -1.0f : 1.0f;
+        assert(contains(edges, {side * 1e6f, 0, 0}, slot));
+        assert(!contains(edges, {-side * 1e6f, 0, 0}, slot));
+        assert(!contains(edges, {0, 0, 0}, slot));
+    }
+
+    // A lamp that crosses a bin boundary or moves away must use its current position.
+    lights[0] = 0.5f;
+    auto moved = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1);
+    assert(contains(moved, {std::nextafter(0.0f, -1.0f), 0, 0}, 0));
+    assert(contains(moved, {1.0f, 0, 0}, 0));
+    assert(!contains(moved, {2.0f, 0, 0}, 0));
+    lights[0] = 3.5f;
+    moved = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1);
+    assert(!contains(moved, {0, 0, 0}, 0));
+    assert(contains(moved, {3.0f, 0, 0}, 0));
+    assert(!contains(moved, {3.0f, 0, 0}, 1));
+
+    // Remove only the explicit dark marker. A live lamp can have the same very short reach.
+    constexpr float dark_k = 1.0e12f;
+    lights[3] = dark_k;
+    const std::array<float, 3> centre{lights[0], 0, 0};
+    const auto dark = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1, dark_k);
+    for (const auto& mask : dark.masks) {
+        assert(mask[0] == 0);
+    }
+    const auto no_marker = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1);
+    assert(contains(no_marker, centre, 0));
+    for (uint32_t component : {4u, 5u, 6u, 8u, 9u, 10u}) {
+        lights[component] = 1.0f;
+        const auto bright = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1, dark_k);
+        assert(contains(bright, centre, 0));
+        assert(!contains(bright, {0, 0, 0}, 0));
+        lights[component] = 0.0f;
+    }
+    lights[3] = std::numeric_limits<float>::max();
+    const auto short_range = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1, dark_k);
+    assert(contains(short_range, centre, 0));
+    assert(!contains(short_range, {0, 0, 0}, 0));
+
+    // Bad inputs keep the slot available everywhere, including interior bins.
+    for (float bad_k : {0.0f, -1.0f, nan, inf, std::numeric_limits<float>::denorm_min()}) {
+        lights[3] = bad_k;
+        const auto invalid = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1, dark_k);
+        for (const auto& mask : invalid.masks) {
+            assert(mask[0] == 1);
+        }
+    }
+    lights[3] = 4;
+    for (auto* field : {&lights[0], &shapes[3], &shapes[4], &shapes[7], &shapes[8]}) {
+        const float original = *field;
+        for (float invalid_value : {nan, inf, 1.0e20f}) {
+            *field = invalid_value;
+            const auto invalid = LampGrid::Build(camera, lights.data(), shapes.data(), 1, 1);
+            for (const auto& mask : invalid.masks) {
+                assert(mask[0] == 1);
+            }
+        }
+        *field = original;
+    }
+
+    // Sample the actual volume of point lamps, sprite balls and panels at different origins.
+    std::mt19937 rng{3478};
+    std::uniform_real_distribution<float> unit{-1.0f, 1.0f};
+    for (const std::array<float, 3> eye : {camera, std::array<float, 3>{-10000, 9000, -341}}) {
+        for (uint32_t slot = 0; slot < 256; ++slot) {
+            auto* light = lights.data() + 12 * slot;
+            auto* shape = shapes.data() + 12 * slot;
+            const float radius = 0.1f + 4.0f * std::abs(unit(rng));
+            light[3] = 1.0f / (radius * radius);
+            shape[3] = slot % 3 == 1 ? light[3] * 0.25f : 0.0f;
+            shape[7] = slot % 3 == 2 ? 1.0f : 0.0f;
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                light[axis] = eye[axis] + 80.0f * unit(rng);
+                shape[axis] = axis == 1 ? 1.0f : 0.0f;
+                shape[4 + axis] = 3.0f * unit(rng);
+                shape[8 + axis] = 3.0f * unit(rng);
+            }
+        }
+        const auto grid = LampGrid::Build(eye, lights.data(), shapes.data(), 256, 1);
+        for (uint32_t slot = 0; slot < 256; ++slot) {
+            const auto* light = lights.data() + 12 * slot;
+            const auto* shape = shapes.data() + 12 * slot;
+            const bool panel = shape[3] > 0;
+            const bool ball = shape[7] > 0;
+            const float radius = 1.0f / std::sqrt(panel ? shape[3] : light[3]);
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                for (float side : {-1.0f, 1.0f}) {
+                    std::array<float, 3> point{light[0], light[1], light[2]};
+                    point[axis] += side * radius;
+                    if (panel) {
+                        point[axis] += side * (std::abs(shape[4 + axis]) +
+                                               std::abs(shape[8 + axis])) + 0.01f * shape[axis];
+                    }
+                    if (ball) {
+                        point[axis] += side * std::abs(shape[4 + axis]);
+                    }
+                    assert(contains(grid, point, slot));
+                }
+            }
+            for (int sample = 0; sample < 24; ++sample) {
+                std::array<float, 3> direction{unit(rng), unit(rng), unit(rng)};
+                const float ray_scale = radius / std::max(1.0f, std::hypot(
+                    direction[0], direction[1], direction[2]));
+                const float width = unit(rng), height = unit(rng);
+                std::array<float, 3> point{};
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    point[axis] = light[axis] + ray_scale * direction[axis];
+                    if (panel) {
+                        point[axis] += width * shape[4 + axis] + height * shape[8 + axis] +
+                                       0.01f * shape[axis];
+                    }
+                    if (ball) {
+                        point[axis] += shape[4 + axis] * direction[axis] * 0.5773502f;
+                    }
+                }
+                assert(contains(grid, point, slot));
+            }
+        }
+    }
+}
+
 int main() {
+    TestLampGrid();
     TestDirectMaterials();
     TestCutoutMasks();
     TestFoliageMergePolicy();

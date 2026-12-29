@@ -138,6 +138,9 @@
 #include "video_core/renderer_vulkan/rt_baked.h"
 #include "video_core/renderer_vulkan/rt_buffer.h"
 #include "video_core/renderer_vulkan/rt_circular_particles.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/renderer_vulkan/rt_lamp_grid.h"
+#endif
 #include "video_core/renderer_vulkan/rt_profile.h"
 #ifdef BB_NRD
 #include "video_core/renderer_vulkan/rt_nrd_diffuse.h"
@@ -175,6 +178,11 @@ constexpr u32 FrameShapes = FrameHeader + 48 * RtBounce::MaxLights;
 static_assert(offsetof(RtBounce::FrameData, lamp_shapes) == FrameShapes);
 
 #ifndef BB_PT_PUBLIC
+// The optional grid starts after the entire glass mask, even when no glass is visible.
+constexpr auto LampGridOffset = sizeof(RtBounce::FrameData) + sizeof(Rt::GlassCoverage::Tiles);
+static_assert(LampGridOffset % 16 == 0 && offsetof(Rt::LampGrid::Grid, masks) == 16);
+static_assert(sizeof(Rt::LampGrid::Grid) == 16 + 3 * 128 * 32);
+
 // Three nine-bit percentages fit in the spare sky-shape word. The marker keeps the
 // bit pattern a normal float and distinguishes zero light from the neutral sentinel.
 constexpr u32 BounceSourceBits(float sky, float sun, float lamps) {
@@ -1730,6 +1738,9 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     // The tile mask follows all lamp shapes, keeping the shared frame layout unchanged.
     static_assert(MaxLights == 256 && sizeof(Rt::GlassCoverage::Tiles) == 64);
     frame_bytes += sizeof(Rt::GlassCoverage::Tiles);
+#ifndef BB_PT_PUBLIC
+    frame_bytes += sizeof(Rt::LampGrid::Grid);
+#endif
     frame_buffer = RtBuffer::Create(instance, frame_bytes,
                                     vk::BufferUsageFlagBits::eTransferDst,
                                     RtBuffer::Memory::Device);
@@ -7165,6 +7176,21 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                : Rt::GlassCoverage::Full();
         cmdbuf.updateBuffer(frame_buffer->buffer, sizeof(FrameData), sizeof(tiles), tiles.data());
     }
+#ifndef BB_PT_PUBLIC
+    // Use the final light slots for this frame. Clear the mode even when skipping the
+    // upload so a disabled grid or an empty scene cannot reuse last frame's masks.
+    const int grid_mode = settings.rt_debug_lamp_grid.load();
+    if (path && valid_camera && (frame.flags & FlagLampLists) && count &&
+        (grid_mode == 2 || (grid_mode == 1 && (frame.flags & FlagCache) && !shared_cache))) {
+        const auto grid = Rt::LampGrid::Build({frame.inv_view[3], frame.inv_view[7], frame.inv_view[11]},
+                                              frame.lights.data(), frame.lamp_shapes.data(), count,
+                                              u32(grid_mode), DarkLampK);
+        cmdbuf.updateBuffer(frame_buffer->buffer, LampGridOffset, sizeof(grid), &grid);
+    } else {
+        constexpr std::array<float, 4> disabled{};
+        cmdbuf.updateBuffer(frame_buffer->buffer, LampGridOffset, sizeof(disabled), disabled.data());
+    }
+#endif
     // Albedo learned per mesh: a new area's entries start over.
     if (!entry_albedo_cleared || entry_albedo_generation != options.cache_generation) {
         cmdbuf.fillBuffer(entry_albedo->buffer, 0, VK_WHOLE_SIZE, 0);

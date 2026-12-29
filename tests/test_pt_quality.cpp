@@ -111,6 +111,8 @@ int main() {
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
     v.rt_debug_combined_lamp_core = true;
+    Expect(v.rt_debug_lamp_grid == 0, "the spatial lamp grid defaults off");
+    v.rt_debug_lamp_grid = 2;
     Expect(!v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
            "path termination and reflection reuse experiments default off");
     v.rt_debug_bounce_roulette = v.rt_debug_share_cell_ray = true;
@@ -183,6 +185,7 @@ int main() {
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
+    Expect(v.rt_debug_lamp_grid == 2, "quality preserves the spatial lamp grid mode");
     Expect(v.rt_debug_bounce_roulette && v.rt_debug_share_cell_ray,
            "quality preserves path termination and reflection reuse experiments");
     Expect(v.rt_debug_leaf_direct, "quality preserves the foliage side sampling experiment");
@@ -198,6 +201,8 @@ int main() {
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
         Expect(ini.find("combined_lamp_core") == std::string::npos,
                "combined lamp shadow checks are session-only");
+        Expect(ini.find("rt_debug_lamp_grid") == std::string::npos,
+               "the spatial lamp grid is session-only");
         for (const char* key : {"bounce_roulette", "share_cell_ray", "leaf_direct",
                                 "direct_materials", "direct_reflect", "direct_sharp",
                                 "rough_estimate"}) {
@@ -228,7 +233,7 @@ int main() {
     Expect(v.rt_prioritize_sharp_reflections, "the sharp reflection preference survives reload");
 
     // An explicit filter choice survives reload. A different profile starts with a fresh status.
-    std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\n";
+    std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\nrt_debug_lamp_grid=2\n";
     Load();
     Expect(v.rt_path_denoiser == 0, "explicit built-in denoising with DLSS");
     Expect(v.rt_light_sampling == LightSampling::Probabilistic &&
@@ -237,6 +242,7 @@ int main() {
            "built-in startup keeps an implicit Probabilistic request and resets active sampling");
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
+    Expect(v.rt_debug_lamp_grid == 0, "load resets the spatial lamp grid and ignores its INI key");
     Expect(!v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
            "a new session disables path termination and reflection reuse experiments");
     Expect(!v.rt_debug_leaf_direct, "a new session disables foliage side sampling");

@@ -149,11 +149,15 @@ layout(binding = 0, std430) readonly buffer Frame {
                        // diffuse colour, flags (LampFresh, LampTransient, LampFalloff);
                        // specular colour, the specular exponent scale (float 7 of the light's
                        // record; negated for a family-B light shader, SpecLobe)
-#ifdef REFLECTION_TESTS
+#if defined(REFLECTION_TESTS) || defined(SPATIAL_LAMP_GRID)
     vec4 lamp_shape[768]; // same three rows per lamp, including inactive slots
     uvec4 glass_tiles[4]; // 32 columns by 16 rows, reprojected from the current marked meshes
 #else
     vec4 lamp_shape[]; // three per light: its shape (zero: a point lamp; LampPanel, LampBall)
+#endif
+#ifdef SPATIAL_LAMP_GRID
+    vec4 lamp_grid_origin; // xyz: first bins' origin; w: 0 off, 1 cache update, 2 all scattered
+    uvec4 lamp_grid_masks[768]; // 128 bins per axis, two rows of lamp bits per bin
 #endif
 };
 
@@ -1595,6 +1599,17 @@ LampSet LampsNear(vec3 p) {
 #endif
 }
 
+#ifdef SPATIAL_LAMP_GRID
+LampSet LampsInGrid(vec3 position) {
+    // Intersect the three axis masks. The end bins also cover positions outside the grid.
+    const uvec3 index = 2u * (uvec3(clamp(floor(position - lamp_grid_origin.xyz), 0.0, 127.0)) +
+                              uvec3(0u, 128u, 256u));
+    return LampSet(lamp_grid_masks[index.x] & lamp_grid_masks[index.y] & lamp_grid_masks[index.z],
+                   lamp_grid_masks[index.x + 1u] & lamp_grid_masks[index.y + 1u] &
+                       lamp_grid_masks[index.z + 1u]);
+}
+#endif
+
 // The next (lowest) slot of a LampsNear set, taken out of it.
 uint NextLamp(inout LampSet near) {
     if (near.lo != uvec4(0u)) {
@@ -1643,7 +1658,33 @@ vec3 LampLight(vec3 position, vec3 normal, bool with_sun) {
     uint pick_i = 0u;
     vec3 pick_lit = vec3(0.0), pick_direction = normal;
     bool pick_panel = false;
+#ifdef SPATIAL_LAMP_GRID
+#ifdef CACHE_UPDATE
+    const float grid_mode = 1.0;
+#else
+    const float grid_mode = 2.0;
+#endif
+    bool use_grid = lamp_grid_origin.w >= grid_mode && (flags & FlagLampLists) != 0u;
+#if !defined(REFLECTION_REORDER) && !defined(PATH_RAYGEN)
+    vec3 group_lo, group_hi;
+#endif
+    if (use_grid) {
+        const bool invalid = any(isnan(position)) || any(isinf(position));
+#if defined(REFLECTION_REORDER) || defined(PATH_RAYGEN)
+        use_grid = !invalid;
+#else
+        // If any position is invalid, keep every active lane in the original subgroup search.
+        use_grid = subgroupBallotBitCount(subgroupBallot(invalid)) == 0u;
+        if (use_grid) {
+            group_lo = subgroupMin(position);
+            group_hi = subgroupMax(position);
+        }
+#endif
+    }
+    LampSet near = use_grid ? LampsInGrid(position) : LampsNear(position);
+#else
     LampSet near = LampsNear(position);
+#endif
     // Both kinds of lamp share the one shadow ray call at the loop's end (see ThroughWater on
     // call sites). The picked lamp's ray is traced there in a round after the list (stage 1),
     // the sun's last (stage 2).
@@ -1666,6 +1707,15 @@ vec3 LampLight(vec3 position, vec3 normal, bool with_sun) {
             const vec3 colour = lights[3u * i + 1u].rgb;
             Hang(6u, i);
             panel = LampPanel(i);
+#if defined(SPATIAL_LAMP_GRID) && !defined(REFLECTION_REORDER) && !defined(PATH_RAYGEN)
+            if (use_grid && (panel || LampBall(i))) {
+                // Keep the original subgroup center test before shading the jittered source.
+                const vec3 d = max(max(group_lo - light.xyz, light.xyz - group_hi), vec3(0.0));
+                if (!(light.w * dot(d, d) < 1.0)) {
+                    continue;
+                }
+            }
+#endif
             if (panel) {
                 // An area light is lit from one point of it, which moves over frames. It is
                 // one-sided and has no fixture fade or core (no flame in a housing). The ray

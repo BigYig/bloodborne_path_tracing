@@ -978,6 +978,8 @@ struct Values {
     std::atomic<bool> rt_debug_solid_moon{false};
     // Compare checking scenery and character blockers with one query near lamps.
     std::atomic<bool> rt_debug_combined_lamp_core{false};
+    // Compare nearby lamp lists for this session: 0 off, 1 cache only, 2 cache and secondary hits.
+    std::atomic<int> rt_debug_lamp_grid{0};
     // Compare early rejection of transparent regions on cached leaf cards for this session.
     std::atomic<bool> rt_debug_cutout_mask{false};
 #ifdef BB_SHARC

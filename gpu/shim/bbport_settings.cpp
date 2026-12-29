@@ -581,6 +581,7 @@ void Load() {
 #ifndef BB_PT_PUBLIC
     v.rt_restir_sky_gain = 1.0f;
     v.rt_debug_combined_lamp_core = false;
+    v.rt_debug_lamp_grid = defaults.rt_debug_lamp_grid.load();
     v.rt_debug_bounce_roulette = defaults.rt_debug_bounce_roulette.load();
     v.rt_debug_share_cell_ray = defaults.rt_debug_share_cell_ray.load();
     v.rt_debug_leaf_direct = defaults.rt_debug_leaf_direct.load();

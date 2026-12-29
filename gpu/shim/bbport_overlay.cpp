@@ -4177,6 +4177,23 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
              "Cutout holes and character facing still apply. Requires Characters shadow nearby "
              "lamps. Applies for this session.");
         ImGui::EndDisabled();
+        {
+            constexpr const char* modes[] = {"Off", "Radiance cache only",
+                                             "Radiance cache and secondary hits"};
+            const int mode = std::clamp(s.rt_debug_lamp_grid.load(), 0, int(std::size(modes)) - 1);
+            if (ImGui::BeginCombo("Spatial lamp grid", modes[mode])) {
+                for (int i = 0; i < int(std::size(modes)); ++i) {
+                    if (ImGui::Selectable(modes[i], i == mode) && i != mode) {
+                        std::printf("Menu: Spatial lamp grid -> %s\n", modes[i]);
+                        s.rt_debug_lamp_grid = i;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        Hint("Narrows the list to nearby lamps for indirect light in the radiance cache. "
+             "The secondary hits mode also narrows the list for bounced rays and reflection hits. "
+             "Primary surfaces keep their existing lamp lists. Applies for this session.");
 #if defined(BB_SHARC) && !defined(BB_PT_PUBLIC)
         bool sharc = s.rt_debug_sharc;
         if (ImGui::Checkbox("SHaRC diffuse cache", &sharc)) {

@@ -188,6 +188,15 @@ function(add_host_shader FILENAME SHADER_NAME)
     if (FILENAME STREQUAL "rt_bounce.comp")
         if (BB_PT_BUILD STREQUAL "dev")
             list(APPEND DEFINES COMBINED_LAMP_CORE=1)
+            # Only scattered surface hits read the world grid. Primary lamp lists and the
+            # dedicated fog, water and mirror passes keep their existing layout and culling.
+            if ("CACHE_UPDATE=1" IN_LIST DEFINES OR
+                ("TRACE=1" IN_LIST DEFINES AND "PATH=1" IN_LIST DEFINES AND
+                 NOT "PATH_LAMP_MASK=1" IN_LIST DEFINES) OR
+                "REFLECT=1" IN_LIST DEFINES OR
+                ("REFLECT_FINAL=1" IN_LIST DEFINES AND NOT SHADER_NAME MATCHES "_(fog|air|water|mirror)_"))
+                list(APPEND DEFINES SPATIAL_LAMP_GRID=1)
+            endif()
         endif()
         # Keep the ordinary frame layout for the dedicated fog, water and mirror passes.
         if ("REFLECT=1" IN_LIST DEFINES OR

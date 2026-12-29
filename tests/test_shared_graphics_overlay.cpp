@@ -158,6 +158,7 @@ int main() {
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
+    constexpr const char* lamp_grid = "Spatial lamp grid";
 #ifndef BB_PT_PUBLIC
     constexpr const char* experimental_sampling = "Experimental light sampling";
 #endif
@@ -509,6 +510,7 @@ int main() {
     assert(text.find("Reset indirect lighting") == std::string::npos);
     assert(text.find(expanded_probabilistic) == std::string::npos);
     assert(text.find(later_lobes) == std::string::npos);
+    assert(text.find(lamp_grid) == std::string::npos);
 #ifdef BB_PT_PUBLIC
     assert(text.find(sharp_priority) != std::string::npos);
     assert(text.find(bounce_roulette) == std::string::npos);
@@ -879,6 +881,13 @@ int main() {
     activate(combined_lamp_core);
     assert(!s.rt_debug_combined_lamp_core);
     s.rt_lamp_core_characters = saved_lamp_core_characters;
+    assert(text.find(lamp_grid) != std::string::npos && s.rt_debug_lamp_grid == 0);
+    choose_combo(lamp_grid, "Radiance cache only");
+    assert(s.rt_debug_lamp_grid == 1);
+    choose_combo(lamp_grid, "Radiance cache and secondary hits");
+    assert(s.rt_debug_lamp_grid == 2);
+    choose_combo(lamp_grid, "Off");
+    assert(s.rt_debug_lamp_grid == 0);
     assert(text.find("GPU-local radiance cache counters") == std::string::npos);
     assert(text.find("Count live cache entries on GPU") == std::string::npos);
     assert(text.find(rt_geometry) != std::string::npos);
@@ -1282,6 +1291,8 @@ int main() {
     // An existing RT scene can still be inspected with path tracing off.
     tab("Debug");
     check_disabled_combo(path_view);
+    check_disabled_combo(lamp_grid);
+    assert(s.rt_debug_lamp_grid == 0);
     s.rt_lamp_core_characters = true;
     activate(combined_lamp_core);
     assert(!s.rt_debug_combined_lamp_core);
