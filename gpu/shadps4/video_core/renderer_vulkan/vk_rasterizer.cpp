@@ -1681,6 +1681,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 #ifndef BB_PT_PUBLIC
         const bool rr_recorded =
             active_denoiser == BbSettings::ActiveDenoiser::RayReconstruction && rt_path_recorded;
+        const int main_pipeline =
+            rr_recorded && rt_bounce ? rt_bounce->MainPipelineUsed() : 0;
+        if (settings.rt_active_main_pipeline.exchange(main_pipeline) != main_pipeline) {
+            std::printf("RT path: active main pipeline %s\n",
+                        main_pipeline == 2 ? "ray generation + SER"
+                        : main_pipeline == 1 ? "ray generation" : "compute");
+        }
         const int reflection_pipeline =
             rr_recorded && rt_bounce ? rt_bounce->ReflectionPipelineUsed() : 0;
         if (settings.rt_active_reflection_pipeline.exchange(reflection_pipeline) != reflection_pipeline) {

@@ -202,7 +202,7 @@ function(add_host_shader FILENAME SHADER_NAME)
         list(APPEND DEFINES FOG_PARALLEL_FILTER=1)
     endif()
     set(STAGE_ARGS "")
-    if ("REFLECTION_RAYGEN=1" IN_LIST DEFINES)
+    if ("REFLECTION_RAYGEN=1" IN_LIST DEFINES OR "PATH_RAYGEN=1" IN_LIST DEFINES)
         set(STAGE_ARGS "-S" "rgen")
     endif()
     list(TRANSFORM DEFINES PREPEND "-D")
@@ -339,6 +339,14 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_fast_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1)
+    # Reuse compute lamp lists in ray generation and publish its counters together.
+    add_host_shader(rt_bounce.comp rt_bounce_path_lamp_mask_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_LAMP_MASK=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_raygen_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_ser_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 ENTRY_REORDER=1)
+    add_host_shader(rt_path_stats.comp rt_path_stats_comp)
     # Compare the two reflection dispatches with the same inline queries in ray generation.
     add_host_shader(rt_bounce.comp rt_bounce_reflect_raygen_comp
         REFLECT=1 RR_LOBE=1 REFLECTION_RAYGEN=1)

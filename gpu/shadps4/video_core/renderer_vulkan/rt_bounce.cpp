@@ -63,6 +63,10 @@
 #include "video_core/host_shaders/rt_bounce_reflect_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_ser_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lamp_mask_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_ser_comp.h"
+#include "video_core/host_shaders/rt_path_stats_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
@@ -825,9 +829,9 @@ bool RtBounce::PrepareCutouts(vk::CommandBuffer cmd, const Options& options,
 #endif
 
 #ifndef BB_PT_PUBLIC
-// Both reflection dispatches still use inline queries. Only the ray generation group
+// The main and reflection passes still use inline queries. Only the ray generation group
 // needs a shader binding table record, since the queries handle all hits and misses.
-struct RtBounce::ReflectionPipelines {
+struct RtBounce::RaygenPipelines {
     struct Pass {
         vk::UniquePipeline pipeline;
         std::unique_ptr<RtBuffer> table;
@@ -839,8 +843,15 @@ struct RtBounce::ReflectionPipelines {
     vk::PhysicalDeviceRayTracingPipelinePropertiesKHR limits;
     Pass raygen;
     Pass reordered;
+    std::span<const u32> plain_code, ser_code;
+    bool reorder_compiled = false;
 
-    bool Init(const Instance& instance, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+    bool Init(const Instance& instance, std::span<const vk::DescriptorSetLayoutBinding> bindings,
+              std::span<const u32> plain, std::span<const u32> ser) {
+        plain_code = plain;
+        ser_code = ser;
+        // Older shader compilers emit the plain module for both variants.
+        reorder_compiled = !std::ranges::equal(plain, ser);
         auto device = instance.GetDevice();
         limits = instance.GetPhysicalDevice()
                      .getProperties2<vk::PhysicalDeviceProperties2,
@@ -928,23 +939,15 @@ struct RtBounce::ReflectionPipelines {
         if ((mode != 1 && mode != 2) || u64(width) * height > limits.maxRayDispatchInvocationCount) {
             return nullptr;
         }
-        // Compilers without reorder support emit the plain module for both variants.
-        // A failed or unsupported selection must fall back before either dispatch.
         const bool ser = mode == 2;
-        if (ser) {
-            static const bool compiled = !std::ranges::equal(RT_BOUNCE_REFLECT_RAYGEN_COMP,
-                                                              RT_BOUNCE_REFLECT_SER_COMP);
-            if (!compiled || !instance.SupportsReflectionSer()) {
-                return nullptr;
-            }
+        if (ser && (!reorder_compiled || !instance.SupportsShaderReordering())) {
+            return nullptr;
         }
         auto& pass = ser ? reordered : raygen;
         if (!pass.pipeline && !pass.failed) {
-            const auto code = ser ? std::span<const u32>{RT_BOUNCE_REFLECT_SER_COMP}
-                                  : std::span<const u32>{RT_BOUNCE_REFLECT_RAYGEN_COMP};
-            pass.failed = !Build(instance, pass, code);
+            pass.failed = !Build(instance, pass, ser ? ser_code : plain_code);
             if (pass.failed) {
-                std::printf("RT reflections: pipeline %d unavailable, using compute\n", mode);
+                std::printf("RT ray generation: pipeline %d unavailable, using compute\n", mode);
             }
         }
         return pass.pipeline ? &pass : nullptr;
@@ -952,12 +955,12 @@ struct RtBounce::ReflectionPipelines {
 
     void Trace(vk::CommandBuffer cmd, const Pass& pass,
                std::span<const vk::WriteDescriptorSet> writes, const PassPush& push,
-               u32 width, u32 height) const {
+               u32 width, u32 height, bool main = false) const {
         using Stage = vk::PipelineStageFlagBits2;
         using Access = vk::AccessFlagBits2;
         // The existing barriers target compute. Make the TLAS, material images and lobe
         // choices visible to ray generation, then return the hits to the compute composite.
-        const bool pixels = push.step[0] != 0;
+        const bool pixels = !main && push.step[0] != 0;
         const vk::MemoryBarrier2 before{
             .srcStageMask = pixels ? Stage::eRayTracingShaderKHR : Stage::eAllCommands,
             .srcAccessMask = Access::eMemoryWrite,
@@ -971,15 +974,87 @@ struct RtBounce::ReflectionPipelines {
         cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eRaygenKHR, 0, sizeof(push), &push);
         const vk::StridedDeviceAddressRegionKHR empty{};
         cmd.traceRaysKHR(pass.record, empty, empty, empty, width, height, 1);
-        if (pixels) {
+        if (main || pixels) {
+            // The main pass fills both the close-hit queue and its indirect dispatch count.
             const vk::MemoryBarrier2 after{
                 .srcStageMask = Stage::eRayTracingShaderKHR,
                 .srcAccessMask = Access::eShaderWrite,
-                .dstStageMask = Stage::eComputeShader,
-                .dstAccessMask = Access::eShaderRead | Access::eShaderWrite,
+                .dstStageMask = main ? Stage::eComputeShader | Stage::eDrawIndirect
+                                     : Stage::eComputeShader,
+                .dstAccessMask = main ? Access::eShaderRead | Access::eShaderWrite |
+                                            Access::eIndirectCommandRead
+                                      : Access::eShaderRead | Access::eShaderWrite,
             };
             cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
         }
+    }
+};
+
+// Share the reach tests across the original checkerboard pixels. Keep subgroup
+// operations in compute so the ray shader never depends on lane membership.
+struct RtBounce::MainPipelines : RaygenPipelines {
+    SamplingPass mask, publish;
+    std::unique_ptr<RtBuffer> counters;
+
+    template <size_t N>
+    bool Run(const Instance& instance, vk::CommandBuffer cmd, vk::PipelineLayout compute,
+             const std::array<vk::WriteDescriptorSet, N>& writes, const PassPush& push,
+             int mode, u32 padded_width, u32 height, vk::DeviceSize spare) {
+        const u32 groups_x = padded_width / 8, groups_y = (height + 3) / 4;
+        if (spare < vk::DeviceSize(groups_x) * groups_y * 8 * sizeof(u32)) {
+            return false;
+        }
+        const auto* pass = Get(instance, mode, padded_width, height);
+        if (!pass) {
+            return false;
+        }
+        const auto device = instance.GetDevice();
+        const auto prepare = mask.Get(device, compute, RT_BOUNCE_PATH_LAMP_MASK_COMP);
+        const auto report = publish.Get(device, compute, RT_PATH_STATS_COMP);
+        if (!prepare || !report) {
+            return false;
+        }
+        if (!counters) {
+            counters = RtBuffer::Create(instance, StatsWords * sizeof(u32),
+                                        vk::BufferUsageFlagBits::eTransferDst,
+                                        RtBuffer::Memory::Device);
+        }
+        if (!counters) {
+            return false;
+        }
+
+        // Publish exceptional values and cache counts once. The ray shader never
+        // increments the CPU-visible statistics block directly.
+        const vk::DescriptorBufferInfo local{counters->buffer, 0, VK_WHOLE_SIZE};
+        auto descriptors = writes;
+        auto stats = std::ranges::find(descriptors, 10u, &vk::WriteDescriptorSet::dstBinding);
+        if (stats == descriptors.end()) {
+            return false;
+        }
+        std::array publish_writes{*stats, *stats};
+        publish_writes[1].dstBinding = 75;
+        publish_writes[1].pBufferInfo = &local;
+        stats->pBufferInfo = &local;
+        {
+            const RtProfileScope scope{"RT path: shared lamp lists"};
+            // The frame's compute-to-transfer barrier orders the previous statistics read.
+            cmd.fillBuffer(counters->buffer, 0, VK_WHOLE_SIZE, 0u);
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, prepare);
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, compute, 0, writes);
+            cmd.pushConstants(compute, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+            cmd.dispatch(groups_x, groups_y, 1);
+        }
+        {
+            const RtProfileScope scope{"RT path: ray generation"};
+            Trace(cmd, *pass, descriptors, push, padded_width, height, true);
+        }
+        {
+            const RtProfileScope scope{"RT path: publish counters"};
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, report);
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, compute, 0, publish_writes);
+            cmd.dispatch(1, 1, 1);
+        }
+        return true;
     }
 };
 #endif
@@ -1156,9 +1231,10 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     build(reflect_bindings, sizeof(PassPush), RT_BOUNCE_REFLECT_COMP, reflect_layout,
           reflect_pipeline_layout, reflect_pipeline);
 #ifndef BB_PT_PUBLIC
-    if (instance.SupportsReflectionRaygen()) {
-        auto pipelines = std::make_unique<ReflectionPipelines>();
-        if (pipelines->Init(instance, reflect_bindings)) {
+    if (instance.SupportsRayGeneration()) {
+        auto pipelines = std::make_unique<RaygenPipelines>();
+        if (pipelines->Init(instance, reflect_bindings, RT_BOUNCE_REFLECT_RAYGEN_COMP,
+                            RT_BOUNCE_REFLECT_SER_COMP)) {
             reflection_pipelines = std::move(pipelines);
         } else {
             std::printf("RT reflections: ray generation layout unavailable, using compute\n");
@@ -1327,6 +1403,16 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 #endif
     build(path_bindings, sizeof(PassPush), RT_BOUNCE_PATH_COMP, path_layout, path_pipeline_layout,
           path_pipeline);
+#ifndef BB_PT_PUBLIC
+    // Each mask workgroup must be exactly one subgroup, with one writer per lamp list.
+    if (instance.SupportsRayGeneration() && instance.SubgroupSize() == 32) {
+        auto pipelines = std::make_unique<MainPipelines>();
+        if (pipelines->Init(instance, path_bindings, RT_BOUNCE_PATH_RAYGEN_COMP,
+                            RT_BOUNCE_PATH_SER_COMP)) {
+            main_pipelines = std::move(pipelines);
+        }
+    }
+#endif
     if (capture_stats) {
         ReportPipelineStats(device, *path_pipeline, "path trace");
         ReportPipelineStats(device, *cache_pipeline, "radiance cache");
@@ -1623,7 +1709,7 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
 RtBounce::~RtBounce() {
     if (eye || local_exposure_readback || hint_readback || no_albedo_image
 #ifndef BB_PT_PUBLIC
-        || reflection_pipelines
+        || reflection_pipelines || main_pipelines
 #endif
         || fog_counters.readback || material
 #ifdef BB_NRD
@@ -1772,6 +1858,7 @@ void RtBounce::OnFrameStart() {
     sampling_used = BbSettings::LightSampling::Standard;
 #ifndef BB_PT_PUBLIC
     reflection_pipeline_used = 0;
+    main_pipeline_used = 0;
 #ifdef BB_SHARC
     sharc.active = false;
     sharc.problem = nullptr;
@@ -7472,8 +7559,27 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     trace_writes = with_guides;
                 }
 #endif
-                dispatch(selected, *path_pipeline_layout, trace_writes, trace_push,
-                         half_layout ? (width + 15) / 16 * 16 : width, height);
+                const u32 trace_width = half_layout ? (width + 15) / 16 * 16 : width;
+#ifndef BB_PT_PUBLIC
+                // Only the fast half-rate RR pass owns the free tail of the lobe buffer.
+                // If any prerequisite fails, record its original compute dispatch instead.
+                const int requested_main = settings.rt_debug_main_pipeline.load();
+                const bool use_main = requested_main != 0 && fast_probabilistic_trace &&
+                                      selected == lobe_trace && trace_writes.data() == writes.data() &&
+                                      main_pipelines &&
+                                      main_pipelines->Run(instance, cmdbuf, *path_pipeline_layout,
+                                                          writes, trace_push, requested_main,
+                                                          trace_width, height,
+                                                          path_filter[0]->size - lobe_bytes);
+                main_pipeline_used = use_main ? requested_main : 0;
+                if (use_main) {
+                    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+                } else
+#endif
+                {
+                    dispatch(selected, *path_pipeline_layout, trace_writes, trace_push,
+                             trace_width, height);
+                }
             }
             if (path_span_pipeline) {
                 const vk::MemoryBarrier2 span_done{

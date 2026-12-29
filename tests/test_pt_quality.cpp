@@ -105,6 +105,10 @@ int main() {
     v.rt_debug_combined_lamp_core = true;
     Expect(!v.rt_debug_fast_probabilistic_trace, "fast Probabilistic trace defaults off");
     v.rt_debug_fast_probabilistic_trace = true;
+    Expect(v.rt_debug_main_pipeline == 0 && v.rt_active_main_pipeline == 0,
+           "main tracing defaults to compute");
+    v.rt_debug_main_pipeline = 2;
+    v.rt_active_main_pipeline = 2;
     Expect(v.rt_debug_reflection_pipeline == 0 && v.rt_active_reflection_pipeline == 0,
            "reflection pipelines default to compute");
     v.rt_debug_reflection_pipeline = 2;
@@ -150,6 +154,7 @@ int main() {
            "quality preserves the sampling and skylight comparison");
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
     Expect(v.rt_debug_fast_probabilistic_trace, "quality preserves the trace comparison");
+    Expect(v.rt_debug_main_pipeline == 2, "quality preserves the main pipeline comparison");
     Expect(v.rt_debug_reflection_pipeline == 2, "quality preserves the reflection comparison");
     Expect(v.rt_debug_selective_origins, "quality preserves the ray origin comparison");
     Save();
@@ -160,6 +165,8 @@ int main() {
                "combined lamp shadow checks are session-only");
         Expect(ini.find("fast_probabilistic_trace") == std::string::npos,
                "fast Probabilistic trace is session-only");
+        Expect(ini.find("main_pipeline") == std::string::npos,
+               "main pipeline comparison is session-only");
         Expect(ini.find("reflection_pipeline") == std::string::npos,
                "reflection pipeline comparison is session-only");
         Expect(ini.find("selective_origins") == std::string::npos,
@@ -188,6 +195,8 @@ int main() {
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
     Expect(!v.rt_debug_fast_probabilistic_trace, "a new session resets the trace comparison");
+    Expect(v.rt_debug_main_pipeline == 0 && v.rt_active_main_pipeline == 0,
+           "a new session resets both main pipeline modes");
     Expect(v.rt_debug_reflection_pipeline == 0 && v.rt_active_reflection_pipeline == 0,
            "a new session resets both reflection pipeline modes");
     Expect(!v.rt_debug_selective_origins, "a new session resets the ray origin comparison");

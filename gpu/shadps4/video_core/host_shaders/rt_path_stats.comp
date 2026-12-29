@@ -1,0 +1,29 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 10, std430) buffer Stats {
+    uint stats[247];
+};
+layout(binding = 75, std430) readonly buffer PathStats {
+    uint path_stats[247];
+};
+
+// Publish one sum per updated counter instead of writing CPU-visible memory from the trace.
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const uint words[16] = uint[16](9u, 11u, 76u, 77u, 135u, 136u, 137u, 138u,
+                                    139u, 140u, 141u, 142u, 143u, 144u, 145u, 146u);
+    if (lane >= 16u) {
+        return;
+    }
+    const uint word = words[lane];
+    const uint count = path_stats[word];
+    if (count != 0u) {
+        atomicAdd(stats[word], count);
+        if (word == 77u) {
+            stats[78] = path_stats[78];
+            stats[79] = path_stats[79];
+        }
+    }
+}

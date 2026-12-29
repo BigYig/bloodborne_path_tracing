@@ -32,11 +32,14 @@
 //             an edge-aware filter, and the sum replaces the game's diffuse light.
 // The reflection, water and fog variants are described with their code further down.
 #version 460
+#if defined(PATH_RAYGEN) && defined(ENTRY_REORDER) && defined(GL_EXT_shader_invocation_reorder)
+#extension GL_EXT_shader_invocation_reorder : require
+#endif
 #if defined(REFLECTION_RAYGEN) && defined(REFLECTION_SER) && defined(GL_EXT_shader_invocation_reorder)
 #extension GL_EXT_shader_invocation_reorder : require
 #define REFLECTION_REORDER 1
 #endif
-#ifdef REFLECTION_RAYGEN
+#if defined(REFLECTION_RAYGEN) || defined(PATH_RAYGEN)
 #extension GL_EXT_ray_tracing : require
 #endif
 // The specialized trace is selected only when the frame matches these fixed values.
@@ -72,11 +75,15 @@
 #include "rt_sharc.glsl"
 #endif
 
-#ifdef REFLECTION_RAYGEN
+#if defined(REFLECTION_RAYGEN) || defined(PATH_RAYGEN)
 #define DispatchInvocationID gl_LaunchIDEXT
 #else
 #define DispatchInvocationID gl_GlobalInvocationID
+#ifdef PATH_LAMP_MASK
+layout(local_size_x = 8, local_size_y = 4) in;
+#else
 layout(local_size_x = 8, local_size_y = 8) in;
+#endif
 #endif
 
 // RtBounce::FrameData, written in the command stream before the passes.
@@ -1010,7 +1017,7 @@ layout(binding = 10, std430) buffer Stats {
 // NaN guards. NanCount counts `bad` at `site`, one atomic per subgroup (every invocation that
 // reaches the site must call it). Finite returns `v`, or 0 with a count when it is not finite.
 void NanCount(uint site, bool bad) {
-#ifdef REFLECTION_REORDER
+#if defined(REFLECTION_REORDER) || defined(PATH_RAYGEN)
     // Count rejected results directly so this path never reduces across a subgroup.
     if (bad) {
         atomicAdd(stats[NanCounts + site], 1u);
@@ -1028,16 +1035,28 @@ void NanCount(uint site, bool bad) {
 // memory, where atomics are slow, so a stage that runs over every cell of the flow should log
 // from only a share of its workgroups (as FlowProject does).
 void StatsAdd(int word, uint n) {
+#ifdef PATH_RAYGEN
+    if (n != 0u) {
+        atomicAdd(stats[word], n);
+    }
+#else
     const uint total = subgroupAdd(n);
     if (subgroupElect() && total > 0u) {
         atomicAdd(stats[word], total);
     }
+#endif
 }
 void StatsMax(int word, float v) {
+#ifdef PATH_RAYGEN
+    if (v > 0.0) {
+        atomicMax(stats[word], floatBitsToUint(v));
+    }
+#else
     const float top = subgroupMax(v);
     if (subgroupElect() && top > 0.0) {
         atomicMax(stats[word], floatBitsToUint(top));
     }
+#endif
 }
 
 vec3 Finite(vec3 v, uint site) {
@@ -1534,7 +1553,7 @@ LampSet LampsNear(vec3 p) {
         return LampSet(uvec4(words[0], words[1], words[2], words[3]),
                        uvec4(words[4], words[5], words[6], words[7]));
     }
-#ifdef REFLECTION_REORDER
+#if defined(REFLECTION_REORDER) || defined(PATH_RAYGEN)
     // Test lamp reach per hit and retain the existing slot order.
     const vec3 q = any(isnan(p)) || any(isinf(p)) ? vec3(0.0) : p;
     for (uint i = 0u; i < count; ++i) {
@@ -3550,6 +3569,18 @@ bool CacheSpreadParts(vec3 hit, vec3 n, out vec3 light, out vec3 indirect) {
 #ifndef BB_SHARC_SHARED
 // The cache's counters into the stats, one atomic per subgroup.
 void CacheStats(uint live, uint dropped) {
+#ifdef PATH_RAYGEN
+    // The pixel trace reports insertions and failed or replaced entries to GPU scratch.
+    if (cache_added != 0u) {
+        atomicAdd(stats[9], cache_added);
+    }
+    if (cache_full != 0u) {
+        atomicAdd(stats[11], cache_full);
+    }
+    if (cache_replaced != 0u) {
+        atomicAdd(stats[76], cache_replaced);
+    }
+#else
     const uvec4 sum = subgroupAdd(uvec4(live, cache_added, dropped, cache_full));
     if (subgroupElect()) {
         if (sum.x > 0u) {
@@ -3583,6 +3614,7 @@ void CacheStats(uint live, uint dropped) {
         atomicAdd(stats[182], work.z);
         atomicAdd(stats[183], work.w);
     }
+#endif
 }
 
 #endif // !BB_SHARC_SHARED
@@ -3877,9 +3909,29 @@ float LobeReflectionChance(vec3 diffuse, vec3 f0, float gloss, float n_v, float 
     return clamp(reflected / (reflected + matte), 0.25, 0.75);
 }
 
+#if defined(PATH_LAMP_MASK) || defined(PATH_RAYGEN)
+layout(binding = 75, std430) buffer LobeChoices {
+    uint lobe_choices[];
+};
+
+// The mask uses the same checkerboard half and world positions as the pixel trace.
+ivec2 PathHalfPixel(uvec2 launch) {
+    const uint parity = ((launch.x >> 3u) ^ launch.y) & 1u;
+    return ivec2((launch.x & ~15u) + 2u * (launch.x & 7u) + parity, launch.y);
+}
+
+// Each 8 by 4 launch group stores eight words after the reflection scratch.
+uint PrimaryLampMaskOffset(uvec2 launch) {
+    const uint groups_x = 2u * ((uint(size.x) + 15u) / 16u);
+    const uint group_index = (launch.y / 4u) * groups_x + launch.x / 8u;
+    return uint(half_size.x) * uint(half_size.y) +
+           3u * uint(size.x) * uint(size.y) + 8u * group_index;
+}
+#else
 layout(binding = 75, std430) writeonly buffer LobeChoices {
     float lobe_choices[];
 };
+#endif
 
 // Each pixel advances on its sampled frames only. Shuffle four strata per pixel
 // and jitter within them so a material can choose any intermediate probability.
@@ -4612,7 +4664,15 @@ vec3 PathDirect(vec3 p, vec3 n, vec3 ng, float offset, inout vec3 unshadowed,
     uint pick_i = 0u;
     vec3 pick_lamp = vec3(0.0), pick_spec = vec3(0.0), pick_direction = ng, pick_centre = p;
     bool pick_panel = false;
+#ifdef PATH_RAYGEN
+    const uint mask = PrimaryLampMaskOffset(gl_LaunchIDEXT.xy);
+    LampSet near = LampSet(uvec4(lobe_choices[mask], lobe_choices[mask + 1u],
+                                lobe_choices[mask + 2u], lobe_choices[mask + 3u]),
+                           uvec4(lobe_choices[mask + 4u], lobe_choices[mask + 5u],
+                                lobe_choices[mask + 6u], lobe_choices[mask + 7u]));
+#else
     LampSet near = LampsNear(p);
+#endif
     // The shadow ray has a single call site, at the loop's end (see ThroughWater); the picked
     // lamp's ray is traced there in a last round after the list.
     for (bool more = true; more;) {
@@ -4899,9 +4959,50 @@ bool QuerySharc(vec3 p, vec3 n, float segment, out vec3 light) {
 }
 #endif
 
+#ifdef PATH_LAMP_MASK
+// One 32-invocation subgroup per workgroup builds a lamp list for both lighting sides.
+void main() {
+    const uvec2 launch = DispatchInvocationID.xy;
+    const ivec2 pixel = PathHalfPixel(launch);
+    if (any(greaterThanEqual(pixel, ivec2(size)))) {
+        return;
+    }
+    const float depth = DepthAt(pixel);
+    if (depth >= 1.0) {
+        return;
+    }
+    const vec3 world = ToWorld(ViewFromDepth(vec2(pixel) + 0.5, depth));
+    const LampSet near = LampsNear(world);
+    if (subgroupElect()) {
+        const uint offset = PrimaryLampMaskOffset(launch);
+        for (uint word = 0u; word < 4u; ++word) {
+            lobe_choices[offset + word] = near.lo[word];
+            lobe_choices[offset + 4u + word] = near.hi[word];
+        }
+    }
+}
+#else
+#if defined(PATH_RAYGEN) && defined(ENTRY_REORDER) && defined(GL_EXT_shader_invocation_reorder)
+// Schedule before traversal. Estimate reflection work from the pixel sample and
+// the G-buffer. The real material classification and probability remain in main.
+uint MainLaunchHint() {
+    const ivec2 p = PathHalfPixel(gl_LaunchIDEXT.xy);
+    if (any(greaterThanEqual(p, ivec2(size))) || DepthAt(p) >= 1.0) return 3u;
+    if (((uint(p.x + p.y) + frame) & 1u) != 0u) return 0u;
+    const float gloss = texelFetch(path_gloss_tex, p, 0).x;
+    if (gloss < gi.z || gloss >= WATER_MIN_GLOSS) return 1u;
+    const vec3 sc = texelFetch(path_colour_tex, p, 0).rgb;
+    const vec3 albedo = texelFetch(albedo_tex, p, 0).rgb;
+    const float chance = LobeReflectionChance(albedo, sc * sc, gloss, 1.0, 0.0);
+    return LobeDraw(uvec2(p), frame, true) < chance ? 2u : 1u;
+}
+#endif
 // TRACE PATH: one invocation per pixel. PATH_CLOSE: one per listed path (dispatched indirectly,
 // 64 a workgroup), which goes on from its close hit and adds its light to the pixel's.
 void main() {
+#if defined(PATH_RAYGEN) && defined(ENTRY_REORDER) && defined(GL_EXT_shader_invocation_reorder)
+    reorderThreadEXT(MainLaunchHint(), 2u);
+#endif
 #if defined(PATH_CLOSE)
     const uint listed = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
     if (listed >= min(close_count, close_capacity)) {
@@ -4948,6 +5049,10 @@ void main() {
     const ivec2 pixel = ivec2(block * 5u + uvec2(pick % 5u, pick / 5u));
 #else
     SpanBegin();
+#ifdef PATH_RAYGEN
+    const ivec2 pixel = PathHalfPixel(DispatchInvocationID.xy);
+    const bool half_bounce = true;
+#else
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     const bool half_bounce = RR_TRACE_VALUE((flags & FlagHalfBounce) != 0u, true);
     if (half_bounce || (test & PathTestHalfLayout) != 0u) {
@@ -4959,6 +5064,7 @@ void main() {
         pixel = ivec2(uvec2((gl_WorkGroupID.x >> 1u) * 16u, gl_WorkGroupID.y * 8u) +
                       uvec2(2u * k + ((row ^ half_index) & 1u), row));
     }
+#endif // PATH_RAYGEN
 #endif
     if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
         return;
@@ -4968,7 +5074,11 @@ void main() {
     const bool specular = (flags & FlagPathSpec) != 0u;
     if (depth >= 1.0) {
 #ifdef RR_LOBE
+#ifdef PATH_RAYGEN
+        lobe_choices[LobeOffset(pixel)] = 0u;
+#else
         lobe_choices[LobeOffset(pixel)] = 0.0;
+#endif
 #endif
 #ifndef BB_SHARC_UPDATE
 #ifdef RESTIR_GI
@@ -5119,7 +5229,11 @@ void main() {
             lobe_weights = LobeWeights(p, LobeDraw(uvec2(pixel), frame, half_bounce), half_bounce);
         }
     }
+#ifdef PATH_RAYGEN
+    lobe_choices[LobeOffset(pixel)] = floatBitsToUint(lobe_weights.y);
+#else
     lobe_choices[LobeOffset(pixel)] = lobe_weights.y;
+#endif
     const bool traded = lobe_weights.y > 0.0;
 #endif
     const bool leaf = leaf_factor > 0.0 && !LeafCovered(world, ng, offset);
@@ -5875,6 +5989,7 @@ void main() {
 #endif // PATH_CLOSE
 #endif // BB_SHARC_UPDATE
 }
+#endif // PATH_LAMP_MASK
 #endif // PATH
 #endif // TRACE
 

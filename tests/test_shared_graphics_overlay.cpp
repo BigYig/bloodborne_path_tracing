@@ -147,6 +147,7 @@ int main() {
     constexpr const char* light_sampling = "Light sampling";
     constexpr const char* fast_probabilistic_trace = "Fast Probabilistic trace";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
+    constexpr const char* main_pipeline = "Main tracing pipeline";
 #ifndef BB_PT_PUBLIC
     constexpr const char* experimental_sampling = "Experimental light sampling";
 #endif
@@ -483,6 +484,7 @@ int main() {
 #ifdef BB_PT_PUBLIC
     assert(text.find(fast_probabilistic_trace) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
+    assert(text.find(main_pipeline) == std::string::npos);
     assert(text.find("World Editor") == std::string::npos);
     assert(text.find("Bounce colour retention") == std::string::npos);
     assert(text.find("Show RT geometry") == std::string::npos);
@@ -601,6 +603,35 @@ int main() {
             s.rt_half_bounce = true;
         }
     }
+    assert(s.rt_debug_main_pipeline == 0);
+    assert(Frame().find(main_pipeline) != std::string::npos);
+    check_disabled_combo(main_pipeline);
+    activate(fast_probabilistic_trace);
+    assert(s.rt_debug_fast_probabilistic_trace);
+    choose_combo(main_pipeline, "Ray generation");
+    assert(s.rt_debug_main_pipeline == 1 && s.rt_debug_reflection_pipeline == 0);
+    s.rt_active_main_pipeline = 1;
+    assert(Frame().find("Main pipeline in use: Ray generation") != std::string::npos);
+    choose_combo(main_pipeline, "Ray generation + SER");
+    assert(s.rt_debug_main_pipeline == 2 && s.rt_debug_reflection_pipeline == 0);
+    s.rt_active_main_pipeline = 2;
+    assert(Frame().find("Main pipeline in use: Ray generation + SER") != std::string::npos);
+    s.rt_active_main_pipeline = 0;
+    assert(Frame().find("Main pipeline in use: Compute") != std::string::npos);
+    s.rt_half_bounce = false;
+    check_disabled_combo(main_pipeline);
+    s.rt_half_bounce = true;
+    s.rt_path_denoiser = 0;
+    check_disabled_combo(main_pipeline);
+    s.rt_path_denoiser = 1;
+    s.rt_light_sampling = LightSampling::Standard;
+    check_disabled_combo(main_pipeline);
+    s.rt_light_sampling = LightSampling::Probabilistic;
+    choose_combo(main_pipeline, "Compute");
+    assert(s.rt_debug_main_pipeline == 0);
+    activate(fast_probabilistic_trace);
+    assert(!s.rt_debug_fast_probabilistic_trace);
+
     const bool saved_reflect = s.rt_reflect;
     s.rt_reflect = true;
     assert(s.rt_debug_reflection_pipeline == 0);

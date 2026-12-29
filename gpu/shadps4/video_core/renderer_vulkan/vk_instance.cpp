@@ -705,10 +705,10 @@ bool Instance::CreateDevice(bool presentation) {
                  Fsr4Vk::LibraryPathUtf8());
     }
 #ifndef BB_PT_PUBLIC
-    // Ray generation uses the same inline queries and subgroup lamp filtering as compute.
+    // The plain reflection shader also needs subgroup arithmetic in ray generation.
     const auto reflection_subgroups =
         vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eArithmetic;
-    reflection_raygen = IsRayPositionFetchSupported() &&
+    ray_generation = IsRayPositionFetchSupported() &&
                         (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eRaygenKHR) &&
                         (vk11_props.subgroupSupportedOperations & reflection_subgroups) ==
                             reflection_subgroups &&
@@ -718,7 +718,7 @@ bool Instance::CreateDevice(bool presentation) {
                         add_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
 #ifdef VK_EXT_ray_tracing_invocation_reorder
     // Exposing the extension alone does not imply that the implementation reorders work.
-    if (reflection_raygen && enabled_extensions.size() < enabled_extensions.capacity() &&
+    if (ray_generation && enabled_extensions.size() < enabled_extensions.capacity() &&
         feature_chain.get<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>()
             .rayTracingInvocationReorder &&
         std::ranges::find(available_extensions,
@@ -730,7 +730,7 @@ bool Instance::CreateDevice(bool presentation) {
         if (reorder_properties.get<vk::PhysicalDeviceRayTracingInvocationReorderPropertiesEXT>()
                 .rayTracingInvocationReorderReorderingHint ==
             vk::RayTracingInvocationReorderModeEXT::eReorder) {
-            reflection_ser = add_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+            shader_reordering = add_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
         }
     }
 #endif
@@ -1054,11 +1054,11 @@ bool Instance::CreateDevice(bool presentation) {
     }
 
 #ifndef BB_PT_PUBLIC
-    if (!reflection_raygen) {
+    if (!ray_generation) {
         device_chain.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
     }
 #ifdef VK_EXT_ray_tracing_invocation_reorder
-    if (!reflection_ser) {
+    if (!shader_reordering) {
         device_chain.unlink<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>();
     }
 #endif
@@ -1066,11 +1066,11 @@ bool Instance::CreateDevice(bool presentation) {
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
 #ifndef BB_PT_PUBLIC
-    if (device_result != vk::Result::eSuccess && reflection_raygen) {
+    if (device_result != vk::Result::eSuccess && ray_generation) {
         // Keep the compute path available on drivers that fail with the optional features.
-        LOG_WARNING(Render_Vulkan, "Device creation with reflection ray generation failed: {}; "
-                                   "retrying with compute reflections", vk::to_string(device_result));
-        const auto remove_reflection_extension = [&](std::string_view name) {
+        LOG_WARNING(Render_Vulkan, "Device creation with optional ray pipelines failed: {}; "
+                                   "retrying with compute", vk::to_string(device_result));
+        const auto remove_pipeline_extension = [&](std::string_view name) {
             const auto it = std::ranges::find_if(enabled_extensions,
                                                  [&](const char* extension) { return name == extension; });
             if (it != enabled_extensions.end()) {
@@ -1079,15 +1079,15 @@ bool Instance::CreateDevice(bool presentation) {
             }
         };
 #ifdef VK_EXT_ray_tracing_invocation_reorder
-        if (reflection_ser) {
+        if (shader_reordering) {
             device_chain.unlink<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>();
-            remove_reflection_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
-            reflection_ser = false;
+            remove_pipeline_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+            shader_reordering = false;
         }
 #endif
         device_chain.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
-        remove_reflection_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
-        reflection_raygen = false;
+        remove_pipeline_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        ray_generation = false;
         device_chain.get().enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
         auto retry = physical_device.createDeviceUnique(device_chain.get());
         device_result = retry.result;
@@ -1117,9 +1117,9 @@ bool Instance::CreateDevice(bool presentation) {
     }
     device = std::move(dev);
 #ifndef BB_PT_PUBLIC
-    LOG_INFO(Render_Vulkan, "Reflection ray generation: {}; invocation reordering: {}",
-             reflection_raygen ? "enabled" : "unavailable",
-             reflection_ser ? "enabled" : "unavailable");
+    LOG_INFO(Render_Vulkan, "Ray generation: {}; invocation reordering: {}",
+             ray_generation ? "enabled" : "unavailable",
+             shader_reordering ? "enabled" : "unavailable");
 #endif
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);

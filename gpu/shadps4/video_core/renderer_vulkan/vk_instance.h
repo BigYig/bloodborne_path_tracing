@@ -368,11 +368,11 @@ public:
     }
 
 #ifndef BB_PT_PUBLIC
-    bool SupportsReflectionRaygen() const {
-        return reflection_raygen;
+    bool SupportsRayGeneration() const {
+        return ray_generation;
     }
-    bool SupportsReflectionSer() const {
-        return reflection_ser;
+    bool SupportsShaderReordering() const {
+        return shader_reordering;
     }
 #endif
 
@@ -745,8 +745,8 @@ private:
     bool ray_query{}; // bbport: acceleration structure + ray query + deferred host operations
     bool ray_position_fetch{}; // bbport: VK_KHR_ray_tracing_position_fetch
 #ifndef BB_PT_PUBLIC
-    bool reflection_raygen{};
-    bool reflection_ser{};
+    bool ray_generation{};
+    bool shader_reordering{};
 #endif
     bool pipeline_executable_info{}; // bbport: VK_KHR_pipeline_executable_properties
     bool supports_memory_budget{};

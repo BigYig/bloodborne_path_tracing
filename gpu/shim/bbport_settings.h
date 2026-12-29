@@ -929,6 +929,10 @@ struct Values {
 #ifndef BB_PT_PUBLIC
     // Compare a shader specialized for the usual half-rate Probabilistic trace.
     std::atomic<bool> rt_debug_fast_probabilistic_trace{false};
+    // Compare main trace backends for the current session and show the one in use.
+    // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
+    std::atomic<int> rt_debug_main_pipeline{0};
+    std::atomic<int> rt_active_main_pipeline{0};
     // Compare reflection dispatch backends for this session and show the one in use.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_reflection_pipeline{0};
