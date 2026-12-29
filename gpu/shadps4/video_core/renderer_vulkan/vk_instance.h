@@ -367,10 +367,10 @@ public:
         return IsRayQuerySupported() && ray_position_fetch;
     }
 
-#ifndef BB_PT_PUBLIC
     bool SupportsRayGeneration() const {
         return ray_generation;
     }
+#ifndef BB_PT_PUBLIC
     bool SupportsShaderReordering() const {
         return shader_reordering;
     }
@@ -744,8 +744,8 @@ private:
     mutable FsrSupportCache fsr412_support_cache;
     bool ray_query{}; // bbport: acceleration structure + ray query + deferred host operations
     bool ray_position_fetch{}; // bbport: VK_KHR_ray_tracing_position_fetch
-#ifndef BB_PT_PUBLIC
     bool ray_generation{};
+#ifndef BB_PT_PUBLIC
     bool shader_reordering{};
 #endif
     bool pipeline_executable_info{}; // bbport: VK_KHR_pipeline_executable_properties

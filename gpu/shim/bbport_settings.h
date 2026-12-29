@@ -926,17 +926,12 @@ struct Values {
     std::atomic<bool> rt_reflect_only{false};
     // Stabilize rough reflection samples. Saved and independent of quality presets.
     std::atomic<bool> rt_stable_reflections{false};
-#ifndef BB_PT_PUBLIC
-    // Let more opaque materials share the same bounce sample.
-    std::atomic<bool> rt_debug_expanded_probabilistic{true};
     // Favor sharper reflections within the existing bounce sample budget.
-    std::atomic<bool> rt_debug_roughness_sampling{false};
-    // Compare later-bounce sampling, path termination and reflection reuse independently.
-    std::atomic<bool> rt_debug_later_lobes{false};
+    std::atomic<bool> rt_prioritize_sharp_reflections{false};
+#ifndef BB_PT_PUBLIC
+    // Compare path termination and reflection reuse independently.
     std::atomic<bool> rt_debug_bounce_roulette{false};
     std::atomic<bool> rt_debug_share_cell_ray{false};
-    // Compare plain ray generation with compute at full bounce rate for this session.
-    std::atomic<bool> rt_debug_full_rate_raygen{true};
     // Compare half-rate main trace backends for this session and show the active backend.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_main_pipeline{1};

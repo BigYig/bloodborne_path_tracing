@@ -574,6 +574,7 @@ void Load() {
     v.rt_active_denoiser = ActiveDenoiser::Inactive;
     v.rt_active_light_sampling = LightSampling::Standard;
     v.rt_stable_reflections = defaults.rt_stable_reflections.load();
+    v.rt_prioritize_sharp_reflections = defaults.rt_prioritize_sharp_reflections.load();
     v.rt_glass_reflect = defaults.rt_glass_reflect.load();
     v.rt_glass_grime = defaults.rt_glass_grime.load();
     v.rt_rr_problem = nullptr;
@@ -581,12 +582,8 @@ void Load() {
 #ifndef BB_PT_PUBLIC
     v.rt_restir_sky_gain = 1.0f;
     v.rt_debug_combined_lamp_core = false;
-    v.rt_debug_expanded_probabilistic = defaults.rt_debug_expanded_probabilistic.load();
-    v.rt_debug_roughness_sampling = defaults.rt_debug_roughness_sampling.load();
-    v.rt_debug_later_lobes = defaults.rt_debug_later_lobes.load();
     v.rt_debug_bounce_roulette = defaults.rt_debug_bounce_roulette.load();
     v.rt_debug_share_cell_ray = defaults.rt_debug_share_cell_ray.load();
-    v.rt_debug_full_rate_raygen = defaults.rt_debug_full_rate_raygen.load();
     v.rt_debug_main_pipeline = defaults.rt_debug_main_pipeline.load();
     v.rt_active_main_pipeline = defaults.rt_active_main_pipeline.load();
     v.rt_debug_reflection_pipeline = defaults.rt_debug_reflection_pipeline.load();
@@ -642,6 +639,10 @@ void Load() {
             }
             if (key == "rt_stable_reflections") {
                 v.rt_stable_reflections = std::strtoll(value.c_str(), nullptr, 10) != 0;
+                continue;
+            }
+            if (key == "rt_prioritize_sharp_reflections") {
+                v.rt_prioritize_sharp_reflections = std::strtoll(value.c_str(), nullptr, 10) != 0;
                 continue;
             }
             if (key == "rt_manual_static_foliage") {
@@ -1132,6 +1133,8 @@ void Save() {
                  int(v.rt_fog_pair_near_layers.load()), int(v.rt_fog_parallel_filter.load()),
                  int(v.rt_fog_rest.load()));
     std::fprintf(file, "rt_stable_reflections=%d\n", int(v.rt_stable_reflections.load()));
+    std::fprintf(file, "rt_prioritize_sharp_reflections=%d\n",
+                 int(v.rt_prioritize_sharp_reflections.load()));
     std::fprintf(file, "rt_manual_static_foliage=%d\n", int(v.rt_manual_static_foliage.load()));
     if (saved_light_sampling) {
         std::fprintf(file, "rt_light_sampling=%s\n",

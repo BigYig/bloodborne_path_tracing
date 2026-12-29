@@ -3932,7 +3932,8 @@ float LobeReflectionChance(vec3 diffuse, vec3 f0, float gloss, float n_v, float 
 #ifdef RR_SHARP_LOBE
     return RoughnessReflectionChance(reflected, matte, alpha);
 #else
-#if defined(RR_EXPANDED_LOBE) && (defined(SKY_ESCAPE_PROBE) || defined(RR_ROULETTE))
+#if defined(RR_EXPANDED_LOBE) && \
+    (defined(SKY_ESCAPE_PROBE) || defined(RR_ROULETTE) || defined(RR_LATER_LOBES))
     // Probes and later-bounce comparisons can run with either first-bounce distribution.
     if (step.y != 0) {
         return RoughnessReflectionChance(reflected, matte, alpha);

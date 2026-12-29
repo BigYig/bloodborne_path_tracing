@@ -100,18 +100,14 @@ int main() {
     SelectPtQuality(High);
     Expect(v.rt_light_sampling == LightSampling::Standard && v.rt_half_bounce,
            "quality preserves explicit Standard and the default half rate");
+    Expect(!v.rt_prioritize_sharp_reflections, "sharp reflection prioritization defaults off");
+    v.rt_prioritize_sharp_reflections = true;
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
     v.rt_debug_combined_lamp_core = true;
-    Expect(!v.rt_debug_roughness_sampling, "sharp reflection prioritization defaults off");
-    v.rt_debug_roughness_sampling = true;
-    Expect(v.rt_debug_expanded_probabilistic, "expanded Probabilistic sampling defaults on");
-    v.rt_debug_expanded_probabilistic = false;
-    Expect(!v.rt_debug_later_lobes && !v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
-           "later-bounce and reflection reuse experiments default off");
-    v.rt_debug_later_lobes = v.rt_debug_bounce_roulette = v.rt_debug_share_cell_ray = true;
-    Expect(v.rt_debug_full_rate_raygen, "full-rate ray generation defaults on");
-    v.rt_debug_full_rate_raygen = false;
+    Expect(!v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
+           "path termination and reflection reuse experiments default off");
+    v.rt_debug_bounce_roulette = v.rt_debug_share_cell_ray = true;
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "main tracing requests ray generation before any frame runs");
     v.rt_debug_main_pipeline = 2;
@@ -156,15 +152,24 @@ int main() {
     Check(Custom, low);
     SelectPtQuality(Ultra);
     Check(Ultra, ultra);
+    Expect(v.rt_prioritize_sharp_reflections, "quality preserves sharp reflection prioritization");
+    Save();
+    {
+        std::ifstream file(path);
+        const std::string ini{std::istreambuf_iterator<char>(file), {}};
+        Expect(ini.find("rt_prioritize_sharp_reflections=1") != std::string::npos,
+               "the sharp reflection preference is saved");
+        for (const char* key : {"fast_probabilistic_trace", "roughness_sampling",
+                                "expanded_probabilistic", "later_lobes", "full_rate_raygen"}) {
+            Expect(ini.find(key) == std::string::npos, "obsolete switches are omitted from settings");
+        }
+    }
 #ifndef BB_PT_PUBLIC
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
-    Expect(v.rt_debug_roughness_sampling, "quality preserves sharp reflection prioritization");
-    Expect(!v.rt_debug_expanded_probabilistic, "quality preserves the expanded sampling override");
-    Expect(v.rt_debug_later_lobes && v.rt_debug_bounce_roulette && v.rt_debug_share_cell_ray,
-           "quality preserves later-bounce and reflection reuse experiments");
-    Expect(!v.rt_debug_full_rate_raygen, "quality preserves the full-rate comparison");
+    Expect(v.rt_debug_bounce_roulette && v.rt_debug_share_cell_ray,
+           "quality preserves path termination and reflection reuse experiments");
     Expect(v.rt_debug_main_pipeline == 2, "quality preserves the main pipeline comparison");
     Expect(v.rt_debug_reflection_pipeline == 2, "quality preserves the reflection comparison");
     Expect(v.rt_debug_selective_origins, "quality preserves the ray origin comparison");
@@ -174,17 +179,9 @@ int main() {
         const std::string ini{std::istreambuf_iterator<char>(file), {}};
         Expect(ini.find("combined_lamp_core") == std::string::npos,
                "combined lamp shadow checks are session-only");
-        Expect(ini.find("fast_probabilistic_trace") == std::string::npos,
-               "the obsolete fast trace switch is omitted from settings");
-        Expect(ini.find("roughness_sampling") == std::string::npos,
-               "sharp reflection prioritization is session-only");
-        Expect(ini.find("expanded_probabilistic") == std::string::npos,
-               "expanded Probabilistic sampling is session-only");
-        for (const char* key : {"later_lobes", "bounce_roulette", "share_cell_ray"}) {
+        for (const char* key : {"bounce_roulette", "share_cell_ray"}) {
             Expect(ini.find(key) == std::string::npos, "sampling experiments are session-only");
         }
-        Expect(ini.find("full_rate_raygen") == std::string::npos,
-               "full-rate ray generation is session-only");
         Expect(ini.find("main_pipeline") == std::string::npos,
                "main pipeline comparison is session-only");
         Expect(ini.find("reflection_pipeline") == std::string::npos,
@@ -205,6 +202,10 @@ int main() {
     }
 #endif
 
+    v.rt_prioritize_sharp_reflections = false;
+    Load();
+    Expect(v.rt_prioritize_sharp_reflections, "the sharp reflection preference survives reload");
+
     // An explicit filter choice survives reload. A different profile starts with a fresh status.
     std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\n";
     Load();
@@ -214,11 +215,8 @@ int main() {
            "a new session clears light sampling selection and status");
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
-    Expect(!v.rt_debug_roughness_sampling, "a new session disables sharp reflection prioritization");
-    Expect(v.rt_debug_expanded_probabilistic, "a new session enables expanded sampling");
-    Expect(!v.rt_debug_later_lobes && !v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
-           "a new session disables later-bounce and reflection reuse experiments");
-    Expect(v.rt_debug_full_rate_raygen, "a new session enables full-rate ray generation");
+    Expect(!v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
+           "a new session disables path termination and reflection reuse experiments");
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "a new session requests ray generation and clears active pipeline status");
     Expect(v.rt_debug_reflection_pipeline == 0 && v.rt_active_reflection_pipeline == 0,

@@ -306,11 +306,9 @@ bool Instance::CreateDevice(bool presentation) {
         vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
         vk::PhysicalDeviceRayQueryFeaturesKHR,
         vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR,
-#ifndef BB_PT_PUBLIC
         vk::PhysicalDeviceRayTracingPipelineFeaturesKHR,
-#ifdef VK_EXT_ray_tracing_invocation_reorder
+#if !defined(BB_PT_PUBLIC) && defined(VK_EXT_ray_tracing_invocation_reorder)
         vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT,
-#endif
 #endif
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     features = feature_chain.get().features;
@@ -704,19 +702,21 @@ bool Instance::CreateDevice(bool presentation) {
         LOG_INFO(Render_Vulkan, "fsr4vk: {} found, its device features are enabled",
                  Fsr4Vk::LibraryPathUtf8());
     }
-#ifndef BB_PT_PUBLIC
-    // The plain reflection shader also needs subgroup arithmetic in ray generation.
-    const auto reflection_subgroups =
+    // The public main trace uses one 32-lane subgroup per lamp mask workgroup.
+    // Keep the existing ray generation subgroup checks for both builds.
+    const auto raygen_subgroups =
         vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eArithmetic;
     ray_generation = IsRayPositionFetchSupported() &&
-                        (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eRaygenKHR) &&
-                        (vk11_props.subgroupSupportedOperations & reflection_subgroups) ==
-                            reflection_subgroups &&
-                        feature_chain.get<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>()
-                            .rayTracingPipeline &&
-                        enabled_extensions.size() < enabled_extensions.capacity() &&
-                        add_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
-#ifdef VK_EXT_ray_tracing_invocation_reorder
+#ifdef BB_PT_PUBLIC
+                     vk11_props.subgroupSize == 32 &&
+#endif
+                     (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eRaygenKHR) &&
+                     (vk11_props.subgroupSupportedOperations & raygen_subgroups) == raygen_subgroups &&
+                     feature_chain.get<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>()
+                         .rayTracingPipeline &&
+                     enabled_extensions.size() < enabled_extensions.capacity() &&
+                     add_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+#if !defined(BB_PT_PUBLIC) && defined(VK_EXT_ray_tracing_invocation_reorder)
     // Exposing the extension alone does not imply that the implementation reorders work.
     if (ray_generation && enabled_extensions.size() < enabled_extensions.capacity() &&
         feature_chain.get<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>()
@@ -733,7 +733,6 @@ bool Instance::CreateDevice(bool presentation) {
             shader_reordering = add_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
         }
     }
-#endif
 #endif
 
     // bbport: DLSS (optional bridge DLL) needs its own device extensions on NVIDIA GPUs.
@@ -949,15 +948,13 @@ bool Instance::CreateDevice(bool presentation) {
         vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR{
             .rayTracingPositionFetch = true,
         },
-#ifndef BB_PT_PUBLIC
         vk::PhysicalDeviceRayTracingPipelineFeaturesKHR{
             .rayTracingPipeline = true,
         },
-#ifdef VK_EXT_ray_tracing_invocation_reorder
+#if !defined(BB_PT_PUBLIC) && defined(VK_EXT_ray_tracing_invocation_reorder)
         vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT{
             .rayTracingInvocationReorder = true,
         },
-#endif
 #endif
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
             .pipelineExecutableInfo = true,
@@ -1053,19 +1050,16 @@ bool Instance::CreateDevice(bool presentation) {
         device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     }
 
-#ifndef BB_PT_PUBLIC
     if (!ray_generation) {
         device_chain.unlink<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR>();
     }
-#ifdef VK_EXT_ray_tracing_invocation_reorder
+#if !defined(BB_PT_PUBLIC) && defined(VK_EXT_ray_tracing_invocation_reorder)
     if (!shader_reordering) {
         device_chain.unlink<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>();
     }
 #endif
-#endif
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
-#ifndef BB_PT_PUBLIC
     if (device_result != vk::Result::eSuccess && ray_generation) {
         // Keep the compute path available on drivers that fail with the optional features.
         LOG_WARNING(Render_Vulkan, "Device creation with optional ray pipelines failed: {}; "
@@ -1078,7 +1072,7 @@ bool Instance::CreateDevice(bool presentation) {
                 --renderer_extension_count;
             }
         };
-#ifdef VK_EXT_ray_tracing_invocation_reorder
+#if !defined(BB_PT_PUBLIC) && defined(VK_EXT_ray_tracing_invocation_reorder)
         if (shader_reordering) {
             device_chain.unlink<vk::PhysicalDeviceRayTracingInvocationReorderFeaturesEXT>();
             remove_pipeline_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
@@ -1093,7 +1087,6 @@ bool Instance::CreateDevice(bool presentation) {
         device_result = retry.result;
         dev = std::move(retry.value);
     }
-#endif
     if (device_result != vk::Result::eSuccess && enabled_extensions.size() > renderer_extension_count) {
         // bbport: NGX can list its extensions while a driver part they need is missing or out
         // of date. DLSS is optional: retry without its extensions, with DLSS off for this run.
@@ -1120,6 +1113,8 @@ bool Instance::CreateDevice(bool presentation) {
     LOG_INFO(Render_Vulkan, "Ray generation: {}; invocation reordering: {}",
              ray_generation ? "enabled" : "unavailable",
              shader_reordering ? "enabled" : "unavailable");
+#else
+    LOG_INFO(Render_Vulkan, "Ray generation: {}", ray_generation ? "enabled" : "unavailable");
 #endif
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);

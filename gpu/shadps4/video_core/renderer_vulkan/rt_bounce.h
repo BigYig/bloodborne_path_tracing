@@ -2125,31 +2125,33 @@ private:
         vk::Pipeline Get(vk::Device device, vk::PipelineLayout layout, std::span<const u32> code);
     };
     SamplingPass rr_lobe_trace, rr_lobe_reflect, rr_lobe_composite;
-#ifndef BB_PT_PUBLIC
+    struct RaygenPipelines;
     struct MainPipelines;
     std::unique_ptr<MainPipelines> main_pipelines;
+#ifndef BB_PT_PUBLIC
     int main_pipeline_used = 0;
-    struct RaygenPipelines;
     std::unique_ptr<RaygenPipelines> reflection_pipelines;
     int reflection_pipeline_used = 0;
-    SamplingPass rr_lobe_fast_trace;
+    SamplingPass rr_lobe_fast_trace, expanded_probe_trace, later_probe_trace, shared_cell_reflect;
+#endif
     bool rr_lobe_fast_active = false;
-    SamplingPass expanded_trace, expanded_fast_trace, expanded_probe_trace;
-    SamplingPass expanded_reflect, expanded_composite, shared_cell_reflect;
+    SamplingPass expanded_trace, expanded_fast_trace, expanded_reflect, expanded_composite;
     SamplingPass sharp_trace, sharp_fast_trace;
     struct ContinuationPasses {
         SamplingPass trace, fast, close;
     };
-    ContinuationPasses roulette_passes, later_passes;
-    struct SamplingExperiments {
-        bool later_lobes{}, roulette{}, share_cell_ray{}, roughness{};
-        bool operator==(const SamplingExperiments&) const = default;
+    ContinuationPasses later_passes;
+    struct LobeSampling {
+        bool later_lobes{}, prioritize_sharp{};
+#ifndef BB_PT_PUBLIC
+        bool roulette{}, share_cell_ray{};
+#endif
+        bool operator==(const LobeSampling&) const = default;
     };
-    SamplingExperiments experiments_recorded{}, experiments_active{};
+    LobeSampling lobe_sampling_recorded{}, lobe_sampling_active{};
     // Keep the frame request separate from the last submitted mode for history resets.
     bool rr_expanded_recorded = false;
     bool rr_expanded_active = false;
-#endif
     bool rr_lobe_active = false;
     BbSettings::LightSampling sampling_used{};
     bool manual_static_foliage = false; ///< Last classification used for lighting history.

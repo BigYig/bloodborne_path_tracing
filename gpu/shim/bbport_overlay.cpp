@@ -1188,8 +1188,9 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
         }
         ImGui::EndCombo();
     }
-    Hint("Probabilistic shares the work between bounced light and reflections on dull or "
-         "slightly shiny surfaces. It can improve performance and make the image noisier.");
+    Hint("Probabilistic shares samples between bounced light and reflections on opaque surfaces, "
+         "including glossy metal and wet ground. Suitable later bounces also sample diffuse or "
+         "glossy light. This can improve performance and make the image noisier.");
     if (sampling_problem) {
         ImGui::TextWrapped("%s", sampling_problem);
     }
@@ -1266,17 +1267,12 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
 
     const bool probabilistic_reflections =
         denoiser == 1 && requested == LightSampling::Probabilistic && s.rt_reflect;
-    ImGui::BeginDisabled(!probabilistic_reflections);
-    bool expanded_probabilistic = s.rt_debug_expanded_probabilistic;
-    if (ImGui::Checkbox("Probabilistic metals and wet ground", &expanded_probabilistic)) {
-        s.rt_debug_expanded_probabilistic = expanded_probabilistic;
-    }
-    Hint("On by default. Metal, glossy surfaces and wet ground share one bounce sample. Glass, "
-         "mirrors and water keep their own rays. Requires Ray Reconstruction, Probabilistic "
-         "sampling and RT reflections. Changes apply for this session.");
-    ImGui::EndDisabled();
-
-    const bool expanded_available = probabilistic_reflections && expanded_probabilistic;
+    const bool sharp_priority = s.rt_prioritize_sharp_reflections;
+    // Legacy pipeline comparisons use the narrower sampling only when sharp priority is off.
+    const bool legacy_comparison = !sharp_priority &&
+        ((s.rt_half_bounce && s.rt_debug_main_pipeline == 2) ||
+         s.rt_debug_reflection_pipeline != 0);
+    const bool expanded_available = probabilistic_reflections && !legacy_comparison;
     const bool later_bounces_available = expanded_available && s.rt_bounce_count > 1;
     auto sampling_experiment = [](const char* label, std::atomic<bool>& setting,
                                   bool available, const char* hint) {
@@ -1288,36 +1284,16 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
         Hint(hint);
         ImGui::EndDisabled();
     };
-    sampling_experiment("Prioritize sharp reflections", s.rt_debug_roughness_sampling,
-                        expanded_available,
-                        "Gives smoother surfaces more reflection samples within the same sample "
-                        "budget. May increase diffuse noise. Requires Probabilistic metals and "
-                        "wet ground. Applies at either bounce rate for this session.");
-    sampling_experiment("Probabilistic later bounces", s.rt_debug_later_lobes,
-                        later_bounces_available,
-                        "Chooses diffuse or glossy light at suitable matched opaque hits on "
-                        "later bounces. May change appearance. Requires expanded sampling and "
-                        "at least two light bounces. Applies for this session.");
     sampling_experiment("End weak paths early", s.rt_debug_bounce_roulette,
                         later_bounces_available,
                         "Keeps direct light and weights the paths that continue. May add noise. "
-                        "Requires expanded sampling and at least two light bounces. "
-                        "Applies for this session.");
+                        "Requires at least two light bounces and is unavailable during legacy "
+                        "pipeline comparisons. Applies for this session.");
     sampling_experiment("Reuse mixed-cell reflection rays", s.rt_debug_share_cell_ray,
                         expanded_available,
                         "Reuses one soft reflection sample in a mixed cell only with that cell's "
-                        "top-left pixel. Requires expanded sampling. Applies for this session.");
-
-    const bool full_rate_available = probabilistic_reflections && !s.rt_half_bounce;
-    ImGui::BeginDisabled(!full_rate_available);
-    bool full_rate_raygen = s.rt_debug_full_rate_raygen;
-    if (ImGui::Checkbox("Full-rate ray generation", &full_rate_raygen)) {
-        s.rt_debug_full_rate_raygen = full_rate_raygen;
-    }
-    Hint("On by default when Bounced light at half rate is off. Requires Ray Reconstruction, "
-         "Probabilistic sampling and RT reflections. Turn this off to compare Compute. "
-         "Probes and unsupported devices use Compute. Applies for this session.");
-    ImGui::EndDisabled();
+                        "top-left pixel. Unavailable during legacy pipeline comparisons. "
+                        "Applies for this session.");
 
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
                                    bool enabled, bool show_status, std::atomic<int>& requested_mode,
@@ -1345,22 +1321,22 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
 
     const bool can_select_main = probabilistic_reflections && s.rt_half_bounce;
     pipeline_combo("Half-rate main tracing pipeline",
-                   "The fast trace runs automatically at half rate with Ray Reconstruction, "
-                   "Probabilistic sampling and RT reflections. Ray generation is the default "
-                   "and shares lists of nearby lamps. SER is experimental. Probes, "
-                   "incompatible settings and unsupported devices use Compute. The metals and "
-                   "wet ground experiment uses Compute when SER is selected. Applies for this session.",
+                   "Ray generation shares lists of nearby lamps and is automatic at full rate. "
+                   "Experimental SER uses legacy Probabilistic sampling. SER falls back to Compute "
+                   "when Prioritize sharp reflections is enabled. Probes, incompatible settings "
+                   "and unsupported devices use Compute. Applies for this session.",
                    "Main pipeline in use", can_select_main,
-                   full_rate_available || can_select_main || s.rt_debug_main_pipeline.load() != 0,
+                   probabilistic_reflections || s.rt_debug_main_pipeline.load() != 0,
                    s.rt_debug_main_pipeline, s.rt_active_main_pipeline);
 
-    const bool can_select_reflection = probabilistic_reflections && !expanded_available;
+    const bool can_select_reflection = probabilistic_reflections && !sharp_priority;
     pipeline_combo("Reflection tracing pipeline",
-                   "Compares reflection tracing with Ray Reconstruction and Probabilistic sampling. "
-                   "SER groups similar work and checks lights separately for each hit. Experimental. "
-                   "Probes, other modes and unsupported devices use Compute. The metals and wet "
-                   "ground experiment also uses Compute. Applies for this session.",
-                   "Reflection pipeline in use", can_select_reflection, expanded_available,
+                   "The ray generation comparisons use legacy Probabilistic sampling. "
+                   "SER groups similar work and checks lights separately for each hit. "
+                   "Prioritize sharp reflections, probes, other modes and unsupported devices "
+                   "use Compute. Applies for this session.",
+                   "Reflection pipeline in use", can_select_reflection,
+                   probabilistic_reflections || s.rt_debug_reflection_pipeline.load() != 0,
                    s.rt_debug_reflection_pipeline, s.rt_active_reflection_pipeline);
 }
 #endif
@@ -1494,6 +1470,14 @@ void ReflectionControls(BbSettings::Values& s) {
     Hint("Sharpens glints on metal surfaces such as weapons and railings.");
 
     ImGui::BeginDisabled(!s.rt_reflect);
+    if (s.rt_light_sampling == BbSettings::LightSampling::Probabilistic) {
+        ImGui::BeginDisabled(s.rt_path_denoiser != 1);
+        Checkbox("Prioritize sharp reflections", s.rt_prioritize_sharp_reflections);
+        Hint("Gives smoother opaque surfaces more reflection samples within the same sample "
+             "budget. May increase diffuse noise. Requires DLSS Ray Reconstruction and RT "
+             "reflections. Works at either bounce rate.");
+        ImGui::EndDisabled();
+    }
     Checkbox("Metal reflections", s.rt_metal_reflections);
     Hint("Lets metal surfaces reflect nearby objects and lights.");
     Checkbox("Light through glass", s.rt_glass_through);

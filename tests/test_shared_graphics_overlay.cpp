@@ -145,7 +145,7 @@ int main() {
     constexpr const char* pt_water = "PT Water##pt";
     constexpr const char* stabilize = "Stabilize rough reflections";
     constexpr const char* light_sampling = "Light sampling";
-    constexpr const char* roughness_sampling = "Prioritize sharp reflections";
+    constexpr const char* sharp_priority = "Prioritize sharp reflections";
     constexpr const char* expanded_probabilistic = "Probabilistic metals and wet ground";
     constexpr const char* later_lobes = "Probabilistic later bounces";
     constexpr const char* bounce_roulette = "End weak paths early";
@@ -237,6 +237,9 @@ int main() {
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
     assert(s.rt_active_light_sampling == LightSampling::Standard);
     assert(text.find("Light sampling inactive") != std::string::npos);
+    assert(text.find(sharp_priority) != std::string::npos && !s.rt_prioritize_sharp_reflections);
+    activate(sharp_priority);
+    assert(s.rt_prioritize_sharp_reflections);
     s.rt_active_denoiser = ActiveDenoiser::BuiltIn;
     s.rt_rr_problem = "Choose DLSS as the upscaler to use Ray Reconstruction.";
     text = Frame();
@@ -247,6 +250,9 @@ int main() {
     assert(text.find("Choose DLSS as the upscaler") == std::string::npos);
     assert(text.find("Built-in denoising always uses Standard sampling.") != std::string::npos);
     assert(text.find("Select DLSS Ray Reconstruction to use Probabilistic") != std::string::npos);
+    assert(text.find(sharp_priority) != std::string::npos);
+    activate(sharp_priority);
+    assert(s.rt_prioritize_sharp_reflections);
     choose_combo("Denoiser", "DLSS Ray Reconstruction");
     assert(s.rt_path_denoiser == 1 && s.rt_quality == BbSettings::PtQuality::Low);
     s.upscaler = BbSettings::UpscalerDlss;
@@ -258,8 +264,9 @@ int main() {
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
     s.rt_active_light_sampling = LightSampling::Probabilistic;
     assert(Frame().find("Active light sampling: Probabilistic") != std::string::npos);
-    choose_combo(light_sampling, "Standard");
+    text = choose_combo(light_sampling, "Standard");
     assert(s.rt_light_sampling == LightSampling::Standard);
+    assert(text.find(sharp_priority) == std::string::npos);
     activate(reflections);
     assert(!s.rt_reflect);
     assert(Frame().find("Enable reflections to use Probabilistic") != std::string::npos);
@@ -278,10 +285,18 @@ int main() {
     assert(sampling_stack.empty());
     activate(reflections);
     assert(s.rt_reflect);
-    choose_combo(light_sampling, "Probabilistic");
+    text = choose_combo(light_sampling, "Probabilistic");
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
+    assert(text.find(sharp_priority) != std::string::npos);
+    activate(reflections);
+    assert(!s.rt_reflect && Frame().find(sharp_priority) != std::string::npos);
+    activate(sharp_priority);
+    assert(s.rt_prioritize_sharp_reflections);
+    activate(reflections);
+    assert(s.rt_reflect && s.rt_prioritize_sharp_reflections);
 #ifndef BB_PT_PUBLIC
     choose_experiment("R2");
+    assert(Frame().find(sharp_priority) == std::string::npos);
     assert(s.rt_light_sampling == LightSampling::R2 && s.rt_path_denoiser == 1);
     s.rt_active_light_sampling = LightSampling::R2;
     assert(Frame().find("Active light sampling: R2") != std::string::npos);
@@ -305,6 +320,7 @@ int main() {
     assert(Frame().find("Active light sampling: ReSTIR GI") != std::string::npos);
     choose_experiment("Use Path tracing choice");
     assert(s.rt_light_sampling == LightSampling::Probabilistic);
+    assert(Frame().find(sharp_priority) != std::string::npos && s.rt_prioritize_sharp_reflections);
     choose_experiment("ReSTIR GI");
 #endif
     constexpr const char* dof_label = "Depth of field (DoF)";
@@ -486,9 +502,12 @@ int main() {
     assert(text.find("Mesh marks") == std::string::npos);
     assert(text.find("Overall indirect strength") == std::string::npos);
     assert(text.find("Reset indirect lighting") == std::string::npos);
-#ifdef BB_PT_PUBLIC
-    assert(text.find(roughness_sampling) == std::string::npos);
     assert(text.find(expanded_probabilistic) == std::string::npos);
+    assert(text.find(later_lobes) == std::string::npos);
+#ifdef BB_PT_PUBLIC
+    assert(text.find(sharp_priority) != std::string::npos);
+    assert(text.find(bounce_roulette) == std::string::npos);
+    assert(text.find(share_cell_ray) == std::string::npos);
     assert(text.find(full_rate_raygen) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
     assert(text.find(main_pipeline) == std::string::npos);
@@ -599,7 +618,10 @@ int main() {
                                   reset_indirect}) {
             assert(text.find(label) != std::string::npos);
         }
-        assert(text.find("Fast Probabilistic trace") == std::string::npos);
+        for (const char* label : {"Fast Probabilistic trace", sharp_priority,
+                                  expanded_probabilistic, later_lobes, full_rate_raygen}) {
+            assert(text.find(label) == std::string::npos);
+        }
         assert(text.find(main_pipeline) != std::string::npos);
         if (mode != LightSampling::Probabilistic) {
             check_disabled_combo(main_pipeline);
@@ -633,41 +655,21 @@ int main() {
     s.rt_reflect = false;
     check_disabled_combo(main_pipeline);
     s.rt_reflect = true;
-    assert(Frame().find(full_rate_raygen) != std::string::npos);
-    assert(s.rt_debug_full_rate_raygen);
-    activate(full_rate_raygen);
-    assert(s.rt_debug_full_rate_raygen);
     s.rt_half_bounce = false;
-    activate(full_rate_raygen);
-    assert(!s.rt_debug_full_rate_raygen);
+    assert(Frame().find(full_rate_raygen) == std::string::npos);
+    check_disabled_combo(main_pipeline);
     assert(s.rt_debug_main_pipeline == 0);
     assert(Frame().find("Main pipeline in use: Compute") != std::string::npos);
     s.rt_active_main_pipeline = 1;
     assert(Frame().find("Main pipeline in use: Ray generation") != std::string::npos);
     s.rt_active_main_pipeline = 0;
-    s.rt_reflect = false;
-    activate(full_rate_raygen);
-    assert(!s.rt_debug_full_rate_raygen);
-    s.rt_reflect = true;
-    s.rt_path_denoiser = 0;
-    activate(full_rate_raygen);
-    assert(!s.rt_debug_full_rate_raygen);
-    s.rt_path_denoiser = 1;
-    s.rt_light_sampling = LightSampling::Standard;
-    activate(full_rate_raygen);
-    assert(!s.rt_debug_full_rate_raygen);
-    s.rt_light_sampling = LightSampling::Probabilistic;
-    activate(full_rate_raygen);
-    assert(s.rt_debug_full_rate_raygen);
     s.rt_half_bounce = true;
 
     assert(s.rt_debug_reflection_pipeline == 0);
     assert(Frame().find(reflection_pipeline) != std::string::npos);
-    assert(s.rt_debug_expanded_probabilistic);
     check_disabled_combo(reflection_pipeline);
     assert(Frame().find("Reflection pipeline in use: Compute") != std::string::npos);
-    activate(expanded_probabilistic);
-    assert(!s.rt_debug_expanded_probabilistic);
+    s.rt_prioritize_sharp_reflections = false;
     choose_combo(reflection_pipeline, "Ray generation");
     assert(s.rt_debug_reflection_pipeline == 1);
     s.rt_active_reflection_pipeline = 1;
@@ -679,73 +681,45 @@ int main() {
     s.rt_active_reflection_pipeline = 0;
     assert(Frame().find("Reflection pipeline in use: Compute") != std::string::npos);
 
-    // Expanded sampling works at either bounce rate.
-    s.rt_half_bounce = false;
-    assert(!s.rt_debug_expanded_probabilistic);
-    activate(expanded_probabilistic);
-    assert(s.rt_debug_expanded_probabilistic);
-    check_disabled_combo(reflection_pipeline);
-    assert(s.rt_debug_reflection_pipeline == 2);
-    assert(Frame().find("Reflection pipeline in use: Compute") != std::string::npos);
-    activate(expanded_probabilistic);
-    assert(!s.rt_debug_expanded_probabilistic);
-    assert(s.rt_debug_reflection_pipeline == 2);
-    s.rt_half_bounce = true;
-    choose_combo(reflection_pipeline, "Compute");
-    assert(s.rt_debug_reflection_pipeline == 0);
-    s.rt_reflect = false;
-    check_disabled_combo(reflection_pipeline);
-    activate(expanded_probabilistic);
-    assert(!s.rt_debug_expanded_probabilistic);
-    s.rt_reflect = true;
-    s.rt_path_denoiser = 0;
-    check_disabled_combo(reflection_pipeline);
-    activate(expanded_probabilistic);
-    assert(!s.rt_debug_expanded_probabilistic);
-    s.rt_path_denoiser = 1;
-    s.rt_light_sampling = LightSampling::Standard;
-    check_disabled_combo(reflection_pipeline);
-    activate(expanded_probabilistic);
-    assert(!s.rt_debug_expanded_probabilistic);
-    s.rt_light_sampling = LightSampling::Probabilistic;
-    activate(expanded_probabilistic);
-    assert(s.rt_debug_expanded_probabilistic);
-    s.rt_light_sampling = LightSampling::Standard;
-    activate(expanded_probabilistic);
-    assert(s.rt_debug_expanded_probabilistic);
     const int saved_bounce_count = s.rt_bounce_count;
     s.rt_bounce_count = 2;
     auto check_experiments_disabled = [&] {
-        for (const char* label : {later_lobes, bounce_roulette, share_cell_ray, roughness_sampling}) {
+        for (const char* label : {bounce_roulette, share_cell_ray}) {
             assert(Frame().find(label) != std::string::npos);
             activate(label);
         }
-        assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
-        assert(!s.rt_debug_roughness_sampling);
+        assert(!s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
     };
+    // The legacy reflection comparison pauses the expanded-sampling experiments.
     check_experiments_disabled();
-    s.rt_light_sampling = LightSampling::Probabilistic;
-    s.rt_path_denoiser = 0;
+    s.rt_prioritize_sharp_reflections = true;
+    check_disabled_combo(reflection_pipeline);
+    assert(s.rt_debug_reflection_pipeline == 2);
+    activate(share_cell_ray);
+    assert(s.rt_debug_share_cell_ray);
+    activate(share_cell_ray);
+    s.rt_prioritize_sharp_reflections = false;
+    choose_combo(reflection_pipeline, "Compute");
+    assert(s.rt_debug_reflection_pipeline == 0);
+    choose_combo(main_pipeline, "Ray generation + SER");
     check_experiments_disabled();
-    s.rt_path_denoiser = 1;
+    choose_combo(main_pipeline, "Ray generation");
     s.rt_reflect = false;
+    check_disabled_combo(reflection_pipeline);
     check_experiments_disabled();
     s.rt_reflect = true;
-    activate(expanded_probabilistic);
+    s.rt_path_denoiser = 0;
+    check_disabled_combo(reflection_pipeline);
     check_experiments_disabled();
-    activate(expanded_probabilistic);
+    s.rt_path_denoiser = 1;
+    s.rt_light_sampling = LightSampling::Standard;
+    check_disabled_combo(reflection_pipeline);
+    check_experiments_disabled();
+    s.rt_light_sampling = LightSampling::Probabilistic;
 
     s.rt_bounce_count = 1;
-    for (bool half_rate : {false, true}) {
-        s.rt_half_bounce = half_rate;
-        activate(roughness_sampling);
-        assert(s.rt_debug_roughness_sampling);
-        activate(roughness_sampling);
-        assert(!s.rt_debug_roughness_sampling);
-    }
-    activate(later_lobes);
     activate(bounce_roulette);
-    assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette);
+    assert(!s.rt_debug_bounce_roulette);
     activate(share_cell_ray);
     assert(s.rt_debug_share_cell_ray);
     activate(share_cell_ray);
@@ -754,18 +728,15 @@ int main() {
     s.rt_bounce_count = 2;
     for (bool half_rate : {false, true}) {
         s.rt_half_bounce = half_rate;
-        activate(later_lobes);
-        assert(s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
         activate(bounce_roulette);
-        assert(s.rt_debug_later_lobes && s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+        assert(s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
         activate(share_cell_ray);
-        assert(s.rt_debug_later_lobes && s.rt_debug_bounce_roulette && s.rt_debug_share_cell_ray);
-        activate(later_lobes);
-        assert(!s.rt_debug_later_lobes && s.rt_debug_bounce_roulette && s.rt_debug_share_cell_ray);
+        assert(s.rt_debug_bounce_roulette && s.rt_debug_share_cell_ray);
         activate(bounce_roulette);
         activate(share_cell_ray);
-        assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+        assert(!s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
     }
+    s.rt_prioritize_sharp_reflections = true;
     s.rt_bounce_count = saved_bounce_count;
     s.rt_reflect = saved_reflect;
     s.rt_half_bounce = saved_half_bounce;
@@ -1203,6 +1174,7 @@ int main() {
     BbOverlay::SetOpen(false);
     std::ifstream saved_config(path);
     const std::string config((std::istreambuf_iterator<char>(saved_config)), {});
+    assert(config.find("rt_prioritize_sharp_reflections=1") != std::string::npos);
     assert(config.find("rt_stable_reflections=1") != std::string::npos);
     assert(config.find("rt_light_sampling=probabilistic") != std::string::npos);
     assert(config.find("rt_manual_static_foliage=1") != std::string::npos);

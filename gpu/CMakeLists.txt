@@ -323,6 +323,45 @@ endforeach()
 add_host_shader(rt_bounce.comp rt_bounce_path_lobe_comp TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1)
 add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_comp REFLECT=1 RR_LOBE=1)
 add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_comp REFLECT_FINAL=1 RR_LOBE=1)
+# Build expanded and sharp sampling alongside the original RR fallback.
+add_host_shader(rt_bounce.comp rt_bounce_path_lobe_expanded_comp
+    TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_path_lobe_fast_expanded_comp
+    TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 RR_EXPANDED_LOBE=1)
+set(sharp_trace TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_SHARP_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_sharp_trace_comp ${sharp_trace})
+add_host_shader(rt_bounce.comp rt_bounce_sharp_fast_comp ${sharp_trace} RR_LOBE_FAST_TRACE=1)
+# Later bounces share their hit data with the close pass. Weak-path termination is developer only.
+set(later_close TRACE=1 PATH=1)
+if (BB_PT_BUILD STREQUAL "dev")
+    list(APPEND later_close RR_ROULETTE=1)
+endif()
+list(APPEND later_close RR_LATER_LOBES=1)
+set(later_trace ${later_close} NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_later_close_comp ${later_close} PATH_CLOSE=1)
+add_host_shader(rt_bounce.comp rt_bounce_later_trace_comp ${later_trace})
+add_host_shader(rt_bounce.comp rt_bounce_later_fast_comp ${later_trace} RR_LOBE_FAST_TRACE=1)
+add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_expanded_comp REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_expanded_comp
+    REFLECT_FINAL=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+# Ray generation uses compute lamp lists and publishes trace counters in a separate pass.
+add_host_shader(rt_bounce.comp rt_bounce_path_lamp_mask_comp
+    TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_LAMP_MASK=1)
+add_host_shader(rt_bounce.comp rt_bounce_path_lamp_mask_full_comp
+    TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_LAMP_MASK=1 PATH_FULL_RATE=1)
+add_host_shader(rt_path_stats.comp rt_path_stats_comp)
+add_host_shader(rt_bounce.comp rt_bounce_path_raygen_expanded_comp
+    TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 RR_EXPANDED_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_path_raygen_full_expanded_comp
+    TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1 RR_EXPANDED_LOBE=1)
+add_host_shader(rt_bounce.comp rt_bounce_sharp_raygen_comp
+    ${sharp_trace} RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
+add_host_shader(rt_bounce.comp rt_bounce_sharp_full_raygen_comp
+    ${sharp_trace} PATH_FULL_RATE=1 PATH_RAYGEN=1)
+add_host_shader(rt_bounce.comp rt_bounce_later_raygen_comp
+    ${later_trace} RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
+add_host_shader(rt_bounce.comp rt_bounce_later_full_raygen_comp
+    ${later_trace} PATH_RAYGEN=1 PATH_FULL_RATE=1)
 if (BB_PT_BUILD STREQUAL "dev")
     # Keep the extra moon shadow query out of the normal trace pipeline.
     add_host_shader(rt_bounce.comp rt_bounce_path_solid_moon_comp TRACE=1 PATH=1 NO_PROBES=1 SOLID_MOON_FIRST=1)
@@ -339,58 +378,19 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_comp TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_fast_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1)
-    # Reuse compute lamp lists in ray generation and publish its counters together.
-    add_host_shader(rt_bounce.comp rt_bounce_path_lamp_mask_comp
-        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_LAMP_MASK=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_raygen_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_ser_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 ENTRY_REORDER=1)
-    add_host_shader(rt_path_stats.comp rt_path_stats_comp)
-    # Build the expanded material sampler separately so the original modes keep their shaders.
-    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_expanded_comp
-        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_fast_expanded_comp
-        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_expanded_comp
         TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_path_raygen_expanded_comp
-        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 RR_EXPANDED_LOBE=1)
-    # Full-rate ray generation uses the general trace and a lamp mask for its pixel layout.
-    add_host_shader(rt_bounce.comp rt_bounce_path_lamp_mask_full_comp
-        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_LAMP_MASK=1 PATH_FULL_RATE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_raygen_full_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_path_raygen_full_expanded_comp
-        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1 RR_EXPANDED_LOBE=1)
-    # Isolate the roughness comparison so the normal trace keeps its original shader.
-    set(sharp_trace TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_SHARP_LOBE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_sharp_trace_comp ${sharp_trace})
-    add_host_shader(rt_bounce.comp rt_bounce_sharp_fast_comp ${sharp_trace} RR_LOBE_FAST_TRACE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_sharp_raygen_comp
-        ${sharp_trace} RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
-    add_host_shader(rt_bounce.comp rt_bounce_sharp_full_raygen_comp
-        ${sharp_trace} PATH_FULL_RATE=1 PATH_RAYGEN=1)
-    # Keep the default code and the weak-path comparison free of later material lookups.
-    foreach(mode IN ITEMS roulette later)
-        set(continuation TRACE=1 PATH=1 RR_ROULETTE=1)
-        if(mode STREQUAL "later")
-            list(APPEND continuation RR_LATER_LOBES=1)
-        endif()
-        add_host_shader(rt_bounce.comp rt_bounce_${mode}_close_comp ${continuation} PATH_CLOSE=1)
-        list(APPEND continuation NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
-        add_host_shader(rt_bounce.comp rt_bounce_${mode}_trace_comp ${continuation})
-        add_host_shader(rt_bounce.comp rt_bounce_${mode}_fast_comp ${continuation} RR_LOBE_FAST_TRACE=1)
-        add_host_shader(rt_bounce.comp rt_bounce_${mode}_raygen_comp
-            ${continuation} RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
-        add_host_shader(rt_bounce.comp rt_bounce_${mode}_full_raygen_comp
-            ${continuation} PATH_RAYGEN=1 PATH_FULL_RATE=1)
-    endforeach()
+    # Keep manual probes on the same later-bounce sampling path as the regular trace.
+    add_host_shader(rt_bounce.comp rt_bounce_later_probe_comp
+        ${later_close} SKY_ESCAPE_PROBE=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_reflect_share_comp
         REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_SHARE_CELL_RAY=1)
-    add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_expanded_comp REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
-    add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_expanded_comp
-        REFLECT_FINAL=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     # Compare the two reflection dispatches with the same inline queries in ray generation.
     add_host_shader(rt_bounce.comp rt_bounce_reflect_raygen_comp
         REFLECT=1 RR_LOBE=1 REFLECTION_RAYGEN=1)
