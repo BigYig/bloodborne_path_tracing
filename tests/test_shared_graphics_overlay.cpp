@@ -591,23 +591,24 @@ int main() {
             assert(text.find(label) != std::string::npos);
         }
         assert(text.find(fast_probabilistic_trace) != std::string::npos);
-        assert(!s.rt_debug_fast_probabilistic_trace);
+        assert(s.rt_debug_fast_probabilistic_trace);
         activate(fast_probabilistic_trace);
-        assert(s.rt_debug_fast_probabilistic_trace == (mode == LightSampling::Probabilistic));
-        if (s.rt_debug_fast_probabilistic_trace) {
-            activate(fast_probabilistic_trace);
-            assert(!s.rt_debug_fast_probabilistic_trace);
+        assert(s.rt_debug_fast_probabilistic_trace == (mode != LightSampling::Probabilistic));
+        if (mode == LightSampling::Probabilistic) {
+            assert(Frame().find(main_pipeline) != std::string::npos);
+            check_disabled_combo(main_pipeline);
             s.rt_half_bounce = false;
             activate(fast_probabilistic_trace);
             assert(!s.rt_debug_fast_probabilistic_trace);
             s.rt_half_bounce = true;
+            activate(fast_probabilistic_trace);
+            assert(s.rt_debug_fast_probabilistic_trace);
         }
     }
+    assert(s.rt_debug_main_pipeline == 1 && s.rt_active_main_pipeline == 0);
+    assert(Frame().find("Main pipeline in use: Compute") != std::string::npos);
+    choose_combo(main_pipeline, "Compute");
     assert(s.rt_debug_main_pipeline == 0);
-    assert(Frame().find(main_pipeline) != std::string::npos);
-    check_disabled_combo(main_pipeline);
-    activate(fast_probabilistic_trace);
-    assert(s.rt_debug_fast_probabilistic_trace);
     choose_combo(main_pipeline, "Ray generation");
     assert(s.rt_debug_main_pipeline == 1 && s.rt_debug_reflection_pipeline == 0);
     s.rt_active_main_pipeline = 1;

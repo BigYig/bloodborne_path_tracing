@@ -1271,8 +1271,9 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
     if (ImGui::Checkbox("Fast Probabilistic trace", &fast_trace)) {
         s.rt_debug_fast_probabilistic_trace = fast_trace;
     }
-    Hint("Compares a faster shader for Probabilistic sampling. Requires Ray Reconstruction and "
-         "Bounced light at half rate. Probes use the regular shader. Applies for this session.");
+    Hint("On by default. Enables the faster Probabilistic trace and the main pipeline selector. "
+         "Requires Ray Reconstruction and Bounced light at half rate. Probes use the regular "
+         "shader. Applies for this session.");
     ImGui::EndDisabled();
 
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
@@ -1301,9 +1302,9 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
 
     const bool can_select_main = fast_trace_available && fast_trace;
     pipeline_combo("Main tracing pipeline",
-                   "Compares main tracing with Fast Probabilistic trace enabled. Ray generation "
-                   "uses shared lists of nearby lamps. SER groups pixels before tracing. "
-                   "Probes and unsupported devices use Compute. Applies for this session.",
+                   "Ray generation is the default with Fast Probabilistic trace enabled. "
+                   "It shares lists of nearby lamps. SER is experimental. Probes, incompatible "
+                   "settings and unsupported devices use Compute. Applies for this session.",
                    "Main pipeline in use", can_select_main,
                    can_select_main || s.rt_debug_main_pipeline.load() != 0,
                    s.rt_debug_main_pipeline, s.rt_active_main_pipeline);
