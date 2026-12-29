@@ -103,8 +103,8 @@ int main() {
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "combined lamp shadow checks default off");
     v.rt_debug_combined_lamp_core = true;
-    Expect(v.rt_debug_fast_probabilistic_trace, "fast Probabilistic trace defaults on");
-    v.rt_debug_fast_probabilistic_trace = false;
+    Expect(!v.rt_debug_roughness_sampling, "sharp reflection prioritization defaults off");
+    v.rt_debug_roughness_sampling = true;
     Expect(v.rt_debug_expanded_probabilistic, "expanded Probabilistic sampling defaults on");
     v.rt_debug_expanded_probabilistic = false;
     Expect(!v.rt_debug_later_lobes && !v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
@@ -160,7 +160,7 @@ int main() {
     Expect(v.rt_light_sampling == LightSampling::RestirGi && v.rt_restir_sky_gain == 2.0f,
            "quality preserves the sampling and skylight comparison");
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
-    Expect(!v.rt_debug_fast_probabilistic_trace, "quality preserves the trace comparison");
+    Expect(v.rt_debug_roughness_sampling, "quality preserves sharp reflection prioritization");
     Expect(!v.rt_debug_expanded_probabilistic, "quality preserves the expanded sampling override");
     Expect(v.rt_debug_later_lobes && v.rt_debug_bounce_roulette && v.rt_debug_share_cell_ray,
            "quality preserves later-bounce and reflection reuse experiments");
@@ -175,7 +175,9 @@ int main() {
         Expect(ini.find("combined_lamp_core") == std::string::npos,
                "combined lamp shadow checks are session-only");
         Expect(ini.find("fast_probabilistic_trace") == std::string::npos,
-               "fast Probabilistic trace is session-only");
+               "the obsolete fast trace switch is omitted from settings");
+        Expect(ini.find("roughness_sampling") == std::string::npos,
+               "sharp reflection prioritization is session-only");
         Expect(ini.find("expanded_probabilistic") == std::string::npos,
                "expanded Probabilistic sampling is session-only");
         for (const char* key : {"later_lobes", "bounce_roulette", "share_cell_ray"}) {
@@ -212,7 +214,7 @@ int main() {
            "a new session clears light sampling selection and status");
 #ifndef BB_PT_PUBLIC
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
-    Expect(v.rt_debug_fast_probabilistic_trace, "a new session enables the fast trace");
+    Expect(!v.rt_debug_roughness_sampling, "a new session disables sharp reflection prioritization");
     Expect(v.rt_debug_expanded_probabilistic, "a new session enables expanded sampling");
     Expect(!v.rt_debug_later_lobes && !v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
            "a new session disables later-bounce and reflection reuse experiments");

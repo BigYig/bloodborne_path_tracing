@@ -52,7 +52,9 @@ bool SampleLaterLobe(vec3 hit, vec3 n, vec3 incoming, vec3 before, vec2 u,
     // Schlick can contribute in channels where the directional estimate is zero.
     const float spec_energy = max(Luminance(before * max(reflected, vec3(1e-5 * strength))), 0.0);
     float p = 0.0;
-    if (spec_energy > 0.0) {
+    if (step.y != 0) {
+        p = RoughnessReflectionChance(spec_energy, matte_energy, alpha);
+    } else if (spec_energy > 0.0) {
         p = matte_energy > 0.0
                 ? clamp(spec_energy / (spec_energy + matte_energy), 0.25, 0.75)
                 : 1.0;

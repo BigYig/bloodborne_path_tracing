@@ -2136,12 +2136,13 @@ private:
     bool rr_lobe_fast_active = false;
     SamplingPass expanded_trace, expanded_fast_trace, expanded_probe_trace;
     SamplingPass expanded_reflect, expanded_composite, shared_cell_reflect;
+    SamplingPass sharp_trace, sharp_fast_trace;
     struct ContinuationPasses {
         SamplingPass trace, fast, close;
     };
     ContinuationPasses roulette_passes, later_passes;
     struct SamplingExperiments {
-        bool later_lobes{}, roulette{}, share_cell_ray{};
+        bool later_lobes{}, roulette{}, share_cell_ray{}, roughness{};
         bool operator==(const SamplingExperiments&) const = default;
     };
     SamplingExperiments experiments_recorded{}, experiments_active{};

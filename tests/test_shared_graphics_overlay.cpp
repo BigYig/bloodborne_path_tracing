@@ -145,7 +145,7 @@ int main() {
     constexpr const char* pt_water = "PT Water##pt";
     constexpr const char* stabilize = "Stabilize rough reflections";
     constexpr const char* light_sampling = "Light sampling";
-    constexpr const char* fast_probabilistic_trace = "Fast Probabilistic trace";
+    constexpr const char* roughness_sampling = "Prioritize sharp reflections";
     constexpr const char* expanded_probabilistic = "Probabilistic metals and wet ground";
     constexpr const char* later_lobes = "Probabilistic later bounces";
     constexpr const char* bounce_roulette = "End weak paths early";
@@ -487,7 +487,7 @@ int main() {
     assert(text.find("Overall indirect strength") == std::string::npos);
     assert(text.find("Reset indirect lighting") == std::string::npos);
 #ifdef BB_PT_PUBLIC
-    assert(text.find(fast_probabilistic_trace) == std::string::npos);
+    assert(text.find(roughness_sampling) == std::string::npos);
     assert(text.find(expanded_probabilistic) == std::string::npos);
     assert(text.find(full_rate_raygen) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
@@ -587,6 +587,8 @@ int main() {
     s.rt_active_denoiser = ActiveDenoiser::RayReconstruction;
     const bool saved_half_bounce = s.rt_half_bounce;
     s.rt_half_bounce = true;
+    const bool saved_reflect = s.rt_reflect;
+    s.rt_reflect = true;
     for (const auto mode : {LightSampling::Standard, LightSampling::R2, LightSampling::Adaptive,
                             LightSampling::RestirGi, LightSampling::Probabilistic}) {
         s.rt_light_sampling = s.rt_active_light_sampling = mode;
@@ -597,19 +599,10 @@ int main() {
                                   reset_indirect}) {
             assert(text.find(label) != std::string::npos);
         }
-        assert(text.find(fast_probabilistic_trace) != std::string::npos);
-        assert(s.rt_debug_fast_probabilistic_trace);
-        activate(fast_probabilistic_trace);
-        assert(s.rt_debug_fast_probabilistic_trace == (mode != LightSampling::Probabilistic));
-        if (mode == LightSampling::Probabilistic) {
-            assert(Frame().find(main_pipeline) != std::string::npos);
+        assert(text.find("Fast Probabilistic trace") == std::string::npos);
+        assert(text.find(main_pipeline) != std::string::npos);
+        if (mode != LightSampling::Probabilistic) {
             check_disabled_combo(main_pipeline);
-            s.rt_half_bounce = false;
-            activate(fast_probabilistic_trace);
-            assert(!s.rt_debug_fast_probabilistic_trace);
-            s.rt_half_bounce = true;
-            activate(fast_probabilistic_trace);
-            assert(s.rt_debug_fast_probabilistic_trace);
         }
     }
     assert(s.rt_debug_main_pipeline == 1 && s.rt_active_main_pipeline == 0);
@@ -637,10 +630,8 @@ int main() {
     s.rt_light_sampling = LightSampling::Probabilistic;
     choose_combo(main_pipeline, "Compute");
     assert(s.rt_debug_main_pipeline == 0);
-    activate(fast_probabilistic_trace);
-    assert(!s.rt_debug_fast_probabilistic_trace);
-
-    const bool saved_reflect = s.rt_reflect;
+    s.rt_reflect = false;
+    check_disabled_combo(main_pipeline);
     s.rt_reflect = true;
     assert(Frame().find(full_rate_raygen) != std::string::npos);
     assert(s.rt_debug_full_rate_raygen);
@@ -648,7 +639,7 @@ int main() {
     assert(s.rt_debug_full_rate_raygen);
     s.rt_half_bounce = false;
     activate(full_rate_raygen);
-    assert(!s.rt_debug_full_rate_raygen && !s.rt_debug_fast_probabilistic_trace);
+    assert(!s.rt_debug_full_rate_raygen);
     assert(s.rt_debug_main_pipeline == 0);
     assert(Frame().find("Main pipeline in use: Compute") != std::string::npos);
     s.rt_active_main_pipeline = 1;
@@ -688,8 +679,7 @@ int main() {
     s.rt_active_reflection_pipeline = 0;
     assert(Frame().find("Reflection pipeline in use: Compute") != std::string::npos);
 
-    // Expanded sampling is independent of the fast trace and half-rate setting.
-    assert(!s.rt_debug_fast_probabilistic_trace);
+    // Expanded sampling works at either bounce rate.
     s.rt_half_bounce = false;
     assert(!s.rt_debug_expanded_probabilistic);
     activate(expanded_probabilistic);
@@ -726,11 +716,12 @@ int main() {
     const int saved_bounce_count = s.rt_bounce_count;
     s.rt_bounce_count = 2;
     auto check_experiments_disabled = [&] {
-        for (const char* label : {later_lobes, bounce_roulette, share_cell_ray}) {
+        for (const char* label : {later_lobes, bounce_roulette, share_cell_ray, roughness_sampling}) {
             assert(Frame().find(label) != std::string::npos);
             activate(label);
         }
         assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+        assert(!s.rt_debug_roughness_sampling);
     };
     check_experiments_disabled();
     s.rt_light_sampling = LightSampling::Probabilistic;
@@ -745,6 +736,13 @@ int main() {
     activate(expanded_probabilistic);
 
     s.rt_bounce_count = 1;
+    for (bool half_rate : {false, true}) {
+        s.rt_half_bounce = half_rate;
+        activate(roughness_sampling);
+        assert(s.rt_debug_roughness_sampling);
+        activate(roughness_sampling);
+        assert(!s.rt_debug_roughness_sampling);
+    }
     activate(later_lobes);
     activate(bounce_roulette);
     assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette);

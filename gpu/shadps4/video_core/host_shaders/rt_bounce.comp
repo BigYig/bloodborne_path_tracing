@@ -333,6 +333,7 @@ layout(push_constant) uniform Push {
     ivec2 step;     // BLUR: (1, 0) horizontal, (0, 1) vertical
                     // CACHE_UPDATE: step.x is the number of bounce rays per entry
                     // RR_ROULETTE: step.x enables early termination of weak paths
+                    // Expanded probes and continuation passes use step.y for roughness sampling.
                     // FOG_INTEGRATE: step.x 0 = combined, 1 = filter, 2 = integrate
     int spacing;    // BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter rough reflections.
     int no_history; // TEMPORAL and REFLECT_FINAL: 1 = start over, 4 = object motion valid.
@@ -391,6 +392,10 @@ layout(push_constant) uniform Push {
 
 // Metalness, ShadedGloss: the material from the G-buffer's gloss and specular colour.
 #include "rt_material.glsl"
+#if defined(RR_SHARP_LOBE) || defined(RR_LATER_LOBES) || defined(RR_SHARE_CELL_RAY) || \
+    (defined(RR_EXPANDED_LOBE) && (defined(RR_ROULETTE) || defined(SKY_ESCAPE_PROBE)))
+#include "rt_lobe_probability.glsl"
+#endif
 
 // --- shared ---
 
@@ -3924,6 +3929,15 @@ float LobeReflectionChance(vec3 diffuse, vec3 f0, float gloss, float n_v, float 
     const float reflected = max(Luminance(spec), 0.0) * (1.0 - wet);
 #endif
     const float matte = max(Luminance(diffuse), 0.0);
+#ifdef RR_SHARP_LOBE
+    return RoughnessReflectionChance(reflected, matte, alpha);
+#else
+#if defined(RR_EXPANDED_LOBE) && (defined(SKY_ESCAPE_PROBE) || defined(RR_ROULETTE))
+    // Probes and later-bounce comparisons can run with either first-bounce distribution.
+    if (step.y != 0) {
+        return RoughnessReflectionChance(reflected, matte, alpha);
+    }
+#endif
     if (reflected <= 1e-6) {
         return 0.0;
     }
@@ -3932,6 +3946,7 @@ float LobeReflectionChance(vec3 diffuse, vec3 f0, float gloss, float n_v, float 
     }
     // Bound the weight of rare samples while keeping both lobes represented.
     return clamp(reflected / (reflected + matte), 0.25, 0.75);
+#endif
 }
 
 #if defined(PATH_LAMP_MASK) || defined(PATH_RAYGEN)
@@ -4382,6 +4397,8 @@ bool ShadowBlocked(vec3 origin, vec3 direction, float t_max) {
 // closest hit's custom index (~0u for none), geometry, distance and front face (bit 0; bit 1
 // when it stepped through a hidden layer first, bits 16-31 that layer's entry + 1). 59 lights
 // recorded, 60 the direct light, 61 unshadowed (luminance), 62 a leaf.
+// Expanded sampling uses spare words 58 (frame + 1), 63 (albedo RG) and 127 (albedo B,
+// reflection chance). Both pairs are unorm16. The stamp rejects stale material samples.
 // The indirect path's end, summed over frames (the host reports the change): from 64, 3 words
 // per kind (ProbeEnd*): paths, their light (luminance * 4096) and their last hit's distance
 // (* 64); 82 paths, 83 the indirect light written (luminance * 4096). From 84 the inputs of the
@@ -5298,7 +5315,12 @@ void main() {
     if (lobe_opaque && (!animated || metallic > 0.0) && leaf_factor == 0.0 && !leaf_cloth &&
         gloss >= gi.z) {
         lobe_weights.y = 0.0;
+#ifdef SKY_ESCAPE_PROBE
+        // Report the probability on both checkerboard phases without tracing a skipped pixel.
+        if (!skip_bounce || path_probing) {
+#else
         if (!skip_bounce) {
+#endif
             const float wet = (flags & FlagWet) != 0u
                                   ? WetAmountAt(base_gloss, surface_n, wet_gloss) : 0.0;
             const float alpha = GgxAlpha(gloss) *
@@ -5306,8 +5328,20 @@ void main() {
             const float p = LobeReflectionChance(texelFetch(albedo_tex, pixel, 0).rgb, spec_f0,
                                                  alpha, dot(surface_n, spec_view),
                                                  mix(1.0, metal, metallic));
-            lobe_weights = ExpandedLobeWeights(
-                p, LobeDraw(uvec2(pixel), frame, half_bounce), half_bounce, wet);
+#ifdef SKY_ESCAPE_PROBE
+            if (path_probing) {
+                const vec3 diffuse = texelFetch(albedo_tex, pixel, 0).rgb;
+                path_probe[63] = packUnorm2x16(diffuse.rg);
+                path_probe[127] = packUnorm2x16(vec2(diffuse.b, p));
+                path_probe[58] = frame + 1u;
+            }
+            if (!skip_bounce) {
+#endif
+                lobe_weights = ExpandedLobeWeights(
+                    p, LobeDraw(uvec2(pixel), frame, half_bounce), half_bounce, wet);
+#ifdef SKY_ESCAPE_PROBE
+            }
+#endif
         }
     }
 #else
@@ -6664,9 +6698,9 @@ layout(binding = 36, std430) buffer ReflectCounts {
 
 #if defined(RR_SHARE_CELL_RAY) && defined(RR_LOBE) && defined(RR_EXPANDED_LOBE) && !defined(REFLECTION_REORDER)
 #define RR_REFLECT_SHARE_CELL_RAY
-// Only a positive choice in [1, 8] can be shared. The pixel pass restores it
-// after the dispatch barrier, before the final pass reads it.
-const float SharedCellRayScale = 16.0;
+// Reserve a separate range above every legal reciprocal weight. Power-of-two scaling
+// lets the pixel pass restore the original value exactly after the dispatch barrier.
+const float SharedCellRayScale = 2.0 * MaxLobeWeight;
 const uint NoSharedCellRay = ~0u;
 #endif
 
@@ -6958,7 +6992,7 @@ void main() {
         ((flags & FlagWet) == 0u || WetAmountAt(base_gloss, normal, wet_gloss) == 0.0)) {
         const uint pixel_at = LobeOffset(pixel);
         const float choice = reflect_hit[pixel_at];
-        if (choice >= 1.0 && choice <= 8.0 &&
+        if (choice >= 1.0 && choice <= MaxLobeWeight &&
             (sharp_metal > 0.0 || !NotMetalMarks() ||
              Metalness(specular_colour * specular_colour, surface_normal) == 0.0)) {
             share_at = pixel_at;

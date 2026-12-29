@@ -1264,18 +1264,6 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
     }
     ImGui::EndDisabled();
 
-    const bool fast_trace_available =
-        denoiser == 1 && requested == LightSampling::Probabilistic && s.rt_half_bounce;
-    ImGui::BeginDisabled(!fast_trace_available);
-    bool fast_trace = s.rt_debug_fast_probabilistic_trace;
-    if (ImGui::Checkbox("Fast Probabilistic trace", &fast_trace)) {
-        s.rt_debug_fast_probabilistic_trace = fast_trace;
-    }
-    Hint("On by default. Enables the faster Probabilistic trace and the half-rate main pipeline selector. "
-         "Requires Ray Reconstruction and Bounced light at half rate. Probes use the regular "
-         "shader. Applies for this session.");
-    ImGui::EndDisabled();
-
     const bool probabilistic_reflections =
         denoiser == 1 && requested == LightSampling::Probabilistic && s.rt_reflect;
     ImGui::BeginDisabled(!probabilistic_reflections);
@@ -1300,6 +1288,11 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
         Hint(hint);
         ImGui::EndDisabled();
     };
+    sampling_experiment("Prioritize sharp reflections", s.rt_debug_roughness_sampling,
+                        expanded_available,
+                        "Gives smoother surfaces more reflection samples within the same sample "
+                        "budget. May increase diffuse noise. Requires Probabilistic metals and "
+                        "wet ground. Applies at either bounce rate for this session.");
     sampling_experiment("Probabilistic later bounces", s.rt_debug_later_lobes,
                         later_bounces_available,
                         "Chooses diffuse or glossy light at suitable matched opaque hits on "
@@ -1350,12 +1343,13 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
         }
     };
 
-    const bool can_select_main = fast_trace_available && fast_trace;
+    const bool can_select_main = probabilistic_reflections && s.rt_half_bounce;
     pipeline_combo("Half-rate main tracing pipeline",
-                   "Ray generation is the default with Fast Probabilistic trace enabled. "
-                   "It shares lists of nearby lamps. SER is experimental. Probes, incompatible "
-                   "settings and unsupported devices use Compute. The metals and wet ground "
-                   "experiment uses Compute when SER is selected. Applies for this session.",
+                   "The fast trace runs automatically at half rate with Ray Reconstruction, "
+                   "Probabilistic sampling and RT reflections. Ray generation is the default "
+                   "and shares lists of nearby lamps. SER is experimental. Probes, "
+                   "incompatible settings and unsupported devices use Compute. The metals and "
+                   "wet ground experiment uses Compute when SER is selected. Applies for this session.",
                    "Main pipeline in use", can_select_main,
                    full_rate_available || can_select_main || s.rt_debug_main_pipeline.load() != 0,
                    s.rt_debug_main_pipeline, s.rt_active_main_pipeline);

@@ -79,6 +79,10 @@
 #include "video_core/host_shaders/rt_bounce_roulette_close_comp.h"
 #include "video_core/host_shaders/rt_bounce_roulette_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_roulette_full_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_sharp_trace_comp.h"
+#include "video_core/host_shaders/rt_bounce_sharp_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_sharp_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_sharp_full_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_later_trace_comp.h"
 #include "video_core/host_shaders/rt_bounce_later_fast_comp.h"
 #include "video_core/host_shaders/rt_bounce_later_close_comp.h"
@@ -304,6 +308,7 @@ struct PassPush {
     /// CACHE: x=1 publishes the live count after the scan.
     /// CACHE_UPDATE: indirect rays per entry. REFLECT_LOBE: x=1 traces pixels.
     /// RR_ROULETTE: x=1 enables probabilistic termination on later bounces.
+    /// Expanded probes and continuation shaders use y=1 for roughness sampling.
     std::array<s32, 2> step;
     s32 spacing = 0;    ///< BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter enabled.
     s32 no_history = 0; ///< TEMPORAL and REFLECT_FINAL: bit 0 discards history, bit 2 enables motion.
@@ -1028,6 +1033,7 @@ static constexpr ContinuationShaders LaterShaders{
 struct RtBounce::MainPipelines : RaygenPipelines {
     SamplingPass mask, full_mask, publish;
     Pass expanded_raygen, full_raygen, full_expanded_raygen;
+    Pass sharp_raygen, full_sharp_raygen;
     Pass roulette_raygen, full_roulette_raygen, later_raygen, full_later_raygen;
     std::unique_ptr<RtBuffer> counters;
 
@@ -1052,6 +1058,10 @@ struct RtBounce::MainPipelines : RaygenPipelines {
         if (experiments.roulette) {
             return full ? prepare(full_roulette_raygen, RouletteShaders.full_raygen)
                         : prepare(roulette_raygen, RouletteShaders.raygen);
+        }
+        if (experiments.roughness) {
+            return full ? prepare(full_sharp_raygen, RT_BOUNCE_SHARP_FULL_RAYGEN_COMP)
+                        : prepare(sharp_raygen, RT_BOUNCE_SHARP_RAYGEN_COMP);
         }
         if (!full) {
             return prepare(expanded_raygen, RT_BOUNCE_PATH_RAYGEN_EXPANDED_COMP);
@@ -1920,9 +1930,10 @@ bool RtBounce::ConsumeRrLobeTransition() {
     const bool expanded = active && rr_expanded_recorded;
     const auto experiments = expanded ? experiments_recorded : SamplingExperiments{};
     if (experiments != std::exchange(experiments_active, experiments)) {
-        std::printf("RT path: later lobes %s, weak path roulette %s, mixed-cell reuse %s\n",
+        std::printf("RT path: later lobes %s, weak path roulette %s, mixed-cell reuse %s, "
+                    "roughness sampling %s\n",
                     experiments.later_lobes ? "on" : "off", experiments.roulette ? "on" : "off",
-                    experiments.share_cell_ray ? "on" : "off");
+                    experiments.share_cell_ray ? "on" : "off", experiments.roughness ? "on" : "off");
         changed = true;
     }
     if (expanded != std::exchange(rr_expanded_active, expanded)) {
@@ -6884,8 +6895,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         // proposals and the composite always reads the matching hit distances.
 #ifndef BB_PT_PUBLIC
         // Keep diagnostic traces on the general shader so their flags still take effect.
-        const bool fast = !probing && settings.rt_debug_fast_probabilistic_trace &&
-                          (frame.test & diagnostic_tests) == 0 &&
+        const bool fast = !probing && (frame.test & diagnostic_tests) == 0 &&
                           (frame.flags & (FlagHalfBounce | FlagPathNoise | FlagLeafChain)) ==
                               FlagHalfBounce;
         if (settings.rt_debug_expanded_probabilistic) {
@@ -6901,7 +6911,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     lobe_trace = expanded_fast_trace.Get(
                         device, *path_pipeline_layout, RT_BOUNCE_PATH_LOBE_FAST_EXPANDED_COMP);
                     fast_probabilistic_trace = bool(lobe_trace);
-                } else {
+                }
+                if (!probing && !lobe_trace) {
                     lobe_trace = expanded_trace.Get(
                         device, *path_pipeline_layout, RT_BOUNCE_PATH_LOBE_EXPANDED_COMP);
                 }
@@ -6970,6 +6981,23 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                                       RT_BOUNCE_REFLECT_SHARE_COMP)) {
                 lobe_reflect = shared;
                 experiments.share_cell_ray = true;
+            }
+        }
+    }
+    if (expanded_probabilistic && settings.rt_debug_roughness_sampling) {
+        // Probes and optional continuation shaders read the selection from the push constants.
+        // Keep the usual compute and ray generation shaders unchanged for the baseline.
+        if (probing || experiments.later_lobes || experiments.roulette) {
+            experiments.roughness = true;
+        } else {
+            const auto sharp = fast_probabilistic_trace
+                                   ? sharp_fast_trace.Get(device, *path_pipeline_layout,
+                                                          RT_BOUNCE_SHARP_FAST_COMP)
+                                   : sharp_trace.Get(device, *path_pipeline_layout,
+                                                     RT_BOUNCE_SHARP_TRACE_COMP);
+            if (sharp) {
+                lobe_trace = sharp;
+                experiments.roughness = true;
             }
         }
     }
@@ -7529,6 +7557,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #ifndef BB_PT_PUBLIC
             if (expanded_probabilistic) {
                 trace_push.step[0] = experiments.roulette ? 1 : 0;
+                trace_push.step[1] = experiments.roughness ? 1 : 0;
                 trace_push.metal = std::clamp(options.reflect_metal, 0.0f, 1.0f);
             } else if (use_restir) {
                 trace_push.no_history = restir_fits ? 0 : 1;
@@ -9445,6 +9474,16 @@ void RtBounce::ReportPathProbe(u32 x, u32 y, const std::array<float, 3>& camera)
                 : w[62] == 2 ? ", a leaf lying on something (no light from behind)"
                              : "",
                 describe_point ? describe_point({f(1), f(2), f(3)}).c_str() : "");
+#ifndef BB_PT_PUBLIC
+    // Match the material stamp to the probed frame so an old choice cannot leak onto a cell.
+    if (w[58] == w[0]) {
+        const auto unorm = [](u32 word) { return float(word & 0xffffu) / 65535.0f; };
+        const float p = unorm(w[127] >> 16);
+        std::printf("  expanded sampling: diffuse albedo (%.5f %.5f %.5f), "
+                    "reflection %.2f%%, diffuse %.2f%% of active samples\n",
+                    unorm(w[63]), unorm(w[63] >> 16), unorm(w[127]), 100.0f * p, 100.0f * (1.0f - p));
+    }
+#endif
     const std::string camera_class = w[113] == ~0u ? "none" : std::to_string(w[113]);
     std::printf("  camera light: %u classes, class %s, animated hit %s, direction (%.4g %.4g %.4g), "
                 "source (%.4g %.4g %.4g), direct (%.4g %.4g %.4g), highlight (%.4g %.4g %.4g)\n",
