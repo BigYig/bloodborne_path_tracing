@@ -347,6 +347,18 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_path_ser_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 ENTRY_REORDER=1)
     add_host_shader(rt_path_stats.comp rt_path_stats_comp)
+    # Build the expanded material sampler separately so the original modes keep their shaders.
+    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_expanded_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_fast_expanded_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 RR_EXPANDED_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_lobe_probe_expanded_comp
+        TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_raygen_expanded_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 RR_EXPANDED_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_expanded_comp REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_expanded_comp
+        REFLECT_FINAL=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     # Compare the two reflection dispatches with the same inline queries in ray generation.
     add_host_shader(rt_bounce.comp rt_bounce_reflect_raygen_comp
         REFLECT=1 RR_LOBE=1 REFLECTION_RAYGEN=1)

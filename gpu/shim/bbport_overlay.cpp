@@ -1276,6 +1276,19 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
          "shader. Applies for this session.");
     ImGui::EndDisabled();
 
+    const bool probabilistic_reflections =
+        denoiser == 1 && requested == LightSampling::Probabilistic && s.rt_reflect;
+    ImGui::BeginDisabled(!probabilistic_reflections);
+    bool expanded_probabilistic = s.rt_debug_expanded_probabilistic;
+    if (ImGui::Checkbox("Probabilistic metals and wet ground", &expanded_probabilistic)) {
+        s.rt_debug_expanded_probabilistic = expanded_probabilistic;
+    }
+    Hint("On by default. Metal, glossy surfaces and wet ground share one bounce sample. Glass, "
+         "mirrors and water keep their own rays. Requires Ray Reconstruction, Probabilistic "
+         "sampling and RT reflections. Changes apply for this session.");
+    ImGui::EndDisabled();
+
+    const bool expanded_available = probabilistic_reflections && expanded_probabilistic;
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
                                    bool enabled, bool show_status, std::atomic<int>& requested_mode,
                                    const std::atomic<int>& active_mode) {
@@ -1304,18 +1317,19 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
     pipeline_combo("Main tracing pipeline",
                    "Ray generation is the default with Fast Probabilistic trace enabled. "
                    "It shares lists of nearby lamps. SER is experimental. Probes, incompatible "
-                   "settings and unsupported devices use Compute. Applies for this session.",
+                   "settings and unsupported devices use Compute. The metals and wet ground "
+                   "experiment uses Compute when SER is selected. Applies for this session.",
                    "Main pipeline in use", can_select_main,
                    can_select_main || s.rt_debug_main_pipeline.load() != 0,
                    s.rt_debug_main_pipeline, s.rt_active_main_pipeline);
 
-    const bool can_select_reflection =
-        denoiser == 1 && requested == LightSampling::Probabilistic && s.rt_reflect;
+    const bool can_select_reflection = probabilistic_reflections && !expanded_available;
     pipeline_combo("Reflection tracing pipeline",
                    "Compares reflection tracing with Ray Reconstruction and Probabilistic sampling. "
                    "SER groups similar work and checks lights separately for each hit. Experimental. "
-                   "Probes, other modes and unsupported devices use Compute. Applies for this session.",
-                   "Reflection pipeline in use", can_select_reflection, false,
+                   "Probes, other modes and unsupported devices use Compute. The metals and wet "
+                   "ground experiment also uses Compute. Applies for this session.",
+                   "Reflection pipeline in use", can_select_reflection, expanded_available,
                    s.rt_debug_reflection_pipeline, s.rt_active_reflection_pipeline);
 }
 #endif

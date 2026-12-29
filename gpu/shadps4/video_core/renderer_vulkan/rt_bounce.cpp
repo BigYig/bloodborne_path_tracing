@@ -67,6 +67,12 @@
 #include "video_core/host_shaders/rt_bounce_path_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_ser_comp.h"
 #include "video_core/host_shaders/rt_path_stats_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lobe_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lobe_fast_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lobe_probe_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_raygen_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_lobe_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_final_lobe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_probe_comp.h"
@@ -994,17 +1000,33 @@ struct RtBounce::RaygenPipelines {
 // operations in compute so the ray shader never depends on lane membership.
 struct RtBounce::MainPipelines : RaygenPipelines {
     SamplingPass mask, publish;
+    Pass expanded_raygen;
     std::unique_ptr<RtBuffer> counters;
+
+    const Pass* GetExpanded(const Instance& instance, u32 width, u32 height) {
+        if (u64(width) * height > limits.maxRayDispatchInvocationCount) {
+            return nullptr;
+        }
+        if (!expanded_raygen.pipeline && !expanded_raygen.failed) {
+            expanded_raygen.failed =
+                !Build(instance, expanded_raygen, RT_BOUNCE_PATH_RAYGEN_EXPANDED_COMP);
+            if (expanded_raygen.failed) {
+                std::printf("RT ray generation: expanded pipeline unavailable, using compute\n");
+            }
+        }
+        return expanded_raygen.pipeline ? &expanded_raygen : nullptr;
+    }
 
     template <size_t N>
     bool Run(const Instance& instance, vk::CommandBuffer cmd, vk::PipelineLayout compute,
              const std::array<vk::WriteDescriptorSet, N>& writes, const PassPush& push,
-             int mode, u32 padded_width, u32 height, vk::DeviceSize spare) {
+             int mode, u32 padded_width, u32 height, vk::DeviceSize spare, bool expanded) {
         const u32 groups_x = padded_width / 8, groups_y = (height + 3) / 4;
         if (spare < vk::DeviceSize(groups_x) * groups_y * 8 * sizeof(u32)) {
             return false;
         }
-        const auto* pass = Get(instance, mode, padded_width, height);
+        const auto* pass = expanded ? GetExpanded(instance, padded_width, height)
+                                    : Get(instance, mode, padded_width, height);
         if (!pass) {
             return false;
         }
@@ -1847,7 +1869,15 @@ void RtBounce::RetireNrd() {
 
 bool RtBounce::ConsumeRrLobeTransition() {
     const bool active = recorded && sampling_used == BbSettings::LightSampling::Probabilistic;
-    const bool changed = active != std::exchange(rr_lobe_active, active);
+    bool changed = active != std::exchange(rr_lobe_active, active);
+#ifndef BB_PT_PUBLIC
+    const bool expanded = active && rr_expanded_recorded;
+    if (expanded != std::exchange(rr_expanded_active, expanded)) {
+        std::printf("RT path: Probabilistic metals and wet ground %s\n",
+                    expanded ? "on" : "off");
+        changed = true;
+    }
+#endif
     if (changed && !recorded) {
         reflect_history_valid = reflect_final_history_valid = false;
     }
@@ -1859,6 +1889,7 @@ void RtBounce::OnFrameStart() {
 #ifndef BB_PT_PUBLIC
     reflection_pipeline_used = 0;
     main_pipeline_used = 0;
+    rr_expanded_recorded = false;
 #ifdef BB_SHARC
     sharc.active = false;
     sharc.problem = nullptr;
@@ -6778,6 +6809,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
     vk::Pipeline lobe_trace{}, lobe_reflect{}, lobe_composite{};
 #ifndef BB_PT_PUBLIC
     bool fast_probabilistic_trace = false;
+    bool expanded_probabilistic = false;
 #endif
     // The probabilistic raw path can reuse filter scratch if it fits one distance per
     // reflection cell and three floats per scene pixel.
@@ -6792,35 +6824,64 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         path_filter[0] && path_filter[0]->size >= lobe_bytes) {
         // Switch all three passes together so the reflection trace always gets this frame's
         // proposals and the composite always reads the matching hit distances.
-        lobe_reflect = rr_lobe_reflect.Get(device, *reflect_pipeline_layout,
-                                          RT_BOUNCE_REFLECT_LOBE_COMP);
-        lobe_composite = rr_lobe_composite.Get(device, *reflect_final_pipeline_layout,
-                                              RT_BOUNCE_REFLECT_FINAL_LOBE_COMP);
-        if (lobe_reflect && lobe_composite) {
 #ifndef BB_PT_PUBLIC
-            if (probing) {
-                lobe_trace = rr_lobe_probe_trace.Get(device, *path_pipeline_layout,
-                                                    RT_BOUNCE_PATH_LOBE_PROBE_COMP);
-            } else
-#endif
-            {
-#ifndef BB_PT_PUBLIC
-                // Keep comparison modes on the general trace so their flags still take effect.
-                constexpr u32 diagnostic_tests = PathTestNoDirect | PathTestNoBounce |
-                                                 PathTestNoLeafBack | PathTestNoMoonRay |
-                                                 PathTestRejectSelfFloor;
-                if (settings.rt_debug_fast_probabilistic_trace &&
-                    (frame.test & diagnostic_tests) == 0 &&
-                    (frame.flags & (FlagHalfBounce | FlagPathNoise | FlagLeafChain)) ==
-                        FlagHalfBounce) {
-                    lobe_trace = rr_lobe_fast_trace.Get(device, *path_pipeline_layout,
-                                                       RT_BOUNCE_PATH_LOBE_FAST_COMP);
+        // Keep diagnostic traces on the general shader so their flags still take effect.
+        constexpr u32 diagnostic_tests = PathTestNoDirect | PathTestNoBounce |
+                                         PathTestNoLeafBack | PathTestNoMoonRay |
+                                         PathTestRejectSelfFloor;
+        const bool fast = !probing && settings.rt_debug_fast_probabilistic_trace &&
+                          (frame.test & diagnostic_tests) == 0 &&
+                          (frame.flags & (FlagHalfBounce | FlagPathNoise | FlagLeafChain)) ==
+                              FlagHalfBounce;
+        if (settings.rt_debug_expanded_probabilistic) {
+            const auto cells = expanded_reflect.Get(device, *reflect_pipeline_layout,
+                                                   RT_BOUNCE_REFLECT_LOBE_EXPANDED_COMP);
+            const auto composite = expanded_composite.Get(device, *reflect_final_pipeline_layout,
+                                                          RT_BOUNCE_REFLECT_FINAL_LOBE_EXPANDED_COMP);
+            if (cells && composite) {
+                if (probing) {
+                    lobe_trace = expanded_probe_trace.Get(
+                        device, *path_pipeline_layout, RT_BOUNCE_PATH_LOBE_PROBE_EXPANDED_COMP);
+                } else if (fast) {
+                    lobe_trace = expanded_fast_trace.Get(
+                        device, *path_pipeline_layout, RT_BOUNCE_PATH_LOBE_FAST_EXPANDED_COMP);
                     fast_probabilistic_trace = bool(lobe_trace);
+                } else {
+                    lobe_trace = expanded_trace.Get(
+                        device, *path_pipeline_layout, RT_BOUNCE_PATH_LOBE_EXPANDED_COMP);
                 }
+                if (lobe_trace) {
+                    lobe_reflect = cells;
+                    lobe_composite = composite;
+                    expanded_probabilistic = true;
+                }
+            }
+        }
 #endif
-                if (!lobe_trace) {
-                    lobe_trace = rr_lobe_trace.Get(device, *path_pipeline_layout,
-                                                  RT_BOUNCE_PATH_LOBE_COMP);
+        if (!lobe_trace) {
+            lobe_reflect = rr_lobe_reflect.Get(device, *reflect_pipeline_layout,
+                                              RT_BOUNCE_REFLECT_LOBE_COMP);
+            lobe_composite = rr_lobe_composite.Get(device, *reflect_final_pipeline_layout,
+                                                  RT_BOUNCE_REFLECT_FINAL_LOBE_COMP);
+            if (lobe_reflect && lobe_composite) {
+#ifndef BB_PT_PUBLIC
+                if (probing) {
+                    lobe_trace = rr_lobe_probe_trace.Get(device, *path_pipeline_layout,
+                                                        RT_BOUNCE_PATH_LOBE_PROBE_COMP);
+                } else
+#endif
+                {
+#ifndef BB_PT_PUBLIC
+                    if (fast) {
+                        lobe_trace = rr_lobe_fast_trace.Get(device, *path_pipeline_layout,
+                                                           RT_BOUNCE_PATH_LOBE_FAST_COMP);
+                        fast_probabilistic_trace = bool(lobe_trace);
+                    }
+#endif
+                    if (!lobe_trace) {
+                        lobe_trace = rr_lobe_trace.Get(device, *path_pipeline_layout,
+                                                      RT_BOUNCE_PATH_LOBE_COMP);
+                    }
                 }
             }
         }
@@ -6831,7 +6892,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                     fast_probabilistic_trace ? "on" : "off");
     }
 #endif
-    if (bool(lobe_trace) != rr_lobe_active) {
+    if (bool(lobe_trace) != rr_lobe_active
+#ifndef BB_PT_PUBLIC
+        || expanded_probabilistic != rr_expanded_active
+#endif
+    ) {
         reflect_history_valid = final_history_available = false;
     }
 #ifdef BB_SHARC
@@ -7190,6 +7255,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             guided_trace = lobe_trace;
             span_or_guide = filter_info[0];
             sampling_used = LightSampling::Probabilistic;
+#ifndef BB_PT_PUBLIC
+            rr_expanded_recorded = expanded_probabilistic;
+#endif
         }
 #ifndef BB_PT_PUBLIC
         const bool half = (frame.flags & FlagHalfBounce) != 0;
@@ -7372,7 +7440,9 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             PassPush trace_push{.sharp_metal = std::clamp(options.sharp_metal, 0.0f, 1.0f),
                                 .wet_gloss = RtTuning::WetGloss};
 #ifndef BB_PT_PUBLIC
-            if (use_restir) {
+            if (expanded_probabilistic) {
+                trace_push.metal = std::clamp(options.reflect_metal, 0.0f, 1.0f);
+            } else if (use_restir) {
                 trace_push.no_history = restir_fits ? 0 : 1;
                 trace_push.metal = restir_gain;
             } else if (update_moments && !rr_history_fits) {
@@ -7565,12 +7635,14 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 // If any prerequisite fails, record its original compute dispatch instead.
                 const int requested_main = settings.rt_debug_main_pipeline.load();
                 const bool use_main = requested_main != 0 && fast_probabilistic_trace &&
+                                      (!expanded_probabilistic || requested_main == 1) &&
                                       selected == lobe_trace && trace_writes.data() == writes.data() &&
                                       main_pipelines &&
                                       main_pipelines->Run(instance, cmdbuf, *path_pipeline_layout,
                                                           writes, trace_push, requested_main,
                                                           trace_width, height,
-                                                          path_filter[0]->size - lobe_bytes);
+                                                          path_filter[0]->size - lobe_bytes,
+                                                          expanded_probabilistic);
                 main_pipeline_used = use_main ? requested_main : 0;
                 if (use_main) {
                     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
@@ -8282,7 +8354,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #ifndef BB_PT_PUBLIC
             const int requested = settings.rt_debug_reflection_pipeline.load();
             const bool can_trace = requested != 0 && reflection_pipelines && lobe_trace &&
-                                   cell_trace == lobe_reflect && !probing && !hang_probe;
+                                   cell_trace == lobe_reflect && !probing && !hang_probe &&
+                                   !expanded_probabilistic;
             const auto* raygen = can_trace
                                      ? reflection_pipelines->Get(instance, requested, pixel_width, height)
                                      : nullptr;

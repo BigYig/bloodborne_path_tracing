@@ -2134,6 +2134,11 @@ private:
     int reflection_pipeline_used = 0;
     SamplingPass rr_lobe_fast_trace;
     bool rr_lobe_fast_active = false;
+    SamplingPass expanded_trace, expanded_fast_trace, expanded_probe_trace;
+    SamplingPass expanded_reflect, expanded_composite;
+    // Keep the frame request separate from the last submitted mode for history resets.
+    bool rr_expanded_recorded = false;
+    bool rr_expanded_active = false;
 #endif
     bool rr_lobe_active = false;
     BbSettings::LightSampling sampling_used{};

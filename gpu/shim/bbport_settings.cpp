@@ -582,6 +582,7 @@ void Load() {
     v.rt_restir_sky_gain = 1.0f;
     v.rt_debug_combined_lamp_core = false;
     v.rt_debug_fast_probabilistic_trace = defaults.rt_debug_fast_probabilistic_trace.load();
+    v.rt_debug_expanded_probabilistic = defaults.rt_debug_expanded_probabilistic.load();
     v.rt_debug_main_pipeline = defaults.rt_debug_main_pipeline.load();
     v.rt_active_main_pipeline = defaults.rt_active_main_pipeline.load();
     v.rt_debug_reflection_pipeline = defaults.rt_debug_reflection_pipeline.load();

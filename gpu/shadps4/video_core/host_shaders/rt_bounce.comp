@@ -336,7 +336,7 @@ layout(push_constant) uniform Push {
     int spacing;    // BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter rough reflections.
     int no_history; // TEMPORAL and REFLECT_FINAL: 1 = start over, 4 = object motion valid.
                     // SKY: 1 = a new map. Adaptive and ReSTIR GI: 1 = ignore previous samples.
-    float metal;    // REFLECT_FINAL: metal reflectivity. RESTIR_GI: first-bounce skylight gain.
+    float metal;    // TRACE and REFLECT_FINAL: metal reflectivity. RESTIR_GI: first-bounce skylight gain.
     float glass_reflect; // REFLECT, REFLECT_FINAL: scales the reflection on see-through glass
     float glass_clear;   // REFLECT, REFLECT_FINAL: the light behind the glass let through
     float mirror_f0;     // REFLECT, REFLECT_FINAL: mirrors' reflectance (Mirror reflectance)
@@ -608,8 +608,16 @@ uint CellIndex(ivec2 cell) {
 #ifdef RR_LOBE
 // Binding 75 in TRACE and 72 in REFLECT and REFLECT_FINAL alias the same RR
 // scratch. The cell distances come first, followed by three words per pixel.
-// The first word is negative for the normal cell path, zero for an empty
-// reflection sample or positive for a ray. The other two hold RGB and hit distance.
+// The first word is -1 for the cell path, zero for no reflection or positive for
+// a soft ray. Only a positive choice has RGB and hit distance in the next two words.
+#ifdef RR_EXPANDED_LOBE
+// Reserve values below -1 for a wet ray traced in the final pass. It never
+// needs a reflection cell and has no packed hit for neighbouring pixels to read.
+const float CellChoice = -1.0;
+float WetSampleWeight(float choice) {
+    return max(CellChoice - choice, 0.0);
+}
+#endif
 uint LobeOffset(ivec2 pixel) {
     return uint(half_size.x) * uint(half_size.y) +
            3u * (uint(pixel.y) * uint(size.x) + uint(pixel.x));
@@ -3812,6 +3820,16 @@ float PixelLeafFactor(vec3 camera, vec3 world, float distance, bool leaves, bool
         const uint e = EntryOf(custom, geometry);
         const uint thin = MarkFoliage | MarkGlass | MarkMirror | MarkWindow | MarkWater | MarkCloth;
         lobe_opaque = e < SurfaceEntries && (EntryMarks(e) & thin) == 0u && !OpaqueFoliageEntry(e);
+#ifdef RR_EXPANDED_LOBE
+        // Keep the cell path for explicit overrides, including with leaf lighting off.
+        if (NotMetalMarks() && NotMetalEntry(e)) {
+            lobe_opaque = false;
+        }
+    } else if (custom == SurfaceDynamic && candidates <= MaxCandidates &&
+               rayQueryGetIntersectionTEXT(query, true) != confirmed_min) {
+        // Only opaque metal parts of moving meshes qualify below. Cutouts keep their cells.
+        lobe_opaque = true;
+#endif
     }
 #endif
     if (!leaves) {
@@ -3894,10 +3912,16 @@ layout(binding = 79) uniform texture2D camera_class_tex; // sun pass material cl
 #include "rt_specular_albedo.glsl"
 
 // Estimate the share of reflected light with the same roughness and viewing
-// angle as the RR guide. The wet pixel's own ray already covers part of it.
+// angle as the RR guide. Only the original sampler adds a separate wet ray.
+#ifdef RR_EXPANDED_LOBE
+float LobeReflectionChance(vec3 diffuse, vec3 f0, float alpha, float n_v, float strength) {
+    const vec3 spec = EnvBRDFApprox2(f0, alpha, n_v);
+    const float reflected = max(Luminance(spec), 0.0) * strength;
+#else
 float LobeReflectionChance(vec3 diffuse, vec3 f0, float gloss, float n_v, float wet) {
     const vec3 spec = EnvBRDFApprox2(f0, GgxAlpha(gloss), n_v);
     const float reflected = max(Luminance(spec), 0.0) * (1.0 - wet);
+#endif
     const float matte = max(Luminance(diffuse), 0.0);
     if (reflected <= 1e-6) {
         return 0.0;
@@ -3952,6 +3976,18 @@ vec2 LobeWeights(float p, float draw, bool halfRate) {
     }
     return vec2(1.0 / (1.0 - p), 0.0);
 }
+
+#ifdef RR_EXPANDED_LOBE
+// Split the reflection interval by the existing puddle blend. Its probability
+// already includes that blend, so both reflection types carry the same weight.
+vec2 ExpandedLobeWeights(float p, float draw, bool halfRate, float wet) {
+    vec2 weights = LobeWeights(p, draw, halfRate);
+    if (draw < p * wet) {
+        weights.y = CellChoice - weights.y;
+    }
+    return weights;
+}
+#endif
 #endif
 
 uint CameraLightRow(ivec2 pixel, out uint material) {
@@ -5216,6 +5252,29 @@ void main() {
 #ifdef RR_LOBE
     // The choice depends only on this pixel's material, view and sample sequence.
     // Never promote a neighbouring pixel to represent a different surface.
+#ifdef RR_EXPANDED_LOBE
+    vec2 lobe_weights = vec2(1.0, CellChoice);
+    // Match the reflection passes' gloss calculation. Wetness uses the original
+    // ground gloss so sharpening a metal highlight cannot create a puddle.
+    const float base_gloss = texelFetch(path_gloss_tex, pixel, 0).x;
+    const float metallic = Metalness(spec_f0, raw_normal);
+    const float gloss = SharpGloss(base_gloss, sharp_metal * metallic);
+    if (lobe_opaque && (!animated || metallic > 0.0) && leaf_factor == 0.0 && !leaf_cloth &&
+        gloss >= gi.z) {
+        lobe_weights.y = 0.0;
+        if (!skip_bounce) {
+            const float wet = (flags & FlagWet) != 0u
+                                  ? WetAmountAt(base_gloss, surface_n, wet_gloss) : 0.0;
+            const float alpha = GgxAlpha(gloss) *
+                                mix(1.0, WetRoughness(base_gloss, surface_n, wet_gloss), wet);
+            const float p = LobeReflectionChance(texelFetch(albedo_tex, pixel, 0).rgb, spec_f0,
+                                                 alpha, dot(surface_n, spec_view),
+                                                 mix(1.0, metal, metallic));
+            lobe_weights = ExpandedLobeWeights(
+                p, LobeDraw(uvec2(pixel), frame, half_bounce), half_bounce, wet);
+        }
+    }
+#else
     vec2 lobe_weights = vec2(1.0, -1.0);
     if (lobe_opaque && !animated && leaf_factor == 0.0 && !leaf_cloth && spec_gloss >= gi.z &&
         spec_gloss < WATER_MIN_GLOSS &&
@@ -5229,12 +5288,17 @@ void main() {
             lobe_weights = LobeWeights(p, LobeDraw(uvec2(pixel), frame, half_bounce), half_bounce);
         }
     }
+#endif
 #ifdef PATH_RAYGEN
     lobe_choices[LobeOffset(pixel)] = floatBitsToUint(lobe_weights.y);
 #else
     lobe_choices[LobeOffset(pixel)] = lobe_weights.y;
 #endif
+#ifdef RR_EXPANDED_LOBE
+    const bool traded = lobe_weights.x == 0.0;
+#else
     const bool traded = lobe_weights.y > 0.0;
+#endif
 #endif
     const bool leaf = leaf_factor > 0.0 && !LeafCovered(world, ng, offset);
 #if (defined(NRD_GUIDES) || defined(RR_ADAPTIVE)) && !defined(PATH_CLOSE)
@@ -6590,7 +6654,11 @@ bool NeedsReflectionCell(ivec2 top) {
     for (int y = 0; y < 2; ++y) {
         for (int x = 0; x < 2; ++x) {
             const ivec2 p = top + ivec2(x, y);
+#ifdef RR_EXPANDED_LOBE
+            if (all(lessThan(p, ivec2(size))) && reflect_hit[LobeOffset(p)] == CellChoice) {
+#else
             if (all(lessThan(p, ivec2(size))) && reflect_hit[LobeOffset(p)] < 0.0) {
+#endif
                 return true;
             }
         }
@@ -6804,7 +6872,11 @@ void main() {
 #ifdef RR_LOBE
     const bool probed = scene_jitter.z >= 0.0 && (pixel_pass
         ? pixel == ivec2(scene_jitter.zw) : cell == ivec2(scene_jitter.zw) / 2 &&
+#ifdef RR_EXPANDED_LOBE
+          reflect_hit[LobeOffset(ivec2(scene_jitter.zw))] == CellChoice);
+#else
           reflect_hit[LobeOffset(ivec2(scene_jitter.zw))] < 0.0);
+#endif
 #else
     const bool probed = scene_jitter.z >= 0.0 && cell == ivec2(scene_jitter.zw) / 2;
 #endif
@@ -8295,7 +8367,12 @@ void main() {
 #ifdef RR_LOBE
         const uint sample_at = LobeOffset(pixel);
         const float choice = reflect_hit[sample_at];
+#ifdef RR_EXPANDED_LOBE
+        const bool sampled_pixel = choice != CellChoice && !glass && !mirror && !window && !water;
+        const float wet_weight = sampled_pixel ? WetSampleWeight(choice) : 0.0;
+#else
         const bool sampled_pixel = choice >= 0.0 && !glass && !mirror && !window && !water;
+#endif
         const vec3 lobe_normal = normalize(surface_normal);
         const bool stabilize_pixel = spacing != 0 && sampled_pixel && metalness == 0.0 &&
                                      gloss < WaterMinGloss &&
@@ -8313,6 +8390,11 @@ void main() {
                 parallax_sum = SpecParallax(bt.y, distance);
                 weight = 1.0;
                 on_surface = 1u;
+#ifdef RR_EXPANDED_LOBE
+            } else if (wet_weight > 0.0) {
+                // This hit is produced below, including its distance for RR.
+                on_surface = 1u;
+#endif
             } else {
                 nearest_parallax = LobeGuide(pixel, distance, surface_normal);
             }
@@ -8380,7 +8462,11 @@ void main() {
             CountPixels(8u, true);
             first_ray = SharpReflectionRay(world, normal, camera);
             first_ray.mode |= probe_mode;
+#ifdef RR_EXPANDED_LOBE
+        } else if (sampled_pixel ? wet_weight > 0.0 : wet > 0.0) {
+#else
         } else if (wet > 0.0) {
+#endif
             // Wet ground: its own GGX-sampled ray with lit hits, blended over the cells by
             // how far into the puddle's gloss band the pixel sits (WetAmount: the rim fades).
             CountPixels(7u, true);
@@ -8429,7 +8515,16 @@ void main() {
         if (sharp_ray) {
             light = first_hit.light;
             parallax = SpecParallax(first_hit.shown_t, distance);
+#ifdef RR_EXPANDED_LOBE
+        } else if (wet_weight > 0.0) {
+            // Scale only radiance, never the distance that drives RR reprojection.
+            light = first_hit.light * wet_weight;
+            parallax = SpecParallax(first_hit.shown_t, distance);
+            weight = 1.0;
+        } else if (!sampled_pixel && wet > 0.0) {
+#else
         } else if (wet > 0.0) {
+#endif
             light = mix(light, first_hit.light, wet);
             parallax = mix(parallax, SpecParallax(first_hit.shown_t, distance), wet);
         }

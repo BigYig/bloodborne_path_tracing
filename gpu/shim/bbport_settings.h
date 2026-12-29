@@ -929,6 +929,8 @@ struct Values {
 #ifndef BB_PT_PUBLIC
     // Use the specialized half-rate Probabilistic trace to enable the ray generation path.
     std::atomic<bool> rt_debug_fast_probabilistic_trace{true};
+    // Let more opaque materials share the same bounce sample.
+    std::atomic<bool> rt_debug_expanded_probabilistic{true};
     // Compare main trace backends for the current session and show the one in use.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_main_pipeline{1};
