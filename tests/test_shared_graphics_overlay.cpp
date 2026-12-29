@@ -148,7 +148,8 @@ int main() {
     constexpr const char* fast_probabilistic_trace = "Fast Probabilistic trace";
     constexpr const char* expanded_probabilistic = "Probabilistic metals and wet ground";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
-    constexpr const char* main_pipeline = "Main tracing pipeline";
+    constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
+    constexpr const char* full_rate_raygen = "Full-rate ray generation";
 #ifndef BB_PT_PUBLIC
     constexpr const char* experimental_sampling = "Experimental light sampling";
 #endif
@@ -485,6 +486,7 @@ int main() {
 #ifdef BB_PT_PUBLIC
     assert(text.find(fast_probabilistic_trace) == std::string::npos);
     assert(text.find(expanded_probabilistic) == std::string::npos);
+    assert(text.find(full_rate_raygen) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
     assert(text.find(main_pipeline) == std::string::npos);
     assert(text.find("World Editor") == std::string::npos);
@@ -637,6 +639,34 @@ int main() {
 
     const bool saved_reflect = s.rt_reflect;
     s.rt_reflect = true;
+    assert(Frame().find(full_rate_raygen) != std::string::npos);
+    assert(s.rt_debug_full_rate_raygen);
+    activate(full_rate_raygen);
+    assert(s.rt_debug_full_rate_raygen);
+    s.rt_half_bounce = false;
+    activate(full_rate_raygen);
+    assert(!s.rt_debug_full_rate_raygen && !s.rt_debug_fast_probabilistic_trace);
+    assert(s.rt_debug_main_pipeline == 0);
+    assert(Frame().find("Main pipeline in use: Compute") != std::string::npos);
+    s.rt_active_main_pipeline = 1;
+    assert(Frame().find("Main pipeline in use: Ray generation") != std::string::npos);
+    s.rt_active_main_pipeline = 0;
+    s.rt_reflect = false;
+    activate(full_rate_raygen);
+    assert(!s.rt_debug_full_rate_raygen);
+    s.rt_reflect = true;
+    s.rt_path_denoiser = 0;
+    activate(full_rate_raygen);
+    assert(!s.rt_debug_full_rate_raygen);
+    s.rt_path_denoiser = 1;
+    s.rt_light_sampling = LightSampling::Standard;
+    activate(full_rate_raygen);
+    assert(!s.rt_debug_full_rate_raygen);
+    s.rt_light_sampling = LightSampling::Probabilistic;
+    activate(full_rate_raygen);
+    assert(s.rt_debug_full_rate_raygen);
+    s.rt_half_bounce = true;
+
     assert(s.rt_debug_reflection_pipeline == 0);
     assert(Frame().find(reflection_pipeline) != std::string::npos);
     assert(s.rt_debug_expanded_probabilistic);

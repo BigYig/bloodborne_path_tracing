@@ -3946,7 +3946,12 @@ ivec2 PathHalfPixel(uvec2 launch) {
 
 // Each 8 by 4 launch group stores eight words after the reflection scratch.
 uint PrimaryLampMaskOffset(uvec2 launch) {
+#ifdef PATH_FULL_RATE
+    // The full-rate launch uses scanline pixels, including a partial group at the right edge.
+    const uint groups_x = (uint(size.x) + 7u) / 8u;
+#else
     const uint groups_x = 2u * ((uint(size.x) + 15u) / 16u);
+#endif
     const uint group_index = (launch.y / 4u) * groups_x + launch.x / 8u;
     return uint(half_size.x) * uint(half_size.y) +
            3u * uint(size.x) * uint(size.y) + 8u * group_index;
@@ -4999,7 +5004,11 @@ bool QuerySharc(vec3 p, vec3 n, float segment, out vec3 light) {
 // One 32-invocation subgroup per workgroup builds a lamp list for both lighting sides.
 void main() {
     const uvec2 launch = DispatchInvocationID.xy;
+#ifdef PATH_FULL_RATE
+    const ivec2 pixel = ivec2(launch);
+#else
     const ivec2 pixel = PathHalfPixel(launch);
+#endif
     if (any(greaterThanEqual(pixel, ivec2(size)))) {
         return;
     }
@@ -5086,8 +5095,13 @@ void main() {
 #else
     SpanBegin();
 #ifdef PATH_RAYGEN
+#ifdef PATH_FULL_RATE
+    const ivec2 pixel = ivec2(DispatchInvocationID.xy);
+    const bool half_bounce = false;
+#else
     const ivec2 pixel = PathHalfPixel(DispatchInvocationID.xy);
     const bool half_bounce = true;
+#endif
 #else
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     const bool half_bounce = RR_TRACE_VALUE((flags & FlagHalfBounce) != 0u, true);

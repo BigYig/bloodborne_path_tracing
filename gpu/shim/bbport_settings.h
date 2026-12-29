@@ -931,7 +931,9 @@ struct Values {
     std::atomic<bool> rt_debug_fast_probabilistic_trace{true};
     // Let more opaque materials share the same bounce sample.
     std::atomic<bool> rt_debug_expanded_probabilistic{true};
-    // Compare main trace backends for the current session and show the one in use.
+    // Compare plain ray generation with compute at full bounce rate for this session.
+    std::atomic<bool> rt_debug_full_rate_raygen{true};
+    // Compare half-rate main trace backends for this session and show the active backend.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_main_pipeline{1};
     std::atomic<int> rt_active_main_pipeline{0};

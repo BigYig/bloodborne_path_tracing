@@ -356,6 +356,13 @@ if (BB_PT_BUILD STREQUAL "dev")
         TRACE=1 PATH=1 SKY_ESCAPE_PROBE=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_raygen_expanded_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 RR_EXPANDED_LOBE=1)
+    # Full-rate ray generation uses the general trace and a lamp mask for its pixel layout.
+    add_host_shader(rt_bounce.comp rt_bounce_path_lamp_mask_full_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_LAMP_MASK=1 PATH_FULL_RATE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_raygen_full_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_path_raygen_full_expanded_comp
+        TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_expanded_comp REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_expanded_comp
         REFLECT_FINAL=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)

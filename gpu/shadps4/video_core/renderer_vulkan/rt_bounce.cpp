@@ -71,6 +71,9 @@
 #include "video_core/host_shaders/rt_bounce_path_lobe_fast_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_raygen_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_lamp_mask_full_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_raygen_full_comp.h"
+#include "video_core/host_shaders/rt_bounce_path_raygen_full_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_lobe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_final_lobe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
@@ -996,11 +999,11 @@ struct RtBounce::RaygenPipelines {
     }
 };
 
-// Share the reach tests across the original checkerboard pixels. Keep subgroup
-// operations in compute so the ray shader never depends on lane membership.
+// Share the reach tests across each group of launch pixels. Keep subgroup operations
+// in compute so the ray shader never depends on lane membership.
 struct RtBounce::MainPipelines : RaygenPipelines {
-    SamplingPass mask, publish;
-    Pass expanded_raygen;
+    SamplingPass mask, full_mask, publish;
+    Pass expanded_raygen, full_raygen, full_expanded_raygen;
     std::unique_ptr<RtBuffer> counters;
 
     const Pass* GetExpanded(const Instance& instance, u32 width, u32 height) {
@@ -1017,21 +1020,39 @@ struct RtBounce::MainPipelines : RaygenPipelines {
         return expanded_raygen.pipeline ? &expanded_raygen : nullptr;
     }
 
+    const Pass* GetFull(const Instance& instance, u32 width, u32 height, bool expanded) {
+        if (u64(width) * height > limits.maxRayDispatchInvocationCount) {
+            return nullptr;
+        }
+        auto& pass = expanded ? full_expanded_raygen : full_raygen;
+        if (!pass.pipeline && !pass.failed) {
+            const auto code = expanded ? std::span<const u32>{RT_BOUNCE_PATH_RAYGEN_FULL_EXPANDED_COMP}
+                                       : std::span<const u32>{RT_BOUNCE_PATH_RAYGEN_FULL_COMP};
+            pass.failed = !Build(instance, pass, code);
+            if (pass.failed) {
+                std::printf("RT ray generation: full-rate pipeline unavailable, using compute\n");
+            }
+        }
+        return pass.pipeline ? &pass : nullptr;
+    }
+
     template <size_t N>
     bool Run(const Instance& instance, vk::CommandBuffer cmd, vk::PipelineLayout compute,
              const std::array<vk::WriteDescriptorSet, N>& writes, const PassPush& push,
-             int mode, u32 padded_width, u32 height, vk::DeviceSize spare, bool expanded) {
-        const u32 groups_x = padded_width / 8, groups_y = (height + 3) / 4;
+             int mode, u32 width, u32 height, vk::DeviceSize spare, bool expanded, bool full_rate) {
+        const u32 groups_x = (width + 7) / 8, groups_y = (height + 3) / 4;
         if (spare < vk::DeviceSize(groups_x) * groups_y * 8 * sizeof(u32)) {
             return false;
         }
-        const auto* pass = expanded ? GetExpanded(instance, padded_width, height)
-                                    : Get(instance, mode, padded_width, height);
+        const auto* pass = full_rate ? GetFull(instance, width, height, expanded)
+                         : expanded ? GetExpanded(instance, width, height)
+                                    : Get(instance, mode, width, height);
         if (!pass) {
             return false;
         }
         const auto device = instance.GetDevice();
-        const auto prepare = mask.Get(device, compute, RT_BOUNCE_PATH_LAMP_MASK_COMP);
+        const auto prepare = full_rate ? full_mask.Get(device, compute, RT_BOUNCE_PATH_LAMP_MASK_FULL_COMP)
+                                       : mask.Get(device, compute, RT_BOUNCE_PATH_LAMP_MASK_COMP);
         const auto report = publish.Get(device, compute, RT_PATH_STATS_COMP);
         if (!prepare || !report) {
             return false;
@@ -1068,7 +1089,7 @@ struct RtBounce::MainPipelines : RaygenPipelines {
         }
         {
             const RtProfileScope scope{"RT path: ray generation"};
-            Trace(cmd, *pass, descriptors, push, padded_width, height, true);
+            Trace(cmd, *pass, descriptors, push, width, height, true);
         }
         {
             const RtProfileScope scope{"RT path: publish counters"};
@@ -6810,6 +6831,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #ifndef BB_PT_PUBLIC
     bool fast_probabilistic_trace = false;
     bool expanded_probabilistic = false;
+    constexpr u32 diagnostic_tests = PathTestNoDirect | PathTestNoBounce | PathTestNoLeafBack |
+                                     PathTestNoMoonRay | PathTestRejectSelfFloor;
 #endif
     // The probabilistic raw path can reuse filter scratch if it fits one distance per
     // reflection cell and three floats per scene pixel.
@@ -6826,9 +6849,6 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         // proposals and the composite always reads the matching hit distances.
 #ifndef BB_PT_PUBLIC
         // Keep diagnostic traces on the general shader so their flags still take effect.
-        constexpr u32 diagnostic_tests = PathTestNoDirect | PathTestNoBounce |
-                                         PathTestNoLeafBack | PathTestNoMoonRay |
-                                         PathTestRejectSelfFloor;
         const bool fast = !probing && settings.rt_debug_fast_probabilistic_trace &&
                           (frame.test & diagnostic_tests) == 0 &&
                           (frame.flags & (FlagHalfBounce | FlagPathNoise | FlagLeafChain)) ==
@@ -7631,18 +7651,21 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #endif
                 const u32 trace_width = half_layout ? (width + 15) / 16 * 16 : width;
 #ifndef BB_PT_PUBLIC
-                // Only the fast half-rate RR pass owns the free tail of the lobe buffer.
-                // If any prerequisite fails, record its original compute dispatch instead.
-                const int requested_main = settings.rt_debug_main_pipeline.load();
-                const bool use_main = requested_main != 0 && fast_probabilistic_trace &&
-                                      (!expanded_probabilistic || requested_main == 1) &&
+                // The full-rate experiment is independent of the fast half-rate selector.
+                // The selected lobe trace owns the scratch tail, with compute as its fallback.
+                const bool full_main = !half_layout && !probe_pass &&
+                                       (frame.test & diagnostic_tests) == 0 &&
+                                       settings.rt_debug_full_rate_raygen.load();
+                const int requested_main = full_main ? 1 : settings.rt_debug_main_pipeline.load();
+                const bool half_main = requested_main != 0 && fast_probabilistic_trace &&
+                                       (!expanded_probabilistic || requested_main == 1);
+                const bool use_main = (full_main || half_main) && main_pipelines &&
                                       selected == lobe_trace && trace_writes.data() == writes.data() &&
-                                      main_pipelines &&
                                       main_pipelines->Run(instance, cmdbuf, *path_pipeline_layout,
                                                           writes, trace_push, requested_main,
                                                           trace_width, height,
                                                           path_filter[0]->size - lobe_bytes,
-                                                          expanded_probabilistic);
+                                                          expanded_probabilistic, full_main);
                 main_pipeline_used = use_main ? requested_main : 0;
                 if (use_main) {
                     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
