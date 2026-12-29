@@ -1288,6 +1288,33 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
          "sampling and RT reflections. Changes apply for this session.");
     ImGui::EndDisabled();
 
+    const bool expanded_available = probabilistic_reflections && expanded_probabilistic;
+    const bool later_bounces_available = expanded_available && s.rt_bounce_count > 1;
+    auto sampling_experiment = [](const char* label, std::atomic<bool>& setting,
+                                  bool available, const char* hint) {
+        ImGui::BeginDisabled(!available);
+        bool enabled = setting;
+        if (ImGui::Checkbox(label, &enabled)) {
+            setting = enabled;
+        }
+        Hint(hint);
+        ImGui::EndDisabled();
+    };
+    sampling_experiment("Probabilistic later bounces", s.rt_debug_later_lobes,
+                        later_bounces_available,
+                        "Chooses diffuse or glossy light at suitable matched opaque hits on "
+                        "later bounces. May change appearance. Requires expanded sampling and "
+                        "at least two light bounces. Applies for this session.");
+    sampling_experiment("End weak paths early", s.rt_debug_bounce_roulette,
+                        later_bounces_available,
+                        "Keeps direct light and weights the paths that continue. May add noise. "
+                        "Requires expanded sampling and at least two light bounces. "
+                        "Applies for this session.");
+    sampling_experiment("Reuse mixed-cell reflection rays", s.rt_debug_share_cell_ray,
+                        expanded_available,
+                        "Reuses one soft reflection sample in a mixed cell only with that cell's "
+                        "top-left pixel. Requires expanded sampling. Applies for this session.");
+
     const bool full_rate_available = probabilistic_reflections && !s.rt_half_bounce;
     ImGui::BeginDisabled(!full_rate_available);
     bool full_rate_raygen = s.rt_debug_full_rate_raygen;
@@ -1299,7 +1326,6 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
          "Probes and unsupported devices use Compute. Applies for this session.");
     ImGui::EndDisabled();
 
-    const bool expanded_available = probabilistic_reflections && expanded_probabilistic;
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
                                    bool enabled, bool show_status, std::atomic<int>& requested_mode,
                                    const std::atomic<int>& active_mode) {

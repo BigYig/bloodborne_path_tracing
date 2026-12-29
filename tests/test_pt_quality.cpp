@@ -107,6 +107,9 @@ int main() {
     v.rt_debug_fast_probabilistic_trace = false;
     Expect(v.rt_debug_expanded_probabilistic, "expanded Probabilistic sampling defaults on");
     v.rt_debug_expanded_probabilistic = false;
+    Expect(!v.rt_debug_later_lobes && !v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
+           "later-bounce and reflection reuse experiments default off");
+    v.rt_debug_later_lobes = v.rt_debug_bounce_roulette = v.rt_debug_share_cell_ray = true;
     Expect(v.rt_debug_full_rate_raygen, "full-rate ray generation defaults on");
     v.rt_debug_full_rate_raygen = false;
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
@@ -159,6 +162,8 @@ int main() {
     Expect(v.rt_debug_combined_lamp_core, "quality preserves the combined lamp shadow comparison");
     Expect(!v.rt_debug_fast_probabilistic_trace, "quality preserves the trace comparison");
     Expect(!v.rt_debug_expanded_probabilistic, "quality preserves the expanded sampling override");
+    Expect(v.rt_debug_later_lobes && v.rt_debug_bounce_roulette && v.rt_debug_share_cell_ray,
+           "quality preserves later-bounce and reflection reuse experiments");
     Expect(!v.rt_debug_full_rate_raygen, "quality preserves the full-rate comparison");
     Expect(v.rt_debug_main_pipeline == 2, "quality preserves the main pipeline comparison");
     Expect(v.rt_debug_reflection_pipeline == 2, "quality preserves the reflection comparison");
@@ -173,6 +178,9 @@ int main() {
                "fast Probabilistic trace is session-only");
         Expect(ini.find("expanded_probabilistic") == std::string::npos,
                "expanded Probabilistic sampling is session-only");
+        for (const char* key : {"later_lobes", "bounce_roulette", "share_cell_ray"}) {
+            Expect(ini.find(key) == std::string::npos, "sampling experiments are session-only");
+        }
         Expect(ini.find("full_rate_raygen") == std::string::npos,
                "full-rate ray generation is session-only");
         Expect(ini.find("main_pipeline") == std::string::npos,
@@ -206,6 +214,8 @@ int main() {
     Expect(!v.rt_debug_combined_lamp_core, "a new session disables combined lamp shadow checks");
     Expect(v.rt_debug_fast_probabilistic_trace, "a new session enables the fast trace");
     Expect(v.rt_debug_expanded_probabilistic, "a new session enables expanded sampling");
+    Expect(!v.rt_debug_later_lobes && !v.rt_debug_bounce_roulette && !v.rt_debug_share_cell_ray,
+           "a new session disables later-bounce and reflection reuse experiments");
     Expect(v.rt_debug_full_rate_raygen, "a new session enables full-rate ray generation");
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "a new session requests ray generation and clears active pipeline status");

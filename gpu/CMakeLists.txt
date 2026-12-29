@@ -363,6 +363,23 @@ if (BB_PT_BUILD STREQUAL "dev")
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1)
     add_host_shader(rt_bounce.comp rt_bounce_path_raygen_full_expanded_comp
         TRACE=1 PATH=1 NO_PROBES=1 RR_LOBE=1 PATH_RAYGEN=1 PATH_FULL_RATE=1 RR_EXPANDED_LOBE=1)
+    # Keep the default code and the weak-path comparison free of later material lookups.
+    foreach(mode IN ITEMS roulette later)
+        set(continuation TRACE=1 PATH=1 RR_ROULETTE=1)
+        if(mode STREQUAL "later")
+            list(APPEND continuation RR_LATER_LOBES=1)
+        endif()
+        add_host_shader(rt_bounce.comp rt_bounce_${mode}_close_comp ${continuation} PATH_CLOSE=1)
+        list(APPEND continuation NO_PROBES=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
+        add_host_shader(rt_bounce.comp rt_bounce_${mode}_trace_comp ${continuation})
+        add_host_shader(rt_bounce.comp rt_bounce_${mode}_fast_comp ${continuation} RR_LOBE_FAST_TRACE=1)
+        add_host_shader(rt_bounce.comp rt_bounce_${mode}_raygen_comp
+            ${continuation} RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1)
+        add_host_shader(rt_bounce.comp rt_bounce_${mode}_full_raygen_comp
+            ${continuation} PATH_RAYGEN=1 PATH_FULL_RATE=1)
+    endforeach()
+    add_host_shader(rt_bounce.comp rt_bounce_reflect_share_comp
+        REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1 RR_SHARE_CELL_RAY=1)
     add_host_shader(rt_bounce.comp rt_bounce_reflect_lobe_expanded_comp REFLECT=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)
     add_host_shader(rt_bounce.comp rt_bounce_reflect_final_lobe_expanded_comp
         REFLECT_FINAL=1 RR_LOBE=1 RR_EXPANDED_LOBE=1)

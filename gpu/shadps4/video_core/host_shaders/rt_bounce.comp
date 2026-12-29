@@ -332,6 +332,7 @@ layout(push_constant) uniform Push {
 layout(push_constant) uniform Push {
     ivec2 step;     // BLUR: (1, 0) horizontal, (0, 1) vertical
                     // CACHE_UPDATE: step.x is the number of bounce rays per entry
+                    // RR_ROULETTE: step.x enables early termination of weak paths
                     // FOG_INTEGRATE: step.x 0 = combined, 1 = filter, 2 = integrate
     int spacing;    // BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter rough reflections.
     int no_history; // TEMPORAL and REFLECT_FINAL: 1 = start over, 4 = object motion valid.
@@ -4024,7 +4025,8 @@ layout(binding = 38, std430) writeonly buffer RawSpec {
 // dispatch (x workgroups, y and z of 1), the paths that asked for a place and the capacity (a
 // path past it goes on in place). Per path four uvec4: the hit and the pixel; the hit's normal
 // and the path's seed; the path's throughput and the hit's entry; the scale of the pixel's
-// indirect light and the hit's distance.
+// indirect light and the hit's distance. The later-lobe variant also stores the incoming
+// direction in the spare third word of the last vector.
 // close_check (BB_RT_CLOSE_QUEUE=2): a listed path also goes on in place, and PATH_CLOSE
 // counts the pixels where its own result differs instead of writing it.
 layout(binding = 74, std430) buffer CloseQueue {
@@ -5042,6 +5044,23 @@ uint MainLaunchHint() {
     return LobeDraw(uvec2(p), frame, true) < chance ? 2u : 1u;
 }
 #endif
+#ifdef RR_LATER_LOBES
+#ifdef PATH_CLOSE
+#include "rt_specular_albedo.glsl"
+#endif
+vec3 SampleGgxVndf(vec3 n, vec3 v, float alpha, vec2 u);
+#include "rt_later_bounce.glsl"
+
+// The G-buffer cannot identify an off-screen material or the back of a thin surface.
+bool LaterOpaqueHit() {
+    const uint special = MarkFoliage | MarkGlass | MarkMirror | MarkWindow | MarkWater | MarkCloth;
+    return hit_entry < SurfaceEntries && (EntryMarks(hit_entry) & special) == 0u &&
+           ((flags & FlagTextures) == 0u ||
+            (surface_table[1u + 2u * hit_entry].w & SurfaceAlphaCoords) == 0u) &&
+           !OpaqueFoliageEntry(hit_entry) && !(NotMetalMarks() && NotMetalEntry(hit_entry));
+}
+#endif
+
 // TRACE PATH: one invocation per pixel. PATH_CLOSE: one per listed path (dispatched indirectly,
 // 64 a workgroup), which goes on from its close hit and adds its light to the pixel's.
 void main() {
@@ -5068,6 +5087,9 @@ void main() {
     const float front = -proj.w;     // in front of the camera: view z of this sign
     HangBegin(4u, listed);
     vec3 direction = vec3(0.0), from = vec3(0.0), from_normal = vec3(0.0);
+#ifdef RR_LATER_LOBES
+    direction = UnpackNormal(listed_scale.z);
+#endif
     vec3 throughput = uintBitsToFloat(listed_throughput.xyz);
     bool resume = true;
     const bool skip_bounce = false;
@@ -5535,7 +5557,15 @@ void main() {
     uint sky_segment = 0u, sky_hidden = ~0u, first_entry = ~0u;
     float first_t = 0.0, first_normal_y = 0.0;
 #endif
+#ifdef RR_ROULETTE
+    // Keep the normal faint-path cutoff independent of survival compensation.
+    float faint_limit = 0.01;
+#endif
     for (uint b = 0u; b < bounces; ++b) {
+#ifdef RR_LATER_LOBES
+        // A queued first hit already includes its albedo. Its incoming weight was one.
+        const vec3 before_hit = b == 0u ? vec3(1.0) : throughput;
+#endif
         Hang(14u, b);
         float t;
         vec3 hit_normal, hit, albedo = vec3(0.0);
@@ -5686,7 +5716,12 @@ void main() {
                         close_paths[4u * place + 2u] =
                             uvec4(floatBitsToUint(throughput), hit_entry);
                         close_paths[4u * place + 3u] =
+#ifdef RR_LATER_LOBES
+                            uvec4(floatBitsToUint(path_scale), floatBitsToUint(t),
+                                  PackNormal(direction), 0u);
+#else
                             uvec4(floatBitsToUint(path_scale), floatBitsToUint(t), 0u, 0u);
+#endif
                         if (close_check == 0u) {
                             end_kind = ProbeEndClose;
                             break;
@@ -5749,9 +5784,12 @@ void main() {
                 }
             }
         }
+#ifndef RR_ROULETTE
+        const float faint_limit = 0.01;
+#endif
         const bool close_last =
             kind == HitClose &&
-            (b + 1u == bounces || max(throughput.r, max(throughput.g, throughput.b)) < 0.01);
+            (b + 1u == bounces || max(throughput.r, max(throughput.g, throughput.b)) < faint_limit);
 #ifndef BB_SHARC_EARLY
         vec3 cached = vec3(0.0);
         bool in_cache = false;
@@ -5817,7 +5855,7 @@ void main() {
             break;
         }
         path += throughput * hit_direct;
-        const bool faint = max(throughput.r, max(throughput.g, throughput.b)) < 0.01;
+        const bool faint = max(throughput.r, max(throughput.g, throughput.b)) < faint_limit;
         if (kind == HitClose) {
             TimingCount(6u);
             end_kind = ProbeEndClose;
@@ -5841,9 +5879,39 @@ void main() {
                 break;
             }
         }
+#ifdef RR_LATER_LOBES
+        // Split only the continuing energy. Direct light and terminal hits are complete.
+        const vec2 u = vec2(Random(), Random());
+        vec3 outgoing;
+        if (kind != HitLeafOn && LaterOpaqueHit() &&
+            SampleLaterLobe(hit, gather_normal, direction, before_hit, u, throughput, outgoing)) {
+            if (!any(greaterThan(throughput, vec3(0.0)))) {
+                break;
+            }
+            direction = outgoing;
+        } else {
+            vec3 tb, bb;
+            Basis(gather_normal, tb, bb);
+            direction = CosineDirection(u, gather_normal, tb, bb);
+        }
+#endif
+#ifdef RR_ROULETTE
+        // Already accumulated light keeps its original weight. Only the remaining path
+        // carries the reciprocal chance of tracing it.
+        if (step.x != 0 && kind != HitLeafOn) {
+            const float keep = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 1.0);
+            if (Random() >= keep) {
+                break;
+            }
+            throughput /= keep;
+            faint_limit /= keep;
+        }
+#endif
+#ifndef RR_LATER_LOBES
         vec3 tb, bb;
         Basis(gather_normal, tb, bb);
         direction = CosineDirection(vec2(Random(), Random()), gather_normal, tb, bb);
+#endif
         from = hit + gather_normal * (0.01 + 0.001 * t);
         from_normal = gather_normal;
     }
@@ -6594,12 +6662,24 @@ layout(binding = 36, std430) buffer ReflectCounts {
 };
 #endif
 
+#if defined(RR_SHARE_CELL_RAY) && defined(RR_LOBE) && defined(RR_EXPANDED_LOBE) && !defined(REFLECTION_REORDER)
+#define RR_REFLECT_SHARE_CELL_RAY
+// Only a positive choice in [1, 8] can be shared. The pixel pass restores it
+// after the dispatch barrier, before the final pass reads it.
+const float SharedCellRayScale = 16.0;
+const uint NoSharedCellRay = ~0u;
+#endif
+
 // Adds a ray's light to the cell's sums: the firefly limit, the stats and its share of the hit
 // distance. `kind`: 97 sky, 98 picture, 99 cache, 100 direct. `glow` is the lamp glow along the
 // ray, already in `light`; `way` is the distance from the cell's surface to what the ray shows.
 void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, float t, float way,
                     bool sampled, bool probed, float distance, float sample_weight, inout vec3 sum,
-                    inout float hit_weight, inout float hit_parallax) {
+                    inout float hit_weight, inout float hit_parallax
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+                    , uint share_at
+#endif
+                    ) {
     const float luminance = Luminance(light);
     const bool glow_most = Luminance(glow) > 0.5 * luminance; // for the probe's bright rays
     if (luminance > gi.w) {
@@ -6640,6 +6720,15 @@ void ReflectRayDone(vec3 light, vec3 glow, uint kind, bool sky_from_picture, flo
     }
     // NaN guard per ray, so a bad ray cannot reach the cell's history.
     const vec3 ray_light = Finite(light, NanReflect);
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+    if (share_at != NoSharedCellRay) {
+        const float parallax = kind == 97u ? 0.0 : SpecParallax(way, distance);
+        const float hit = SpecHitOf(parallax, distance);
+        reflect_hit[share_at + 1u] = uintBitsToFloat(packHalf2x16(ray_light.rg));
+        reflect_hit[share_at + 2u] = uintBitsToFloat(packHalf2x16(vec2(ray_light.b, hit)));
+        reflect_hit[share_at] *= SharedCellRayScale;
+    }
+#endif
     sum += ray_light * sample_weight;
 #ifdef NRD_REFLECT
     nrd_moment += nrd_direction * (dot(ray_light, vec3(0.25, 0.5, 0.25)) * sample_weight);
@@ -6721,6 +6810,12 @@ void main() {
     if (pixel_pass && reflect_hit[index] <= 0.0) {
         return;
     }
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+    if (pixel_pass && reflect_hit[index] >= SharedCellRayScale) {
+        reflect_hit[index] *= 1.0 / SharedCellRayScale;
+        return;
+    }
+#endif
 #else
     const ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
     if (!InsideCells(cell)) {
@@ -6853,6 +6948,23 @@ void main() {
         ((flags & FlagWet) == 0u || WetAmountAt(base_gloss, normal, wet_gloss) == 0.0) &&
         ReflectPreciseOrigin(pixel, depth, view_pos, camera, world, distance, surface_normal,
                              precise_origin);
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+    // Both passes reconstruct the same origin at this pixel, including precise origins.
+    uint share_at = NoSharedCellRay;
+    bool first_deferred = false;
+    if (!pixel_pass && plain && !window && !not_metal &&
+        scene_jitter.z < 0.0 && (flags & FlagHangProbe) == 0u &&
+        ((flags & FlagWater) == 0u || game_gloss < WATER_MIN_GLOSS) &&
+        ((flags & FlagWet) == 0u || WetAmountAt(base_gloss, normal, wet_gloss) == 0.0)) {
+        const uint pixel_at = LobeOffset(pixel);
+        const float choice = reflect_hit[pixel_at];
+        if (choice >= 1.0 && choice <= 8.0 &&
+            (sharp_metal > 0.0 || !NotMetalMarks() ||
+             Metalness(specular_colour * specular_colour, surface_normal) == 0.0)) {
+            share_at = pixel_at;
+        }
+    }
+#endif
     const float n_v = dot(normal, v);
     if (n_v < 0.02) {
         normal = normalize(normal + v * (0.02 - n_v)); // normal maps can face away
@@ -7021,6 +7133,9 @@ void main() {
                 direct[directs++] = ReflectDirect(hit, hit_normal, albedo * throughput, glow, t,
                                                   travelled + t, sample_weight, sampled);
                 kind = 100u;
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+                first_deferred = first_deferred || i == 0u;
+#endif
             }
             break;
         }
@@ -7028,7 +7143,11 @@ void main() {
             continue;
         }
         ReflectRayDone(light * throughput + glow, glow, kind, sky_from_picture, t, travelled + t,
-                       sampled, probed, distance, sample_weight, sum, hit_weight, hit_parallax);
+                       sampled, probed, distance, sample_weight, sum, hit_weight, hit_parallax
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+                       , i == 0u ? share_at : NoSharedCellRay
+#endif
+                       );
     }
     for (uint k = 0u; k < directs; ++k) {
         const ReflectDirect d = direct[k];
@@ -7037,7 +7156,11 @@ void main() {
 #endif
         ReflectRayDone(d.weight * DirectLight(d.hit, d.normal) + d.glow, d.glow, 100u, false, d.t,
                        d.way, d.sampled, probed, distance, d.sample_weight, sum, hit_weight,
-                       hit_parallax);
+                       hit_parallax
+#ifdef RR_REFLECT_SHARE_CELL_RAY
+                       , first_deferred && k == 0u ? share_at : NoSharedCellRay
+#endif
+                       );
     }
     HangEnd();
 #ifdef RR_LOBE
@@ -7879,7 +8002,7 @@ vec2 PixelNoise(ivec2 pixel) {
 
 #endif // REFLECT_FINAL
 
-#if defined(REFLECT) || defined(REFLECT_FINAL)
+#if defined(REFLECT) || defined(REFLECT_FINAL) || defined(RR_LATER_LOBES)
 // A GGX microfacet normal around `n` sampled from the normals visible from `v` (toward the
 // camera; n.v > 0), roughness `alpha` (Heitz 2018, "Sampling the GGX Distribution of Visible
 // Normals"). Weight the reflected direction by G1(l), with Fresnel applied when shading.

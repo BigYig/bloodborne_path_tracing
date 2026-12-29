@@ -147,6 +147,9 @@ int main() {
     constexpr const char* light_sampling = "Light sampling";
     constexpr const char* fast_probabilistic_trace = "Fast Probabilistic trace";
     constexpr const char* expanded_probabilistic = "Probabilistic metals and wet ground";
+    constexpr const char* later_lobes = "Probabilistic later bounces";
+    constexpr const char* bounce_roulette = "End weak paths early";
+    constexpr const char* share_cell_ray = "Reuse mixed-cell reflection rays";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
@@ -720,6 +723,52 @@ int main() {
     s.rt_light_sampling = LightSampling::Standard;
     activate(expanded_probabilistic);
     assert(s.rt_debug_expanded_probabilistic);
+    const int saved_bounce_count = s.rt_bounce_count;
+    s.rt_bounce_count = 2;
+    auto check_experiments_disabled = [&] {
+        for (const char* label : {later_lobes, bounce_roulette, share_cell_ray}) {
+            assert(Frame().find(label) != std::string::npos);
+            activate(label);
+        }
+        assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+    };
+    check_experiments_disabled();
+    s.rt_light_sampling = LightSampling::Probabilistic;
+    s.rt_path_denoiser = 0;
+    check_experiments_disabled();
+    s.rt_path_denoiser = 1;
+    s.rt_reflect = false;
+    check_experiments_disabled();
+    s.rt_reflect = true;
+    activate(expanded_probabilistic);
+    check_experiments_disabled();
+    activate(expanded_probabilistic);
+
+    s.rt_bounce_count = 1;
+    activate(later_lobes);
+    activate(bounce_roulette);
+    assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette);
+    activate(share_cell_ray);
+    assert(s.rt_debug_share_cell_ray);
+    activate(share_cell_ray);
+    assert(!s.rt_debug_share_cell_ray);
+
+    s.rt_bounce_count = 2;
+    for (bool half_rate : {false, true}) {
+        s.rt_half_bounce = half_rate;
+        activate(later_lobes);
+        assert(s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+        activate(bounce_roulette);
+        assert(s.rt_debug_later_lobes && s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+        activate(share_cell_ray);
+        assert(s.rt_debug_later_lobes && s.rt_debug_bounce_roulette && s.rt_debug_share_cell_ray);
+        activate(later_lobes);
+        assert(!s.rt_debug_later_lobes && s.rt_debug_bounce_roulette && s.rt_debug_share_cell_ray);
+        activate(bounce_roulette);
+        activate(share_cell_ray);
+        assert(!s.rt_debug_later_lobes && !s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
+    }
+    s.rt_bounce_count = saved_bounce_count;
     s.rt_reflect = saved_reflect;
     s.rt_half_bounce = saved_half_bounce;
     s.rt_light_sampling = saved_sampling;

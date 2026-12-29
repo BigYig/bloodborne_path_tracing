@@ -2135,7 +2135,16 @@ private:
     SamplingPass rr_lobe_fast_trace;
     bool rr_lobe_fast_active = false;
     SamplingPass expanded_trace, expanded_fast_trace, expanded_probe_trace;
-    SamplingPass expanded_reflect, expanded_composite;
+    SamplingPass expanded_reflect, expanded_composite, shared_cell_reflect;
+    struct ContinuationPasses {
+        SamplingPass trace, fast, close;
+    };
+    ContinuationPasses roulette_passes, later_passes;
+    struct SamplingExperiments {
+        bool later_lobes{}, roulette{}, share_cell_ray{};
+        bool operator==(const SamplingExperiments&) const = default;
+    };
+    SamplingExperiments experiments_recorded{}, experiments_active{};
     // Keep the frame request separate from the last submitted mode for history resets.
     bool rr_expanded_recorded = false;
     bool rr_expanded_active = false;

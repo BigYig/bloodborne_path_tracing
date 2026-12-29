@@ -74,6 +74,17 @@
 #include "video_core/host_shaders/rt_bounce_path_lamp_mask_full_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_raygen_full_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_raygen_full_expanded_comp.h"
+#include "video_core/host_shaders/rt_bounce_roulette_trace_comp.h"
+#include "video_core/host_shaders/rt_bounce_roulette_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_roulette_close_comp.h"
+#include "video_core/host_shaders/rt_bounce_roulette_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_roulette_full_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_later_trace_comp.h"
+#include "video_core/host_shaders/rt_bounce_later_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_later_close_comp.h"
+#include "video_core/host_shaders/rt_bounce_later_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_later_full_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_reflect_share_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_lobe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_final_lobe_expanded_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
@@ -292,6 +303,7 @@ static_assert(sizeof(FogScalePush) == 8);
 struct PassPush {
     /// CACHE: x=1 publishes the live count after the scan.
     /// CACHE_UPDATE: indirect rays per entry. REFLECT_LOBE: x=1 traces pixels.
+    /// RR_ROULETTE: x=1 enables probabilistic termination on later bounces.
     std::array<s32, 2> step;
     s32 spacing = 0;    ///< BLUR: tap spacing. CAPTURE: startup fade. REFLECT_FINAL: filter enabled.
     s32 no_history = 0; ///< TEMPORAL and REFLECT_FINAL: bit 0 discards history, bit 2 enables motion.
@@ -999,54 +1011,67 @@ struct RtBounce::RaygenPipelines {
     }
 };
 
+// Pair the inline and queued paths with the same continuation rules. The roulette-only
+// shaders omit all later material lookups, including on the compute fallback.
+struct ContinuationShaders {
+    std::span<const u32> trace, fast, close, raygen, full_raygen;
+};
+static constexpr ContinuationShaders RouletteShaders{
+    RT_BOUNCE_ROULETTE_TRACE_COMP, RT_BOUNCE_ROULETTE_FAST_COMP, RT_BOUNCE_ROULETTE_CLOSE_COMP,
+    RT_BOUNCE_ROULETTE_RAYGEN_COMP, RT_BOUNCE_ROULETTE_FULL_RAYGEN_COMP};
+static constexpr ContinuationShaders LaterShaders{
+    RT_BOUNCE_LATER_TRACE_COMP, RT_BOUNCE_LATER_FAST_COMP, RT_BOUNCE_LATER_CLOSE_COMP,
+    RT_BOUNCE_LATER_RAYGEN_COMP, RT_BOUNCE_LATER_FULL_RAYGEN_COMP};
+
 // Share the reach tests across each group of launch pixels. Keep subgroup operations
 // in compute so the ray shader never depends on lane membership.
 struct RtBounce::MainPipelines : RaygenPipelines {
     SamplingPass mask, full_mask, publish;
     Pass expanded_raygen, full_raygen, full_expanded_raygen;
+    Pass roulette_raygen, full_roulette_raygen, later_raygen, full_later_raygen;
     std::unique_ptr<RtBuffer> counters;
 
-    const Pass* GetExpanded(const Instance& instance, u32 width, u32 height) {
+    const Pass* GetMain(const Instance& instance, u32 width, u32 height, bool full, bool expanded,
+                        SamplingExperiments experiments) {
         if (u64(width) * height > limits.maxRayDispatchInvocationCount) {
             return nullptr;
         }
-        if (!expanded_raygen.pipeline && !expanded_raygen.failed) {
-            expanded_raygen.failed =
-                !Build(instance, expanded_raygen, RT_BOUNCE_PATH_RAYGEN_EXPANDED_COMP);
-            if (expanded_raygen.failed) {
-                std::printf("RT ray generation: expanded pipeline unavailable, using compute\n");
+        auto prepare = [&](Pass& pass, std::span<const u32> code) -> const Pass* {
+            if (!pass.pipeline && !pass.failed) {
+                pass.failed = !Build(instance, pass, code);
+                if (pass.failed) {
+                    std::printf("RT ray generation: main pipeline unavailable, using compute\n");
+                }
             }
+            return pass.pipeline ? &pass : nullptr;
+        };
+        if (experiments.later_lobes) {
+            return full ? prepare(full_later_raygen, LaterShaders.full_raygen)
+                        : prepare(later_raygen, LaterShaders.raygen);
         }
-        return expanded_raygen.pipeline ? &expanded_raygen : nullptr;
-    }
-
-    const Pass* GetFull(const Instance& instance, u32 width, u32 height, bool expanded) {
-        if (u64(width) * height > limits.maxRayDispatchInvocationCount) {
-            return nullptr;
+        if (experiments.roulette) {
+            return full ? prepare(full_roulette_raygen, RouletteShaders.full_raygen)
+                        : prepare(roulette_raygen, RouletteShaders.raygen);
         }
-        auto& pass = expanded ? full_expanded_raygen : full_raygen;
-        if (!pass.pipeline && !pass.failed) {
-            const auto code = expanded ? std::span<const u32>{RT_BOUNCE_PATH_RAYGEN_FULL_EXPANDED_COMP}
-                                       : std::span<const u32>{RT_BOUNCE_PATH_RAYGEN_FULL_COMP};
-            pass.failed = !Build(instance, pass, code);
-            if (pass.failed) {
-                std::printf("RT ray generation: full-rate pipeline unavailable, using compute\n");
-            }
+        if (!full) {
+            return prepare(expanded_raygen, RT_BOUNCE_PATH_RAYGEN_EXPANDED_COMP);
         }
-        return pass.pipeline ? &pass : nullptr;
+        return expanded ? prepare(full_expanded_raygen, RT_BOUNCE_PATH_RAYGEN_FULL_EXPANDED_COMP)
+                        : prepare(full_raygen, RT_BOUNCE_PATH_RAYGEN_FULL_COMP);
     }
 
     template <size_t N>
     bool Run(const Instance& instance, vk::CommandBuffer cmd, vk::PipelineLayout compute,
              const std::array<vk::WriteDescriptorSet, N>& writes, const PassPush& push,
-             int mode, u32 width, u32 height, vk::DeviceSize spare, bool expanded, bool full_rate) {
+             int mode, u32 width, u32 height, vk::DeviceSize spare, bool expanded, bool full_rate,
+             SamplingExperiments experiments) {
         const u32 groups_x = (width + 7) / 8, groups_y = (height + 3) / 4;
         if (spare < vk::DeviceSize(groups_x) * groups_y * 8 * sizeof(u32)) {
             return false;
         }
-        const auto* pass = full_rate ? GetFull(instance, width, height, expanded)
-                         : expanded ? GetExpanded(instance, width, height)
-                                    : Get(instance, mode, width, height);
+        const auto* pass = full_rate || expanded
+                               ? GetMain(instance, width, height, full_rate, expanded, experiments)
+                               : Get(instance, mode, width, height);
         if (!pass) {
             return false;
         }
@@ -1893,6 +1918,13 @@ bool RtBounce::ConsumeRrLobeTransition() {
     bool changed = active != std::exchange(rr_lobe_active, active);
 #ifndef BB_PT_PUBLIC
     const bool expanded = active && rr_expanded_recorded;
+    const auto experiments = expanded ? experiments_recorded : SamplingExperiments{};
+    if (experiments != std::exchange(experiments_active, experiments)) {
+        std::printf("RT path: later lobes %s, weak path roulette %s, mixed-cell reuse %s\n",
+                    experiments.later_lobes ? "on" : "off", experiments.roulette ? "on" : "off",
+                    experiments.share_cell_ray ? "on" : "off");
+        changed = true;
+    }
     if (expanded != std::exchange(rr_expanded_active, expanded)) {
         std::printf("RT path: Probabilistic metals and wet ground %s\n",
                     expanded ? "on" : "off");
@@ -1911,6 +1943,7 @@ void RtBounce::OnFrameStart() {
     reflection_pipeline_used = 0;
     main_pipeline_used = 0;
     rr_expanded_recorded = false;
+    experiments_recorded = {};
 #ifdef BB_SHARC
     sharc.active = false;
     sharc.problem = nullptr;
@@ -6831,6 +6864,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #ifndef BB_PT_PUBLIC
     bool fast_probabilistic_trace = false;
     bool expanded_probabilistic = false;
+    SamplingExperiments experiments{};
+    vk::Pipeline continuation_close{};
     constexpr u32 diagnostic_tests = PathTestNoDirect | PathTestNoBounce | PathTestNoLeafBack |
                                      PathTestNoMoonRay | PathTestRejectSelfFloor;
 #endif
@@ -6907,6 +6942,37 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
         }
     }
 #ifndef BB_PT_PUBLIC
+    // Keep probes and diagnostic comparisons on their original shaders. Select the
+    // matching compute fallback and queued close pass before attempting ray generation.
+    if (expanded_probabilistic && !probing && (frame.test & diagnostic_tests) == 0) {
+        const bool later = settings.rt_debug_later_lobes;
+        const bool roulette = settings.rt_debug_bounce_roulette;
+        if ((later || roulette) && frame.params[2] > 1.0f) {
+            const auto& code = later ? LaterShaders : RouletteShaders;
+            auto& passes = later ? later_passes : roulette_passes;
+            const bool queued = (frame.flags & FlagCloseQueue) != 0;
+            const auto main = fast_probabilistic_trace
+                                  ? passes.fast.Get(device, *path_pipeline_layout, code.fast)
+                                  : passes.trace.Get(device, *path_pipeline_layout, code.trace);
+            if (queued) {
+                continuation_close = passes.close.Get(device, *path_pipeline_layout, code.close);
+            }
+            if (main && (!queued || continuation_close)) {
+                lobe_trace = main;
+                experiments.later_lobes = later;
+                experiments.roulette = roulette;
+            } else {
+                continuation_close = nullptr;
+            }
+        }
+        if (settings.rt_debug_share_cell_ray) {
+            if (auto shared = shared_cell_reflect.Get(device, *reflect_pipeline_layout,
+                                                      RT_BOUNCE_REFLECT_SHARE_COMP)) {
+                lobe_reflect = shared;
+                experiments.share_cell_ray = true;
+            }
+        }
+    }
     if (std::exchange(rr_lobe_fast_active, fast_probabilistic_trace) != fast_probabilistic_trace) {
         std::printf("RT path: fast Probabilistic trace %s\n",
                     fast_probabilistic_trace ? "on" : "off");
@@ -6914,7 +6980,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #endif
     if (bool(lobe_trace) != rr_lobe_active
 #ifndef BB_PT_PUBLIC
-        || expanded_probabilistic != rr_expanded_active
+        || expanded_probabilistic != rr_expanded_active || experiments != experiments_active
 #endif
     ) {
         reflect_history_valid = final_history_available = false;
@@ -7277,6 +7343,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             sampling_used = LightSampling::Probabilistic;
 #ifndef BB_PT_PUBLIC
             rr_expanded_recorded = expanded_probabilistic;
+            experiments_recorded = experiments;
 #endif
         }
 #ifndef BB_PT_PUBLIC
@@ -7461,6 +7528,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                 .wet_gloss = RtTuning::WetGloss};
 #ifndef BB_PT_PUBLIC
             if (expanded_probabilistic) {
+                trace_push.step[0] = experiments.roulette ? 1 : 0;
                 trace_push.metal = std::clamp(options.reflect_metal, 0.0f, 1.0f);
             } else if (use_restir) {
                 trace_push.no_history = restir_fits ? 0 : 1;
@@ -7665,7 +7733,8 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                                                           writes, trace_push, requested_main,
                                                           trace_width, height,
                                                           path_filter[0]->size - lobe_bytes,
-                                                          expanded_probabilistic, full_main);
+                                                          expanded_probabilistic, full_main,
+                                                          experiments);
                 main_pipeline_used = use_main ? requested_main : 0;
                 if (use_main) {
                     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
@@ -7699,6 +7768,11 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                 };
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &close_listed});
                 auto close_pass = *path_close_pipeline;
+#ifndef BB_PT_PUBLIC
+                if (continuation_close) {
+                    close_pass = continuation_close;
+                }
+#endif
 #ifdef BB_SHARC
                 if (shared_cache) {
                     close_pass = *sharc.close.pipeline;

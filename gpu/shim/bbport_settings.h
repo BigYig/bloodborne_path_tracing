@@ -931,6 +931,10 @@ struct Values {
     std::atomic<bool> rt_debug_fast_probabilistic_trace{true};
     // Let more opaque materials share the same bounce sample.
     std::atomic<bool> rt_debug_expanded_probabilistic{true};
+    // Compare later-bounce sampling, path termination and reflection reuse independently.
+    std::atomic<bool> rt_debug_later_lobes{false};
+    std::atomic<bool> rt_debug_bounce_roulette{false};
+    std::atomic<bool> rt_debug_share_cell_ray{false};
     // Compare plain ray generation with compute at full bounce rate for this session.
     std::atomic<bool> rt_debug_full_rate_raygen{true};
     // Compare half-rate main trace backends for this session and show the active backend.
