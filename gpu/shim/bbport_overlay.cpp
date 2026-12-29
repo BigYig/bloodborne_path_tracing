@@ -1295,15 +1295,21 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
                         "top-left pixel. Unavailable during legacy pipeline comparisons. "
                         "Applies for this session.");
 
-    const bool leaf_direct_available = later_bounces_available && s.rt_half_bounce &&
-        s.rt_foliage && s.rt_leaf_light && !s.rt_debug_solid_moon && !s.rt_debug_cutout_mask;
+    const bool fast_trace_experiments_available = later_bounces_available && s.rt_half_bounce &&
+        !s.rt_debug_solid_moon && !s.rt_debug_cutout_mask;
     sampling_experiment("Sample one foliage side", s.rt_debug_leaf_direct,
-                        leaf_direct_available,
+                        fast_trace_experiments_available && s.rt_foliage && s.rt_leaf_light,
                         "Samples one side of uncovered leaves for direct lighting. Weights the "
                         "sample to compensate, which may add noise. Requires half-rate "
                         "Probabilistic tracing with at least two light bounces and Light through "
                         "leaves. Unavailable during incompatible diagnostics. Applies for this "
                         "session.");
+    sampling_experiment("Direct material evaluation", s.rt_debug_direct_materials,
+                        fast_trace_experiments_available,
+                        "Evaluates matched static material programs directly. Other programs use "
+                        "the interpreter. Requires half-rate Probabilistic tracing with at least "
+                        "two light bounces. Unavailable during incompatible diagnostics. Applies "
+                        "for this session.");
 
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
                                    bool enabled, bool show_status, std::atomic<int>& requested_mode,

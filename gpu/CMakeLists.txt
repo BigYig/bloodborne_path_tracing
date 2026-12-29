@@ -368,6 +368,13 @@ if (BB_PT_BUILD STREQUAL "dev")
         ${later_trace} RR_LOBE_FAST_TRACE=1 RR_LEAF_DIRECT=1)
     add_host_shader(rt_bounce.comp rt_bounce_leaf_raygen_comp
         ${later_trace} RR_LOBE_FAST_TRACE=1 PATH_RAYGEN=1 RR_LEAF_DIRECT=1)
+    # Compile both combinations so the compute fallback runs the same material evaluation.
+    set(direct_trace ${later_trace} RR_LOBE_FAST_TRACE=1 RR_DIRECT_MATERIALS=1)
+    add_host_shader(rt_bounce.comp rt_bounce_direct_fast_comp ${direct_trace})
+    add_host_shader(rt_bounce.comp rt_bounce_direct_raygen_comp ${direct_trace} PATH_RAYGEN=1)
+    add_host_shader(rt_bounce.comp rt_bounce_direct_leaf_fast_comp ${direct_trace} RR_LEAF_DIRECT=1)
+    add_host_shader(rt_bounce.comp rt_bounce_direct_leaf_raygen_comp
+        ${direct_trace} PATH_RAYGEN=1 RR_LEAF_DIRECT=1)
     # Keep the extra moon shadow query out of the normal trace pipeline.
     add_host_shader(rt_bounce.comp rt_bounce_path_solid_moon_comp TRACE=1 PATH=1 NO_PROBES=1 SOLID_MOON_FIRST=1)
     # Only the developer Standard trace consumes precomputed transparent cells.

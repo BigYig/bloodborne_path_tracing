@@ -584,6 +584,7 @@ void Load() {
     v.rt_debug_bounce_roulette = defaults.rt_debug_bounce_roulette.load();
     v.rt_debug_share_cell_ray = defaults.rt_debug_share_cell_ray.load();
     v.rt_debug_leaf_direct = defaults.rt_debug_leaf_direct.load();
+    v.rt_debug_direct_materials = defaults.rt_debug_direct_materials.load();
     v.rt_debug_main_pipeline = defaults.rt_debug_main_pipeline.load();
     v.rt_active_main_pipeline = defaults.rt_active_main_pipeline.load();
     v.rt_debug_reflection_pipeline = defaults.rt_debug_reflection_pipeline.load();

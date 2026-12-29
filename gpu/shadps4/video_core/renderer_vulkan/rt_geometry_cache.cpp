@@ -15,6 +15,9 @@
 #include "bbport_toggles.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/host_shaders/rt_geometry_comp.h"
+#ifndef BB_PT_PUBLIC
+#include "video_core/renderer_vulkan/rt_direct_material.h"
+#endif
 #include "video_core/renderer_vulkan/rt_mesh_marks.h"
 #include "video_core/renderer_vulkan/rt_pose_overlap.h"
 #include "video_core/renderer_vulkan/rt_profile.h"
@@ -1717,6 +1720,13 @@ u32 RtGeometryCache::PrepareDraw(const DrawInfo& draw, Rt::Skip& outcome) {
                     rows[4] = u32(*program);
                     rows[5] = draw.surface->program_info;
                     rows[6] = draw.surface->program_layers;
+#ifndef BB_PT_PUBLIC
+                    if (!part_movable && !as_alpha) {
+                        // StaticProgram keeps the original input slots. Match CPU words here
+                        // to avoid reading back from the write-only upload mapping.
+                        rows[3] = Rt::DirectMaterialId(rows[5], draw.surface->program_words) << 8;
+                    }
+#endif
                     ++surface_programs;
                 } else {
                     if (pair_offset) {

@@ -88,6 +88,10 @@
 #include "video_core/host_shaders/rt_bounce_later_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_leaf_fast_comp.h"
 #include "video_core/host_shaders/rt_bounce_leaf_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_direct_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_direct_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_direct_leaf_fast_comp.h"
+#include "video_core/host_shaders/rt_bounce_direct_leaf_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_share_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_lobe_probe_comp.h"
 #include "video_core/host_shaders/rt_bounce_path_r2_comp.h"
@@ -1026,7 +1030,7 @@ struct RtBounce::RaygenPipelines {
 struct RtBounce::MainPipelines : RaygenPipelines {
     SamplingPass mask, full_mask, publish;
 #ifndef BB_PT_PUBLIC
-    Pass full_raygen, leaf_raygen;
+    Pass full_raygen, leaf_raygen, direct_raygen, direct_leaf_raygen;
 #endif
     Pass expanded_raygen, full_expanded_raygen;
     Pass sharp_raygen, full_sharp_raygen;
@@ -1048,6 +1052,11 @@ struct RtBounce::MainPipelines : RaygenPipelines {
             return pass.pipeline ? &pass : nullptr;
         };
 #ifndef BB_PT_PUBLIC
+        if (lobes.direct_materials) {
+            return lobes.leaf_direct
+                       ? prepare(direct_leaf_raygen, RT_BOUNCE_DIRECT_LEAF_RAYGEN_COMP)
+                       : prepare(direct_raygen, RT_BOUNCE_DIRECT_RAYGEN_COMP);
+        }
         if (lobes.leaf_direct) {
             return prepare(leaf_raygen, RT_BOUNCE_LEAF_RAYGEN_COMP);
         }
@@ -1945,6 +1954,10 @@ bool RtBounce::ConsumeRrLobeTransition() {
                     "sharp reflection priority %s\n",
                     lobes.later_lobes ? "on" : "off", lobes.roulette ? "on" : "off",
                     lobes.share_cell_ray ? "on" : "off", lobes.prioritize_sharp ? "on" : "off");
+        if (lobes.direct_materials != previous_lobes.direct_materials) {
+            std::printf("RT path: direct material evaluation %s\n",
+                        lobes.direct_materials ? "on" : "off");
+        }
         if (lobes.leaf_direct != previous_lobes.leaf_direct) {
             std::printf("RT path: Probabilistic leaf direct lighting %s\n",
                         lobes.leaf_direct ? "on" : "off");
@@ -6945,11 +6958,24 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
 #endif
                         {
 #ifndef BB_PT_PUBLIC
-                            // Require actual leaf transmission. Windows can set FlagLeafThrough on their own.
-                            if (fast && frame.leaf[0] > 0.0f && settings.rt_debug_leaf_direct) {
-                                lobe_trace = leaf_fast_trace.Get(device, *path_pipeline_layout,
-                                                                 RT_BOUNCE_LEAF_FAST_COMP);
-                                lobes.leaf_direct = fast_probabilistic_trace = bool(lobe_trace);
+                            if (fast) {
+                                // Windows can set FlagLeafThrough even without leaf transmission.
+                                const bool leaf = frame.leaf[0] > 0.0f && settings.rt_debug_leaf_direct;
+                                if ((frame.flags & FlagTextures) && settings.rt_debug_direct_materials) {
+                                    lobe_trace = leaf
+                                        ? direct_leaf_fast_trace.Get(device, *path_pipeline_layout,
+                                                                     RT_BOUNCE_DIRECT_LEAF_FAST_COMP)
+                                        : direct_fast_trace.Get(device, *path_pipeline_layout,
+                                                                RT_BOUNCE_DIRECT_FAST_COMP);
+                                    lobes.direct_materials = bool(lobe_trace);
+                                }
+                                // Preserve leaf sampling if the combined shader is unavailable.
+                                if (!lobe_trace && leaf) {
+                                    lobe_trace = leaf_fast_trace.Get(device, *path_pipeline_layout,
+                                                                     RT_BOUNCE_LEAF_FAST_COMP);
+                                }
+                                fast_probabilistic_trace = bool(lobe_trace);
+                                lobes.leaf_direct = leaf && fast_probabilistic_trace;
                             }
 #endif
                             if (!lobe_trace) {

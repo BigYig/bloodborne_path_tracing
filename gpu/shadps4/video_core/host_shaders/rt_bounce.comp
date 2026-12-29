@@ -2302,6 +2302,11 @@ vec3 RunProgram(uvec4 info, SurfaceUvs uvs, uint ia, uint ib, uint ic, vec3 w3, 
                           reg[min(info.y >> 24u, ProgramOps - 1u)]);
     return clamp(rgb, 0.0, 1.0); // the clamp makes a NaN from bad inputs finite on most GPUs
 }
+
+#ifdef RR_DIRECT_MATERIALS
+#include "rt_direct_material.glsl"
+#endif
+
 const float AlbedoSize = 256.0, AlbedoLevels = 5.0; // RtAlbedoTextures::Size, Levels
 
 // Parts of the last SurfaceAlbedo, for ALBEDO_DEBUG's character stats: the texture alone, the
@@ -2413,7 +2418,12 @@ bool SurfaceAlbedo(float lod, float footprint, out vec3 albedo) {
     const vec4 tint = uintBitsToFloat(surface_table[row_index + 1u]);
     lod = clamp(lod, 0.0, AlbedoLevels - 1.0);
     if (row.z == SurfaceProgram) {
+#ifdef RR_DIRECT_MATERIALS
+        const uint shape = hit_entry < SurfaceEntries && !alpha_coords ? row.w >> 8u : 0u;
+        albedo = RunDirectMaterial(shape, surface_table[row_index + 1u], uvs, ia, ib, ic, w3, lod);
+#else
         albedo = RunProgram(surface_table[row_index + 1u], uvs, ia, ib, ic, w3, lod);
+#endif
         surface_base = albedo;
         return true;
     }

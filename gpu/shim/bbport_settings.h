@@ -935,6 +935,8 @@ struct Values {
     std::atomic<bool> rt_debug_share_cell_ray{false};
     // Compare sampling one side for direct light on uncovered leaves.
     std::atomic<bool> rt_debug_leaf_direct{false};
+    // Evaluate matched static material programs directly for this session.
+    std::atomic<bool> rt_debug_direct_materials{false};
     // Compare half-rate main trace backends for this session and show the active backend.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_main_pipeline{1};

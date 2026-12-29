@@ -151,6 +151,7 @@ int main() {
     constexpr const char* bounce_roulette = "End weak paths early";
     constexpr const char* share_cell_ray = "Reuse mixed-cell reflection rays";
     constexpr const char* leaf_direct = "Sample one foliage side";
+    constexpr const char* direct_materials = "Direct material evaluation";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
@@ -510,6 +511,7 @@ int main() {
     assert(text.find(bounce_roulette) == std::string::npos);
     assert(text.find(share_cell_ray) == std::string::npos);
     assert(text.find(leaf_direct) == std::string::npos);
+    assert(text.find(direct_materials) == std::string::npos);
     assert(text.find(full_rate_raygen) == std::string::npos);
     assert(text.find(reflection_pipeline) == std::string::npos);
     assert(text.find(main_pipeline) == std::string::npos);
@@ -690,12 +692,12 @@ int main() {
     s.rt_foliage = true;
     s.rt_leaf_light = true;
     auto check_experiments_disabled = [&] {
-        for (const char* label : {bounce_roulette, share_cell_ray, leaf_direct}) {
+        for (const char* label : {bounce_roulette, share_cell_ray, leaf_direct, direct_materials}) {
             assert(Frame().find(label) != std::string::npos);
             activate(label);
         }
         assert(!s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
-        assert(!s.rt_debug_leaf_direct);
+        assert(!s.rt_debug_leaf_direct && !s.rt_debug_direct_materials);
     };
     // The legacy reflection comparison pauses the expanded-sampling experiments.
     check_experiments_disabled();
@@ -726,7 +728,8 @@ int main() {
 
     s.rt_bounce_count = 1;
     activate(leaf_direct);
-    assert(!s.rt_debug_leaf_direct);
+    activate(direct_materials);
+    assert(!s.rt_debug_leaf_direct && !s.rt_debug_direct_materials);
     activate(bounce_roulette);
     assert(!s.rt_debug_bounce_roulette);
     activate(share_cell_ray);
@@ -738,9 +741,13 @@ int main() {
     for (bool half_rate : {false, true}) {
         s.rt_half_bounce = half_rate;
         activate(leaf_direct);
-        assert(s.rt_debug_leaf_direct == half_rate);
+        assert(s.rt_debug_leaf_direct == half_rate && !s.rt_debug_direct_materials);
+        activate(direct_materials);
+        assert(s.rt_debug_leaf_direct == half_rate && s.rt_debug_direct_materials == half_rate);
         activate(leaf_direct);
-        assert(!s.rt_debug_leaf_direct);
+        assert(!s.rt_debug_leaf_direct && s.rt_debug_direct_materials == half_rate);
+        activate(direct_materials);
+        assert(!s.rt_debug_direct_materials);
         activate(bounce_roulette);
         assert(s.rt_debug_bounce_roulette && !s.rt_debug_share_cell_ray);
         activate(share_cell_ray);
@@ -752,13 +759,17 @@ int main() {
     for (auto* required : {&s.rt_foliage, &s.rt_leaf_light}) {
         *required = false;
         activate(leaf_direct);
-        assert(!s.rt_debug_leaf_direct);
+        activate(direct_materials);
+        assert(!s.rt_debug_leaf_direct && s.rt_debug_direct_materials);
+        activate(direct_materials);
+        assert(!s.rt_debug_direct_materials);
         *required = true;
     }
     for (auto* diagnostic : {&s.rt_debug_solid_moon, &s.rt_debug_cutout_mask}) {
         *diagnostic = true;
         activate(leaf_direct);
-        assert(!s.rt_debug_leaf_direct);
+        activate(direct_materials);
+        assert(!s.rt_debug_leaf_direct && !s.rt_debug_direct_materials);
         *diagnostic = false;
     }
     s.rt_foliage = saved_foliage;

@@ -12,6 +12,7 @@
 
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_cache_policy.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_cutout_plan.h"
+#include "gpu/shadps4/video_core/renderer_vulkan/rt_direct_material.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_foliage_merge_policy.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_pose_overlap.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/rt_tree_overlap.h"
@@ -29,6 +30,39 @@ static_assert(!DynamicAlphaLeaf(0, false, 0, 0xdbeccd9c));
 // Unmarked character alpha keeps its previous lighting. A foliage mark still overrides it.
 static_assert(!DynamicAlphaLeaf(0, false, 0x8747a367, 0));
 static_assert(DynamicAlphaLeaf(1, false, 0x8747a367, 0));
+
+static void TestDirectMaterials() {
+    namespace D = Vulkan::Rt::DirectMaterialDetail;
+    const auto check = [](uint32_t id, uint32_t info, std::span<const uint32_t> prefix,
+                          std::span<const uint32_t> tail) {
+        std::vector<uint32_t> words;
+        for (const auto ops : {prefix, tail}) {
+            for (auto op : ops) {
+                words.push_back(op);
+                words.push_back(0);
+            }
+        }
+        assert(words.size() == 2 * (info & 255u));
+        assert(DirectMaterialId(info, words) == id);
+        // Constants vary by draw. Every operand and output register must still match.
+        for (size_t i = 0; i < words.size(); i += 2) {
+            words[i + 1] = 0x3f800000u;
+            words[i] ^= 0x100u;
+            assert(DirectMaterialId(info, words) == 0);
+            words[i] ^= 0x100u;
+        }
+        assert(DirectMaterialId(info, words) == id);
+        for (unsigned shift : {0, 8, 16, 24}) {
+            assert(DirectMaterialId(info ^ (1u << shift), words) == 0);
+        }
+        words.pop_back();
+        assert(DirectMaterialId(info, words) == 0);
+        assert(DirectMaterialId(info, {}) == 0);
+    };
+    check(1, D::Pack(82, 67, 74, 81), D::SharedPrefix, D::Shape1Tail);
+    check(2, D::Pack(44, 29, 36, 43), {}, D::Shape2);
+    check(3, D::Pack(80, 65, 72, 79), D::SharedPrefix, D::Shape3Tail);
+}
 
 static void TestRebase() {
     // u16, lowest index 10, one restart in the middle of a triangle.
@@ -785,6 +819,7 @@ static void TestCutoutMasks() {
 }
 
 int main() {
+    TestDirectMaterials();
     TestCutoutMasks();
     TestFoliageMergePolicy();
     TestMeshVisibilityRuns();
