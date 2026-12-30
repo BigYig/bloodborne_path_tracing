@@ -126,6 +126,8 @@ int main() {
     Expect(!v.rt_debug_direct_reflect && !v.rt_debug_direct_sharp && !v.rt_debug_rough_estimate,
            "reflection material experiments default off");
     v.rt_debug_direct_reflect = v.rt_debug_direct_sharp = v.rt_debug_rough_estimate = true;
+    Expect(!v.rt_debug_lean_fog, "reduced fog probe overhead defaults off");
+    v.rt_debug_lean_fog = true;
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "main tracing requests ray generation before any frame runs");
     v.rt_debug_main_pipeline = 2;
@@ -197,6 +199,7 @@ int main() {
     Expect(v.rt_debug_direct_materials, "quality preserves the direct material experiment");
     Expect(v.rt_debug_direct_reflect && v.rt_debug_direct_sharp && v.rt_debug_rough_estimate,
            "quality preserves the reflection material experiments");
+    Expect(v.rt_debug_lean_fog, "quality preserves the fog probe comparison");
     Expect(v.rt_debug_main_pipeline == 2, "quality preserves the main pipeline comparison");
     Expect(v.rt_debug_reflection_pipeline == 2, "quality preserves the reflection comparison");
     Expect(v.rt_debug_selective_origins, "quality preserves the ray origin comparison");
@@ -212,7 +215,7 @@ int main() {
                "the indirect lamp target is session-only");
         for (const char* key : {"bounce_roulette", "share_cell_ray", "leaf_direct",
                                 "direct_materials", "direct_reflect", "direct_sharp",
-                                "rough_estimate"}) {
+                                "rough_estimate", "lean_fog"}) {
             Expect(ini.find(key) == std::string::npos, "sampling experiments are session-only");
         }
         Expect(ini.find("main_pipeline") == std::string::npos,
@@ -241,9 +244,10 @@ int main() {
 
     // An explicit filter choice survives reload. A different profile starts with a fresh status.
     std::ofstream(path) << "rt_path_denoiser=0\nupscaler=dlss\nrt_debug_lamp_grid=2\n"
-                          "rt_debug_indirect_lamp_candidates=16\n";
+                          "rt_debug_indirect_lamp_candidates=16\nrt_debug_lean_fog=1\n";
 #ifndef BB_PT_PUBLIC
     v.rt_debug_indirect_lamp_candidates = BbSettings::Values::CacheOnlyLampCandidates;
+    v.rt_debug_lean_fog = true;
 #endif
     Load();
     Expect(v.rt_path_denoiser == 0, "explicit built-in denoising with DLSS");
@@ -262,6 +266,7 @@ int main() {
     Expect(!v.rt_debug_direct_materials, "a new session disables direct material evaluation");
     Expect(!v.rt_debug_direct_reflect && !v.rt_debug_direct_sharp && !v.rt_debug_rough_estimate,
            "a new session disables the reflection material experiments");
+    Expect(!v.rt_debug_lean_fog, "load resets reduced fog probe overhead and ignores the INI key");
     Expect(v.rt_debug_main_pipeline == 1 && v.rt_active_main_pipeline == 0,
            "a new session requests ray generation and clears active pipeline status");
     Expect(v.rt_debug_reflection_pipeline == 0 && v.rt_active_reflection_pipeline == 0,

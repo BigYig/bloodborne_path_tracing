@@ -12197,8 +12197,12 @@ void Froxel(const ivec3 c) {
     }
     vec4 now = vec4(0.0);
     // The fog probe: this froxel lies on the probed pixel's column (FogProbeCount).
+#ifdef FOG_SKIP_PROBE
+    const bool probed = false;
+#else
     const bool probed =
         scene_jitter.z >= 0.0 && c.xy == ivec2(scene_jitter.zw) / int(fog_grid.w);
+#endif
     vec3 probe_air = vec3(0.0), probe_moon = vec3(0.0), probe_moon_open = vec3(0.0),
          probe_lamps = vec3(0.0), probe_windows = vec3(0.0), probe_windows_open = vec3(0.0);
     bool probe_moon_asked = false;

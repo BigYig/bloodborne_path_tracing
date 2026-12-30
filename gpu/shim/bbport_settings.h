@@ -942,6 +942,8 @@ struct Values {
     std::atomic<bool> rt_debug_direct_sharp{false};
     // Compare a coarse color estimate for eligible rough reflection hits.
     std::atomic<bool> rt_debug_rough_estimate{false};
+    // Compare skipping fog probe calculations when no probe is active for this session.
+    std::atomic<bool> rt_debug_lean_fog{false};
     // Compare half-rate main trace backends for this session and show the active backend.
     // 0 uses compute, 1 uses ray generation and 2 uses ray generation with SER.
     std::atomic<int> rt_debug_main_pipeline{1};

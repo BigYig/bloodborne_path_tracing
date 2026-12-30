@@ -2136,6 +2136,7 @@ private:
     SamplingPass rr_lobe_fast_trace, expanded_probe_trace, later_probe_trace, shared_cell_reflect;
     SamplingPass leaf_fast_trace, direct_fast_trace, direct_leaf_fast_trace;
     SamplingPass direct_reflect, direct_composite, rough_reflect;
+    SamplingPass lean_fog_volume;
 #endif
     bool rr_lobe_fast_active = false;
     SamplingPass expanded_trace, expanded_fast_trace, expanded_reflect, expanded_composite;

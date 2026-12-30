@@ -92,6 +92,7 @@
 #include "video_core/host_shaders/rt_bounce_direct_raygen_comp.h"
 #include "video_core/host_shaders/rt_bounce_direct_leaf_fast_comp.h"
 #include "video_core/host_shaders/rt_bounce_direct_leaf_raygen_comp.h"
+#include "video_core/host_shaders/rt_bounce_lean_fog_volume_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_direct_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_final_direct_comp.h"
 #include "video_core/host_shaders/rt_bounce_reflect_rough_comp.h"
@@ -12198,7 +12199,22 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
     {
         const RtProfileScope stage{"RT fog: froxels"};
         // Each invocation shades two columns. A near pair uses one row for both layers.
-        run(*fog_volume_pipeline, *fog_volume_pipeline_layout, (grid[0] + 1) / 2,
+        auto volume = *fog_volume_pipeline;
+#ifndef BB_PT_PUBLIC
+        if (late.probe[0] < 0 && !hang_probe && !path_test && !path_close_check &&
+#ifdef BB_SHARC
+            !SharcUsed() && !late.shared_cache &&
+#endif
+            BbSettings::Get().rt_debug_lean_fog.load()) {
+            // Without a probe pixel the volume pass can omit the fog statistics work.
+            if (const auto lean = lean_fog_volume.Get(instance.GetDevice(),
+                                                       *fog_volume_pipeline_layout,
+                                                       RT_BOUNCE_LEAN_FOG_VOLUME_COMP)) {
+                volume = lean;
+            }
+        }
+#endif
+        run(volume, *fog_volume_pipeline_layout, (grid[0] + 1) / 2,
             grid[1] * (grid[2] - near_layer_pairs));
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &compute_to_compute});
     }

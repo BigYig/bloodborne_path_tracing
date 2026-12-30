@@ -155,6 +155,7 @@ int main() {
     constexpr const char* direct_reflect = "Direct materials for regular reflections";
     constexpr const char* direct_sharp = "Direct materials for sharp reflections";
     constexpr const char* rough_estimate = "Estimate color for rough reflections";
+    constexpr const char* lean_fog = "Reduce fog probe overhead";
     constexpr const char* reflection_pipeline = "Reflection tracing pipeline";
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
@@ -513,6 +514,7 @@ int main() {
     assert(text.find(later_lobes) == std::string::npos);
     assert(text.find(lamp_grid) == std::string::npos);
     assert(text.find(indirect_lamp_candidates) == std::string::npos);
+    assert(text.find(lean_fog) == std::string::npos);
 #ifdef BB_PT_PUBLIC
     assert(text.find(sharp_priority) != std::string::npos);
     assert(text.find(bounce_roulette) == std::string::npos);
@@ -607,6 +609,13 @@ int main() {
     assert(BbOverlay::sun_marking && s.rt_sun_action == 0);
     text = tab("Debug");
     assert(!BbOverlay::sun_marking && s.rt_sun_action == 7);
+    assert(text.find(std::string("[ ] ") + lean_fog) != std::string::npos);
+    assert(!s.rt_debug_lean_fog);
+    activate(lean_fog);
+    assert(s.rt_debug_lean_fog);
+    assert(Frame().find(std::string("[x] ") + lean_fog) != std::string::npos);
+    activate(lean_fog);
+    assert(!s.rt_debug_lean_fog);
     assert(text.find("Mesh marks") == std::string::npos);
     assert(text.find("PT Quality") == std::string::npos);
     constexpr const char* reset_indirect = "Reset indirect lighting";
@@ -1296,6 +1305,7 @@ int main() {
     tab("Path tracing");
 #ifndef BB_PT_PUBLIC
     s.rt_debug_indirect_lamp_candidates = BbSettings::Values::CacheOnlyLampCandidates;
+    s.rt_debug_lean_fog = true;
 #endif
     BbOverlay::TogglePathTracing(); // Same switch as the F10 event handler.
     assert(!s.rt_path && !s.rt_shadows);
@@ -1311,7 +1321,12 @@ int main() {
     assert(s.rt_light_sampling == LightSampling::Adaptive);
 
     // An existing RT scene can still be inspected with path tracing off.
-    tab("Debug");
+    text = tab("Debug");
+    assert(text.find(std::string("[ ] ") + lean_fog) != std::string::npos);
+    assert(s.rt_debug_lean_fog);
+    s.rt_debug_lean_fog = false;
+    activate(lean_fog);
+    assert(!s.rt_debug_lean_fog);
     check_disabled_combo(path_view);
     check_disabled_combo(lamp_grid);
     const int lamp_rays_before_pt_off_check = s.rt_lamp_rays;

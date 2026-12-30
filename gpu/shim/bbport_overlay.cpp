@@ -1228,7 +1228,7 @@ void PtLightSamplingControl(BbSettings::Values& s, bool pt_active) {
 }
 
 #ifndef BB_PT_PUBLIC
-void DebugLightSamplingControls(BbSettings::Values& s) {
+void DebugLightSamplingControls(BbSettings::Values& s, bool pt_active) {
     using BbSettings::LightSampling;
     using BbSettings::LightSamplingName;
     const int denoiser = s.rt_path_denoiser.load();
@@ -1332,6 +1332,14 @@ void DebugLightSamplingControls(BbSettings::Values& s) {
                         "rough reflections from dry, nonmetal surfaces. Keeps screen-space "
                         "hits and sharp reflections. Requires Direct materials for regular "
                         "reflections. Applies for this session.");
+
+    bool lean_fog = pt_active && s.rt_debug_lean_fog;
+    if (ImGui::Checkbox("Reduce fog probe overhead", &lean_fog)) {
+        LogToggle("Reduce fog probe overhead", lean_fog);
+        s.rt_debug_lean_fog = lean_fog;
+    }
+    Hint("Skips probe calculations in volumetric fog whenever no probe is active. Fog probes "
+         "remain available. Applies for this session.");
 
     const auto pipeline_combo = [](const char* label, const char* hint, const char* status,
                                    bool enabled, bool show_status, std::atomic<int>& requested_mode,
@@ -4096,7 +4104,8 @@ void IndirectLightingControls(BbSettings::Values& s) {
 
 void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
     if (ImGui::BeginChild("Debug", content_size)) {
-        ImGui::BeginDisabled(!PathTracingActive(s));
+        const bool pt_active = PathTracingActive(s);
+        ImGui::BeginDisabled(!pt_active);
         IndirectLightingControls(s);
         const bool local_exposure_active = s.rt_gi_eye && s.rt_eye_local;
         ImGui::BeginDisabled(!local_exposure_active);
@@ -4110,7 +4119,7 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         }
         ImGui::EndDisabled();
 #ifndef BB_PT_PUBLIC
-        DebugLightSamplingControls(s);
+        DebugLightSamplingControls(s, pt_active);
 
         ImGui::BeginDisabled(!s.rt_precise_ray_origins &&
                              !(s.rt_reflect && s.rt_precise_reflection_origins));

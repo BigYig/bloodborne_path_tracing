@@ -384,6 +384,9 @@ if (BB_PT_BUILD STREQUAL "dev")
     add_host_shader(rt_bounce.comp rt_bounce_direct_leaf_fast_comp ${direct_trace} RR_LEAF_DIRECT=1)
     add_host_shader(rt_bounce.comp rt_bounce_direct_leaf_raygen_comp
         ${direct_trace} PATH_RAYGEN=1 RR_LEAF_DIRECT=1)
+    # Omit probe statistics in the developer fog variant when no probe is active.
+    add_host_shader(rt_bounce.comp rt_bounce_lean_fog_volume_comp
+        REFLECT_FINAL=1 FOG_VOLUME=1 FOG_NEAR_PAIRS=1 FOG_SKIP_PROBE=1)
     # Keep the extra moon shadow query out of the normal trace pipeline.
     add_host_shader(rt_bounce.comp rt_bounce_path_solid_moon_comp TRACE=1 PATH=1 NO_PROBES=1 SOLID_MOON_FIRST=1)
     # Only the developer Standard trace consumes precomputed transparent cells.
