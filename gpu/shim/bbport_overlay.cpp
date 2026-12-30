@@ -4194,6 +4194,37 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
         Hint("Narrows the list to nearby lamps for indirect light in the radiance cache. "
              "The secondary hits mode also narrows the list for bounced rays and reflection hits. "
              "Primary surfaces keep their existing lamp lists. Applies for this session.");
+        ImGui::BeginDisabled(s.rt_lamp_rays == 0);
+        {
+            constexpr struct {
+                const char* label;
+                int target;
+            } modes[] = {{"All candidates", 0}, {"About 8", 8}, {"About 16", 16},
+                         {"About 8 (radiance cache only)", BbSettings::Values::CacheOnlyLampCandidates}};
+            const int target = s.rt_debug_indirect_lamp_candidates;
+            const char* preview = modes[0].label;
+            for (const auto& mode : modes) {
+                if (mode.target == target) {
+                    preview = mode.label;
+                    break;
+                }
+            }
+            if (ImGui::BeginCombo("Indirect lamp candidates", preview)) {
+                for (const auto& mode : modes) {
+                    const bool selected = mode.target == target;
+                    if (ImGui::Selectable(mode.label, selected) && !selected) {
+                        std::printf("Menu: Indirect lamp candidates -> %s\n", mode.label);
+                        s.rt_debug_indirect_lamp_candidates = mode.target;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        Hint("Samples a random subset of long lamp lists for diffuse bounces and the radiance "
+             "cache. The cache-only choice samples about eight candidates when updating the "
+             "built-in radiance cache. Diffuse hits and SHaRC keep their usual sampling in this mode. "
+             "Shortlisting can add grain. Requires sampled lamp shadows. Applies for this session.");
+        ImGui::EndDisabled();
 #if defined(BB_SHARC) && !defined(BB_PT_PUBLIC)
         bool sharc = s.rt_debug_sharc;
         if (ImGui::Checkbox("SHaRC diffuse cache", &sharc)) {

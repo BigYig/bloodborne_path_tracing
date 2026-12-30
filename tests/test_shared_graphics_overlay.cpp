@@ -159,6 +159,7 @@ int main() {
     constexpr const char* main_pipeline = "Half-rate main tracing pipeline";
     constexpr const char* full_rate_raygen = "Full-rate ray generation";
     constexpr const char* lamp_grid = "Spatial lamp grid";
+    constexpr const char* indirect_lamp_candidates = "Indirect lamp candidates";
 #ifndef BB_PT_PUBLIC
     constexpr const char* experimental_sampling = "Experimental light sampling";
 #endif
@@ -511,6 +512,7 @@ int main() {
     assert(text.find(expanded_probabilistic) == std::string::npos);
     assert(text.find(later_lobes) == std::string::npos);
     assert(text.find(lamp_grid) == std::string::npos);
+    assert(text.find(indirect_lamp_candidates) == std::string::npos);
 #ifdef BB_PT_PUBLIC
     assert(text.find(sharp_priority) != std::string::npos);
     assert(text.find(bounce_roulette) == std::string::npos);
@@ -888,6 +890,23 @@ int main() {
     assert(s.rt_debug_lamp_grid == 2);
     choose_combo(lamp_grid, "Off");
     assert(s.rt_debug_lamp_grid == 0);
+    assert(text.find(indirect_lamp_candidates) != std::string::npos);
+    assert(s.rt_debug_indirect_lamp_candidates == 0);
+    const int saved_lamp_rays = s.rt_lamp_rays;
+    s.rt_lamp_rays = 1;
+    choose_combo(indirect_lamp_candidates, "About 8");
+    assert(s.rt_debug_indirect_lamp_candidates == 8 && s.rt_debug_lamp_grid == 0);
+    choose_combo(indirect_lamp_candidates, "About 8 (radiance cache only)");
+    assert(s.rt_debug_indirect_lamp_candidates == BbSettings::Values::CacheOnlyLampCandidates);
+    s.rt_lamp_rays = 0;
+    check_disabled_combo(indirect_lamp_candidates);
+    assert(s.rt_debug_indirect_lamp_candidates == BbSettings::Values::CacheOnlyLampCandidates);
+    s.rt_lamp_rays = 2;
+    choose_combo(indirect_lamp_candidates, "About 16");
+    assert(s.rt_debug_indirect_lamp_candidates == 16);
+    choose_combo(indirect_lamp_candidates, "All candidates");
+    assert(s.rt_debug_indirect_lamp_candidates == 0);
+    s.rt_lamp_rays = saved_lamp_rays;
     assert(text.find("GPU-local radiance cache counters") == std::string::npos);
     assert(text.find("Count live cache entries on GPU") == std::string::npos);
     assert(text.find(rt_geometry) != std::string::npos);
@@ -1275,6 +1294,9 @@ int main() {
     saved_config.close();
     BbOverlay::SetOpen(true);
     tab("Path tracing");
+#ifndef BB_PT_PUBLIC
+    s.rt_debug_indirect_lamp_candidates = BbSettings::Values::CacheOnlyLampCandidates;
+#endif
     BbOverlay::TogglePathTracing(); // Same switch as the F10 event handler.
     assert(!s.rt_path && !s.rt_shadows);
     text = Frame();
@@ -1292,6 +1314,11 @@ int main() {
     tab("Debug");
     check_disabled_combo(path_view);
     check_disabled_combo(lamp_grid);
+    const int lamp_rays_before_pt_off_check = s.rt_lamp_rays;
+    s.rt_lamp_rays = 1;
+    check_disabled_combo(indirect_lamp_candidates);
+    s.rt_lamp_rays = lamp_rays_before_pt_off_check;
+    assert(s.rt_debug_indirect_lamp_candidates == BbSettings::Values::CacheOnlyLampCandidates);
     assert(s.rt_debug_lamp_grid == 0);
     s.rt_lamp_core_characters = true;
     activate(combined_lamp_core);

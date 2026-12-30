@@ -319,7 +319,8 @@ static_assert(sizeof(FogScalePush) == 8);
 /// Push constants of every pass except EYE (rt_bounce.comp `Push`); each pass reads its own.
 struct PassPush {
     /// CACHE: x=1 publishes the live count after the scan.
-    /// CACHE_UPDATE: indirect rays per entry. REFLECT_LOBE: x=1 traces pixels.
+    /// CACHE_UPDATE: x is indirect rays per entry, y is the lamp candidate target.
+    /// REFLECT_LOBE: x=1 traces pixels.
     /// RR_ROULETTE: x=1 enables probabilistic termination on later bounces.
     /// Expanded probes and continuation shaders use y=1 to prioritize sharp reflections.
     std::array<s32, 2> step;
@@ -6313,6 +6314,20 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
                   options.lamp_rays != 0 ? 1.0f : 0.0f,
                   path ? float(std::min(options.lamp_rays, 2u)) : 0.0f,
                   options.foliage_solid ? 1.0f : 0.0f};
+    int cache_lamp_candidates = 0;
+#ifndef BB_PT_PUBLIC
+    if (path && options.lamp_rays != 0) {
+        const int candidates = settings.rt_debug_indirect_lamp_candidates.load();
+        // The cache update gets its own target so cache-only sampling leaves other passes
+        // using their usual lamp selection.
+        if (candidates == 8 || candidates == 16) {
+            frame.leaf[1] = float(candidates);
+            cache_lamp_candidates = candidates;
+        } else if (candidates == BbSettings::Values::CacheOnlyLampCandidates) {
+            cache_lamp_candidates = 8;
+        }
+    }
+#endif
     frame.leaf_buffers = {u32(options.foliage_votes), u32(options.foliage_votes >> 32),
                           u32(options.mesh_marks), u32(options.mesh_marks >> 32)};
     // The Not metal marks matter only while a setting treats metal apart.
@@ -7450,7 +7465,7 @@ bool RtBounce::Record(VideoCore::ImageId diffuse_id, VideoCore::ImageId albedo_i
             .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &due_listed});
-        const PassPush cache_push{.step = {options.extra_indirect ? 2 : 1, 0}};
+        const PassPush cache_push{.step = {options.extra_indirect ? 2 : 1, cache_lamp_candidates}};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *cache_update_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *cache_update_pipeline_layout,
                                     0, writes);

@@ -761,8 +761,9 @@ public:
         std::array<u32, 4> dynamic_surface; ///< Options::dynamic_surface: row, rows, indices
         std::array<float, 4> gi2; ///< x: RtTuning::BounceColour, y: water clarity (m), z: the
                                   ///< cache lifetime (frames), w: the moon's angular radius
-        /// x: Options::leaf_through; y: 1 with one picked lamp (lamp_rays not 0); z: lamp_rays;
-        /// w: Options::foliage_solid
+        /// x: Options::leaf_through. y: 0 disables lamp picking, 1 enables it, and a larger
+        /// value also sets the developer indirect candidate target. z: lamp_rays.
+        /// w: Options::foliage_solid.
         std::array<float, 4> leaf;
         std::array<u32, 4> leaf_buffers; ///< foliage votes, mesh marks addresses (lo, hi)
         /// The raster table's address (lo, hi); 1 when the area's Not metal marks matter
