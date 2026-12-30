@@ -9351,7 +9351,8 @@ layout(binding = 50, std430) readonly buffer FogParams {
     vec4 fog_flow_sweep;    // a moving body sweeps the fog out of its way: x the share of the
                             // fog it takes at most (0-1), y the seconds the swept fog fills
                             // back in over (by e); z the factor by which the ground mist gets
-                            // denser where it gathers (rt_fog_level_dense, 1-4; MistDensest)
+                            // denser where it gathers (rt_fog_level_dense, 1-4; MistDensest);
+                            // w holds fog smoothing flags: 1 for depth, 4 for rows.
     vec4 fog_ground;        // the ground mist (GroundMistAt): x how hard the wind pushes it
                             // (rt_fog_level_wind; MistMain), y the height (world, m) of
                             // the storey the camera stands on: 1.5 m under it (MistMain
@@ -13085,9 +13086,14 @@ void main() {
 }
 
 #else // FOG_APPLY
-// The integrated column at tile coordinates `t` and the (fractional) slice `s`: bilinear
-// across the tiles, linear between a froxel's near face (the one before it) and its far face.
-vec4 IntegratedAt(vec2 t, float s) {
+vec4 FogFaceTangent(vec4 a, vec4 b) {
+    const vec4 tangent = sign(b) * min(abs(0.5 * (a + b)), 3.0 * min(abs(a), abs(b)));
+    return mix(vec4(0.0), tangent, equal(sign(a), sign(b)));
+}
+
+// Blend the integrated fog across tile rows and depth slices to soften bands on flat surfaces.
+// Limit the depth slopes to keep each channel between the two enclosing faces.
+vec4 IntegratedAt(vec2 t, float s, bool smooth_surfaces) {
     const vec2 hi = vec2(fog_grid.xy) - 1.0;
     t = clamp(t, vec2(0.0), hi);
     const ivec2 base = ivec2(min(floor(t), hi - 1.0));
@@ -13095,14 +13101,50 @@ vec4 IntegratedAt(vec2 t, float s) {
     const float sc = clamp(s, 0.0, float(fog_grid.z));
     const int k = min(int(floor(sc)), int(fog_grid.z) - 1);
     const float u = clamp(sc - float(k), 0.0, 1.0);
+    const bool smooth_surface = smooth_surfaces &&
+                                k > 0 && k + 1 < int(fog_grid.z) && u > 0.0 && u < 1.0;
+    const vec4 neutral = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 before_sum = vec4(0.0), near_sum = vec4(0.0);
+    vec4 far_sum = vec4(0.0), after_sum = vec4(0.0);
+    const bool smooth_rows = (uint(fog_flow_sweep.w) & 4u) != 0u;
+    vec4 row_weights;
+    if (smooth_rows) {
+        // Cubic B-spline weights soften the transition between fog rows.
+        const float y = f.y, v = 1.0 - y;
+        row_weights = vec4(v * v * v, 4.0 - 3.0 * y * y * (2.0 - y),
+                           4.0 - 3.0 * v * v * (2.0 - v), y * y * y) / 6.0;
+    }
+    const int taps = smooth_rows ? 8 : 4;
     vec4 sum = vec4(0.0);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < taps; ++i) {
         const ivec2 o = ivec2(i & 1, i >> 1);
-        const float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-        const vec4 far_face = fog_integrated[FroxelIndex(ivec3(base + o, k))];
-        const vec4 near_face = k > 0 ? fog_integrated[FroxelIndex(ivec3(base + o, k - 1))]
+        const float wx = o.x == 1 ? f.x : 1.0 - f.x;
+        const ivec2 at = smooth_rows ? ivec2(base.x + o.x, clamp(base.y + o.y - 1, 0, int(hi.y)))
+                                     : base + o;
+        const float w = wx * (smooth_rows ? row_weights[o.y] : (o.y == 1 ? f.y : 1.0 - f.y));
+        const vec4 far_face = fog_integrated[FroxelIndex(ivec3(at, k))];
+        const vec4 near_face = k > 0 ? fog_integrated[FroxelIndex(ivec3(at, k - 1))]
                                      : vec4(0.0, 0.0, 0.0, 1.0);
+        if (smooth_surface) {
+            const vec4 before_face = k > 1 ? fog_integrated[FroxelIndex(ivec3(at, k - 2))]
+                                           : neutral;
+            const vec4 after_face = fog_integrated[FroxelIndex(ivec3(at, k + 1))];
+            before_sum += before_face * w;
+            near_sum += near_face * w;
+            far_sum += far_face * w;
+            after_sum += after_face * w;
+            continue;
+        }
         sum += mix(near_face, far_face, u) * w;
+    }
+    if (smooth_surface) {
+        const vec4 delta = far_sum - near_sum;
+        const vec4 near_tangent = FogFaceTangent(near_sum - before_sum, delta);
+        const vec4 far_tangent = FogFaceTangent(delta, after_sum - far_sum);
+        const float v = 1.0 - u;
+        const vec4 value = near_sum + (u * u * (3.0 - 2.0 * u)) * delta +
+                           (u * v) * (v * near_tangent - u * far_tangent);
+        return clamp(value, min(near_sum, far_sum), max(near_sum, far_sum));
     }
     return sum;
 }
@@ -13272,7 +13314,8 @@ void main() {
                               sky_pixel, tile);
     const float slice =
         sky_pixel ? float(fog_grid.z) : DepthSlice(min(abs(view_pos.z), fog_d.y));
-    const vec4 column = IntegratedAt(tile, slice);
+    const bool smooth_surfaces = (uint(fog_flow_sweep.w) & 1u) != 0u;
+    const vec4 column = IntegratedAt(tile, slice, smooth_surfaces);
     const vec3 scatter = Finite(column.rgb, NanReflectOut);
     const float transmittance = clamp(column.w, 0.0, 1.0);
     const vec4 picture = imageLoad(picture_img, p);

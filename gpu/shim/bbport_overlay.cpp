@@ -4327,6 +4327,22 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
              "also happens by itself after every load; use it if bright patches stick to "
              "surfaces anyway.");
 #ifndef BB_PT_PUBLIC
+        ImGui::SeparatorText("Fog");
+        ImGui::BeginDisabled(!s.rt_fog);
+        bool smooth_fog_surfaces = s.rt_debug_smooth_fog_surfaces;
+        if (ImGui::Checkbox("Smooth fog at surfaces", &smooth_fog_surfaces)) {
+            LogToggle("Smooth fog at surfaces", smooth_fog_surfaces);
+            s.rt_debug_smooth_fog_surfaces = smooth_fog_surfaces;
+        }
+        Hint("Smooths the blend between fog depths at the visible surface.");
+        bool smooth_fog_rows = s.rt_debug_smooth_fog_rows;
+        if (ImGui::Checkbox("Smooth fog between rows", &smooth_fog_rows)) {
+            LogToggle("Smooth fog between rows", smooth_fog_rows);
+            s.rt_debug_smooth_fog_rows = smooth_fog_rows;
+        }
+        Hint("Smooths the transition between neighboring rows of the fog grid.");
+        ImGui::EndDisabled();
+
         ImGui::SeparatorText("Water");
         ImGui::BeginDisabled(!s.rt_water);
         bool original_tint_fade = s.rt_water_original_tint_fade;

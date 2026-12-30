@@ -11714,6 +11714,16 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
                                         s32(std::floor(grid_eye[2])) - FogMistCells / 2};
     const bool mist_before = ground_mist && fog_mist_held && fog_mist_area == fog.area;
     const Options::Fog::Far& haze = fog.far_haze;
+    // Surface and row smoothing are enabled by default for the fog apply pass.
+    constexpr int SmoothFogSurfaces = 1;
+    constexpr int SmoothFogRows = 4;
+#ifndef BB_PT_PUBLIC
+    const auto& settings = BbSettings::Get();
+    const float fog_smoothing = float((settings.rt_debug_smooth_fog_surfaces ? SmoothFogSurfaces : 0) |
+                                      (settings.rt_debug_smooth_fog_rows ? SmoothFogRows : 0));
+#else
+    constexpr float fog_smoothing = float(SmoothFogSurfaces | SmoothFogRows);
+#endif
     FogParams params{
         {std::max(fog.density, 0.0f), std::max(fog.height, 0.1f), fog.wind,
          std::clamp(fog.forward, -0.9f, 0.9f)},
@@ -11757,7 +11767,7 @@ void RtBounce::ApplyFog(VideoCore::ImageId picture_id) {
          RtTuning::FogWallsStopWind ? 1u : 0u},
         {fog_drift_wind[0], 0.0f, fog_drift_wind[1], 0.0f},
         {std::clamp(RtTuning::FogFlowPart, 0.0f, 1.0f), flow_refill,
-         std::clamp(fog.level_dense, 1.0f, 4.0f), 0.0f},
+         std::clamp(fog.level_dense, 1.0f, 4.0f), fog_smoothing},
         {std::clamp(fog.level_wind, 0.0f, 2.0f), grid_eye[1] - FogStoreyUnder,
          ground_mist ? 1.0f : 0.0f,
          float(mist_half + (mist_before ? 2u : 0u))},

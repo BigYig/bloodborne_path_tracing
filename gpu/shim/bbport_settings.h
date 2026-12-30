@@ -1069,6 +1069,8 @@ struct Values {
     std::atomic<bool> rt_water_full_color{false};
     // Allow a session-only comparison with the tint at full strength.
     std::atomic<bool> rt_water_original_tint_fade{true};
+    std::atomic<bool> rt_debug_smooth_fog_surfaces{true};
+    std::atomic<bool> rt_debug_smooth_fog_rows{true};
 #endif
     /// The menu's "Restart lighting": clears the light caches once (read and reset by the
     /// renderer; not saved). The same happens by itself after a loading screen.
