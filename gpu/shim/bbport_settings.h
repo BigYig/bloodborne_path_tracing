@@ -1067,6 +1067,8 @@ struct Values {
 #ifndef BB_PT_PUBLIC
     // Keep each water pixel's color intact for a live comparison with the packed color.
     std::atomic<bool> rt_water_full_color{false};
+    // Allow a session-only comparison with the tint at full strength.
+    std::atomic<bool> rt_water_original_tint_fade{true};
 #endif
     /// The menu's "Restart lighting": clears the light caches once (read and reset by the
     /// renderer; not saved). The same happens by itself after a loading screen.

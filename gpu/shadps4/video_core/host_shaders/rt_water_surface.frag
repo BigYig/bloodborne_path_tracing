@@ -178,6 +178,8 @@ layout(location = 9) pervertexEXT in vec4 fs_in_attr6_p[3];
 layout(location = 0) out vec4 frag_color0;
 #ifdef WATER_PRECISE_COLOR
 layout(location = 1) out vec4 water_color;
+#elif defined(WATER_TINT_FADE)
+layout(location = 1) out float water_tint;
 #endif
 
 void main()
@@ -1301,8 +1303,16 @@ void main()
         }
     }
     frag_color0 = vec4(ripple.x, ripple.z, -_561, step_of + round(water_weight * 63.0) / 64.0);
+#if defined(WATER_PRECISE_COLOR) || defined(WATER_TINT_FADE)
+    // Carry the original tint fade relative to the packed optical weight, where it increased.
+    const float optical_step = round(water_weight * 63.0);
+    const float tint_fade = optical_step > round(_2661 * 63.0)
+                                ? min(_2661 / (optical_step / 63.0), 1.0)
+                                : 1.0;
 #ifdef WATER_PRECISE_COLOR
-    // Keep the packed fallback alongside the full color for the live comparison.
-    water_color = vec4(max(own, vec3(0.0)), 1.0);
+    water_color = vec4(max(own, vec3(0.0)), tint_fade);
+#else
+    water_tint = tint_fade;
+#endif
 #endif
 }

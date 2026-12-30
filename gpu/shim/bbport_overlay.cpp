@@ -4326,6 +4326,18 @@ void DebugTab(BbSettings::Values& s, ImVec2 content_size) {
              "accumulated light, eye adaptation) and lets it rebuild in about a second. This "
              "also happens by itself after every load; use it if bright patches stick to "
              "surfaces anyway.");
+#ifndef BB_PT_PUBLIC
+        ImGui::SeparatorText("Water");
+        ImGui::BeginDisabled(!s.rt_water);
+        bool original_tint_fade = s.rt_water_original_tint_fade;
+        if (ImGui::Checkbox("Use original water tint fade", &original_tint_fade)) {
+            LogToggle("Use original water tint fade", original_tint_fade);
+            s.rt_water_original_tint_fade = original_tint_fade;
+        }
+        ImGui::EndDisabled();
+        Hint("Restores the game's depth fade for the tint on sewer water and keeps ripple "
+             "strength. Applies for this session.");
+#endif
         ImGui::EndDisabled(); // path tracing off
 
         // The RT scene's own view needs only the scene, so it works with path tracing off.

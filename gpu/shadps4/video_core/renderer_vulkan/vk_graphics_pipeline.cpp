@@ -13,11 +13,9 @@
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
-#include "video_core/renderer_vulkan/liverpool_to_vk.h"
-#ifndef BB_PT_PUBLIC
 #include "video_core/host_shaders/rt_water_color_frag.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/rt_bounce.h"
-#endif
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_motion_parameters.h"
@@ -610,9 +608,8 @@ void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const Serializati
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
 
-#ifndef BB_PT_PUBLIC
     if (game_fragment && fragment && fragment->pgm_hash == RtBounce::WaterShader) {
-        constexpr auto water_color_format = vk::Format::eR32G32B32A32Sfloat;
+        constexpr auto water_color_format = RtBounce::WaterColorFormat;
         constexpr auto full_mask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                                    vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
         constexpr auto water_color_features = vk::FormatFeatureFlagBits2::eColorAttachment |
@@ -632,12 +629,12 @@ void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const Serializati
             .pCode = color_code.data(),
         });
         if (module_result != vk::Result::eSuccess) {
-            LOG_WARNING(Render_Vulkan, "Full water color shader unavailable for {}: {}",
+            LOG_WARNING(Render_Vulkan, "Water tint attachment shader unavailable for {}: {}",
                         debug_str, vk::to_string(module_result));
             return;
         }
 
-        // The full-color attachment has the same write state as the unblended packed target.
+        // Both attachments use the same write state so they work without independent blending.
         const std::array color_pair{color_formats[0], water_color_format};
         const std::array sample_pair{vk::SampleCountFlagBits::e1, vk::SampleCountFlagBits::e1};
         const std::array blend_pair{attachments[0], attachments[0]};
@@ -667,14 +664,13 @@ void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const Serializati
         auto [color_result, color_pipeline] =
             device.createGraphicsPipelineUnique(pipeline_cache, color_info);
         if (color_result != vk::Result::eSuccess) {
-            LOG_WARNING(Render_Vulkan, "Full water color pipeline unavailable for {}: {}",
+            LOG_WARNING(Render_Vulkan, "Water tint attachment pipeline unavailable for {}: {}",
                         debug_str, vk::to_string(color_result));
             return;
         }
-        SetObjectName(device, *color_pipeline, "Graphics Pipeline (full water color) {}", debug_str);
+        SetObjectName(device, *color_pipeline, "Graphics Pipeline (water tint attachment) {}", debug_str);
         water_color_pipeline = std::move(color_pipeline);
     }
-#endif
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;

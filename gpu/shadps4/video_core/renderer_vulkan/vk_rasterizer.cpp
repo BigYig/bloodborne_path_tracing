@@ -1886,9 +1886,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         pipeline->HasGameHandle() &&
         !(rt_bounce && rt_cache->Active() && RtBounce::WaterSurfaceShown() &&
           cb_descs[0].first && !rt_second_view);
-#ifndef BB_PT_PUBLIC
     bool water_batch_draw = false;
-#endif
     // With the RT scene off (path tracing off, F10) the menu's baked light debug switches (hide,
     // measure) still apply at the ambient pass, to compare the game's own light with path
     // tracing.
@@ -1925,9 +1923,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const auto target = cb_descs[0].first;
         const bool water_shown = target && !rt_second_view && RtBounce::WaterSurfaceShown();
         const bool water_draw = water_shown && RtBounce::IsWaterShader(ps_hash);
-#ifndef BB_PT_PUBLIC
         water_batch_draw = water_draw;
-#endif
         const bool layer_draw = water_shown && ps_hash == RtBounce::WaterLayerShader;
         // Shade each batch before a different draw can touch its picture.
         if (rt_water_target && (!water_draw || target != rt_water_target)) {
@@ -2793,7 +2789,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     auto state = BeginRendering(pipeline);
     bool full_water_color = false;
-#ifndef BB_PT_PUBLIC
     vk::Pipeline water_color_handle{};
     if (water_batch_draw) {
         // A second target follows the same depth and coverage tests as the water. Keep the
@@ -2811,7 +2806,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             water_color_handle = precise;
         }
     }
-#endif
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
@@ -3012,11 +3006,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         object_motion->BindParameters(pipeline->GetLayout());
     UpdateDynamicState(pipeline, is_indexed, full_water_color);
     StencilTrace(regs, pipeline);
-#ifndef BB_PT_PUBLIC
     if (full_water_color && scheduler.WillBeginRendering(state)) {
         rt_bounce->PrepareWaterColorDraw();
     }
-#endif
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
 
@@ -3042,11 +3034,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     rt_skip_light_draw = false;
     if (!hidden) {
         vk::Pipeline handle = water_game_shader ? pipeline->GameHandle() : pipeline->Handle();
-#ifndef BB_PT_PUBLIC
         if (water_color_handle) {
             handle = water_color_handle;
         }
-#endif
         const auto* marked_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const u32 checkpoint = Checkpoints::Note("draw vs/ps/indices", vs_info.pgm_hash,
                                                  marked_ps ? marked_ps->pgm_hash : 0, num_indices);
@@ -3059,7 +3049,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 #ifndef BB_PT_PUBLIC
             if (full_water_color && !skip && !raster_off && count && num_indices &&
                 FrameCapture::Active()) {
-                FrameCapture::Note("\n  water draw: e3021062 full-precision color target active");
+                FrameCapture::Note("\n  water draw: e3021062 color and tint fade target active");
             }
 #endif
             // A recapture needs the vertex shader even for hidden placements. Suppress their

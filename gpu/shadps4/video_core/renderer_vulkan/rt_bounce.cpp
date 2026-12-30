@@ -351,9 +351,8 @@ struct PassPush {
     /// WATER_SURFACE: the surface's reflectivity relative to water's own
     /// (RtTuning::WaterReflectivity).
     float water_reflectivity = 1.0f;
-    /// WATER_SURFACE: bit 0 = Ray Reconstruction's guides at the water pixels become the
-    /// water's; bit 1 = bindings 78 and 77 hold this frame's picture before and after the
-    /// game's layer draws.
+    /// Bits 0-2 select the water guides, game layer and shore copy. Bits 3 and 4 select
+    /// full color and the original tint fade from the same optional attachment.
     s32 water_guides = 0;
     /// WATER_SURFACE: the light on the game's layer under the water
     /// (RtTuning::WaterLayerLight; 0 = unlit, as the game draws it).
@@ -1412,9 +1411,8 @@ RtBounce::RtBounce(const Instance& instance_, Scheduler& scheduler_,
     water_surface_bindings.push_back(Binding(78, Type::eSampledImage));
     // Binding 80 is the scene immediately before the forward water batch.
     water_surface_bindings.push_back(Binding(80, Type::eSampledImage));
-#ifndef BB_PT_PUBLIC
+    // Binding 85 is the water's original tint fade, with full-precision tint in developer builds.
     water_surface_bindings.push_back(Binding(85, Type::eSampledImage));
-#endif
     water_surface_pool_sizes = late_pool_sizes(water_surface_bindings);
     build(water_surface_bindings, sizeof(PassPush), RT_BOUNCE_WATER_SURFACE_COMP,
           water_surface_layout, water_surface_pipeline_layout, water_surface_pipeline,
@@ -1828,8 +1826,9 @@ RtBounce::~RtBounce() {
 #ifdef BB_NRD
         || nrd_pass || nrd_reflections
 #endif
+        || water_color
 #ifndef BB_PT_PUBLIC
-        || water_color || cutouts
+        || cutouts
 #endif
     ) {
         // Submit pending commands before waiting for GPU writes to mapped storage to finish.
@@ -2038,9 +2037,7 @@ void RtBounce::OnFrameStart() {
     recorded = false;
     water_shoreline_copy = nullptr;
     water_shoreline_target = {};
-#ifndef BB_PT_PUBLIC
     water_color_batch = {};
-#endif
     scene_captured_this_frame = false;
     local_exposure_probe_uv = {-1.0f, -1.0f};
     if (local_exposure_probe_pending && scheduler.IsFree(local_exposure_probe_tick)) {
@@ -10180,9 +10177,7 @@ void RtBounce::CaptureScene(VideoCore::ImageId scene_id, VideoCore::ImageId dept
     }
     ++eye_captures;
     recorded = false; // once a frame
-#ifndef BB_PT_PUBLIC
     water_color_batch = {};
-#endif
     ReportSkyMap();
     ReportLampGlow();
     const auto depth_at = scene_images.Describe(depth_id);
@@ -10773,14 +10768,17 @@ static bool WaterViewBlendsShoreline(int view) {
 }
 
 #ifndef BB_PT_PUBLIC
+static constexpr s32 WaterFullColor = 8;
+#endif
+static constexpr s32 WaterOriginalTintFade = 16;
+
 bool RtBounce::ReserveWaterColor(u32 width, u32 height) {
     if (water_color_view && width == water_color_width && height == water_color_height) {
         return true;
     }
-    constexpr auto format = vk::Format::eR32G32B32A32Sfloat;
     constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment |
                               vk::FormatFeatureFlagBits::eSampledImage;
-    const auto supported = instance.GetPhysicalDevice().getFormatProperties(format);
+    const auto supported = instance.GetPhysicalDevice().getFormatProperties(WaterColorFormat);
     if ((supported.optimalTilingFeatures & required) != required) {
         return false;
     }
@@ -10794,7 +10792,7 @@ bool RtBounce::ReserveWaterColor(u32 width, u32 height) {
     water_color = VideoCore::UniqueImage(device, instance.GetAllocator());
     if (!water_color.TryCreate(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
-            .format = format,
+            .format = WaterColorFormat,
             .extent = {width, height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
@@ -10808,7 +10806,7 @@ bool RtBounce::ReserveWaterColor(u32 width, u32 height) {
     auto [result, view] = device.createImageViewUnique({
         .image = vk::Image(water_color),
         .viewType = vk::ImageViewType::e2D,
-        .format = format,
+        .format = WaterColorFormat,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     });
     if (result != vk::Result::eSuccess) {
@@ -10826,7 +10824,7 @@ vk::ImageView RtBounce::WaterColorAttachment(VideoCore::ImageId picture_id, bool
     if (!water_color_batch.target) {
         return {};
     }
-    // A draw without a matching tint output makes the entire batch use packed colour.
+    // A draw without a matching tint output invalidates the second attachment for the batch.
     if (!eligible || problem || !recorded || !late.water_ready ||
         picture_id != water_color_batch.target || water_color_batch.frame != frame_index ||
         !width || !height ||
@@ -10868,19 +10866,23 @@ void RtBounce::PrepareWaterColorDraw() {
         {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_draw});
     water_color_layout = vk::ImageLayout::eGeneral;
 }
-#endif
 
 void RtBounce::CopyWaterShoreline(VideoCore::ImageId picture_id, bool after_layer_copied) {
     water_shoreline_copy = nullptr;
     water_shoreline_target = {};
     const auto& settings = BbSettings::Get();
-#ifndef BB_PT_PUBLIC
     water_color_batch = {};
-    if (settings.rt_water_full_color && picture_id && !problem && recorded && late.water_ready &&
-        water_surface_pipeline && water_albedo) {
-        water_color_batch = {.target = picture_id, .frame = frame_index};
-    }
+    // Keep the requested tint options fixed until this batch is shaded.
+#ifdef BB_PT_PUBLIC
+    constexpr s32 flags = WaterOriginalTintFade;
+#else
+    const s32 flags = (settings.rt_water_full_color ? WaterFullColor : 0) |
+                      (settings.rt_water_original_tint_fade ? WaterOriginalTintFade : 0);
 #endif
+    if (flags && picture_id && !problem && recorded && late.water_ready &&
+        water_surface_pipeline && water_albedo) {
+        water_color_batch = {.target = picture_id, .frame = frame_index, .flags = flags};
+    }
     if (!WaterViewBlendsShoreline(std::clamp(settings.rt_water_debug.load(), 0, 6)) ||
         problem || !recorded || !late.water_ready || !water_surface_pipeline || !water_albedo ||
         !picture_id) {
@@ -10985,9 +10987,7 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                                  const Dlss::Resource& albedo_guide) {
     const auto* shoreline_copy = std::exchange(water_shoreline_copy, nullptr);
     const auto shoreline_target = std::exchange(water_shoreline_target, VideoCore::ImageId{});
-#ifndef BB_PT_PUBLIC
     const auto tint_batch = std::exchange(water_color_batch, WaterColorBatch{});
-#endif
     if (problem || !recorded || !late.water_ready || !picture_id || !water_surface_pipeline) {
         NoteWaterUnshaded(problem             ? "RT problem"
                           : !recorded         ? "no Record this frame (or the capture ran first)"
@@ -11041,17 +11041,12 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                            shoreline_copy->width == picture_at.width &&
                            shoreline_copy->height == picture_at.height;
     LatePass pass;
-#ifndef BB_PT_PUBLIC
     const bool use_water_color = tint_batch.wrote && tint_batch.target == picture_id &&
                                  tint_batch.frame == frame_index && water_color_view &&
                                  water_color_width == picture_at.width &&
                                  water_color_height == picture_at.height;
-    const s32 water_color_flag = use_water_color ? 8 : 0;
+    const s32 water_color_flags = use_water_color ? tint_batch.flags : 0;
     BeginLatePass(pass, 7, 1);
-#else
-    constexpr s32 water_color_flag = 0;
-    BeginLatePass(pass, 6, 1);
-#endif
     BindLateBuffer(pass, 42, {CombineFogTable(), 0, VK_WHOLE_SIZE});
     // Bindings 78 and 77: the picture before and after the layer's draws. Without them the
     // albedo copy stands in and is never read.
@@ -11081,7 +11076,6 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                            .descriptorCount = 1,
                            .descriptorType = vk::DescriptorType::eSampledImage,
                            .pImageInfo = &pass.image_infos.back()});
-#ifndef BB_PT_PUBLIC
     // The shoreline's sampled view provides a valid placeholder when the tint is unused.
     pass.image_infos.push_back(use_water_color ? vk::DescriptorImageInfo{
                                                     .imageView = *water_color_view,
@@ -11091,7 +11085,6 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                            .descriptorCount = 1,
                            .descriptorType = vk::DescriptorType::eSampledImage,
                            .pImageInfo = &pass.image_infos.back()});
-#endif
     BindLateImage(pass, 41, picture_id, vk::Format::eR16G16B16A16Sfloat,
                   vk::ImageAspectFlagBits::eColor, true);
     // Binding 76: the diffuse albedo guide. Without one the picture stands in, untouched.
@@ -11123,7 +11116,6 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_write});
     }
-#ifndef BB_PT_PUBLIC
     if (use_water_color) {
         const vk::ImageMemoryBarrier2 to_read{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -11139,7 +11131,6 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
     }
-#endif
     auto surface_pass = *water_surface_pipeline;
 #ifdef BB_SHARC
     if (late.shared_cache) {
@@ -11153,16 +11144,21 @@ void RtBounce::ShadeWaterSurface(VideoCore::ImageId picture_id,
                         .mirror_opaque = water_view,
                         .water_reflectivity = RtTuning::WaterReflectivity,
                         .water_guides = (water_guides ? 1 : 0) | (layer ? 2 : 0) |
-                                        (shoreline ? 4 : 0) | water_color_flag,
+                                        (shoreline ? 4 : 0) | water_color_flags,
                         .water_layer_light = RtTuning::WaterLayerLight};
     cmdbuf.pushConstants(*water_surface_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(push), &push);
     cmdbuf.dispatch((recorded_width + 7) / 8, (recorded_height + 7) / 8, 1);
 #ifndef BB_PT_PUBLIC
-    if (use_water_color && !water_color_logged) {
+    if ((water_color_flags & WaterFullColor) && !water_color_logged) {
         std::printf("RT water: full-precision tint consumed (%ux%u)\n", recorded_width,
                     recorded_height);
         water_color_logged = true;
+    }
+    if ((water_color_flags & WaterOriginalTintFade) && !water_tint_fade_logged) {
+        std::printf("RT water: original tint fade active (%ux%u)\n", recorded_width,
+                    recorded_height);
+        water_tint_fade_logged = true;
     }
 #endif
     // The picture is drawn over and read by the game's later passes.

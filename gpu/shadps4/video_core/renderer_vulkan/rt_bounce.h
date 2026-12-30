@@ -697,11 +697,14 @@ public:
     /// (RtRrGuides::PatchWater); the water's colour then joins the floor's albedo there and
     /// SpecularHitDistance becomes the water's. With a null image both stay the floor's.
     void ShadeWaterSurface(VideoCore::ImageId picture, const Dlss::Resource& albedo_guide);
-#ifndef BB_PT_PUBLIC
+#ifdef BB_PT_PUBLIC
+    static constexpr vk::Format WaterColorFormat = vk::Format::eR32Sfloat;
+#else
+    static constexpr vk::Format WaterColorFormat = vk::Format::eR32G32B32A32Sfloat;
+#endif
     vk::ImageView WaterColorAttachment(VideoCore::ImageId picture, bool eligible,
                                        u32 width, u32 height);
     void PrepareWaterColorDraw();
-#endif
     /// Keeps the picture as it is before, or after, the game's layer draws under the water
     /// (WaterLayerShader), for ShadeWaterSurface later in the frame.
     bool CopyWaterLayer(VideoCore::ImageId picture, bool after);
@@ -1864,19 +1867,21 @@ private:
     WaterLayerCopy water_shoreline;
     const WaterLayerCopy* water_shoreline_copy = nullptr;
     VideoCore::ImageId water_shoreline_target{};
-#ifndef BB_PT_PUBLIC
     struct WaterColorBatch {
         VideoCore::ImageId target{};
         u32 frame = 0;
+        s32 flags = 0;
         bool wrote = false;
     } water_color_batch;
     VideoCore::UniqueImage water_color;
     vk::UniqueImageView water_color_view;
     u32 water_color_width = 0, water_color_height = 0;
     vk::ImageLayout water_color_layout = vk::ImageLayout::eUndefined;
+#ifndef BB_PT_PUBLIC
     bool water_color_logged = false;
-    bool ReserveWaterColor(u32 width, u32 height);
+    bool water_tint_fade_logged = false;
 #endif
+    bool ReserveWaterColor(u32 width, u32 height);
     bool water_surface_logged = false; ///< whether the picture fit, as last logged
     u64 water_surface_frames = 0;      ///< frames the water surface was shaded
     u32 water_unshaded_logs = 0;       ///< NoteWaterUnshaded's lines so far (capped)

@@ -387,6 +387,7 @@ layout(push_constant) uniform Push {
     // of the water's own colour in the diffuse albedo (albedo_guide_img). Without it both keep
     // the floor's values. Bit 1: layer_before_tex and layer_tex hold this frame's picture
     // before and after the game's layer draws. Bit 2: shore_tex is the picture before water.
+    // Bits 3 and 4 independently select the extra target's full RGB and original tint fade.
     int water_guides;
     // WATER_SURFACE: the light on the game's layer under the water
     // (RtTuning::WaterLayerLight); 0 = shown as the game draws it, unlit.
@@ -13320,7 +13321,7 @@ layout(binding = 76, rgba16f) uniform image2D albedo_guide_img;
 layout(binding = 77) uniform texture2D layer_tex;
 layout(binding = 78) uniform texture2D layer_before_tex;
 layout(binding = 80) uniform texture2D shore_tex;
-#ifdef WATER_PRECISE_COLOR
+#if defined(WATER_PRECISE_COLOR) || defined(WATER_TINT_FADE)
 layout(binding = 85) uniform texture2D water_color_tex;
 #endif
 const float WaterLayerMark = 1.5; // a picture alpha above this marks the layer
@@ -13495,7 +13496,20 @@ void main() {
     // surface. Where it is too faint to see it is not lit.
     const vec3 own =
         mirror_opaque == 5 ? vec3(0.0) : traced_share * WaterOwnColour(p, data.a, psize);
-    const vec3 visible_own = water_blend_shore ? own * water_fade : own;
+#if defined(WATER_PRECISE_COLOR) || defined(WATER_TINT_FADE)
+    // Restore the tint's depth fade independently of the color source and the shore blend.
+#ifdef WATER_PRECISE_COLOR
+#define WATER_TINT_CHANNEL a
+#else
+#define WATER_TINT_CHANNEL r
+#endif
+    const vec3 tint_own =
+        (water_guides & 16) != 0 ? own * texelFetch(water_color_tex, p, 0).WATER_TINT_CHANNEL : own;
+#undef WATER_TINT_CHANNEL
+#else
+    const vec3 tint_own = own;
+#endif
+    const vec3 visible_own = water_blend_shore ? tint_own * water_fade : tint_own;
     if (sharp_probe) {
         // `RT water: probe own colour`: the colour, and the light on it once lit.
         material[194] = floatBitsToUint(visible_own.r);
@@ -13507,7 +13521,7 @@ void main() {
         const vec3 up = vec3(0.0, 1.0, 0.0);
         under_water_depth = 0.0; // the surface is above the water
         const vec3 direct = DirectLight(world + up * 0.02, up);
-        shown += own * (direct + sharp_water_bounced);
+        shown += tint_own * (direct + sharp_water_bounced);
         if (sharp_probe) {
             material[197] = floatBitsToUint(Luminance(direct));
             material[198] = floatBitsToUint(Luminance(sharp_water_bounced));

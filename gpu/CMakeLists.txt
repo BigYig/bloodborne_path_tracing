@@ -283,7 +283,9 @@ if (BB_PT_BUILD STREQUAL "dev")
         REFLECT_FINAL=1 WATER_SURFACE=1 WATER_PRECISE_COLOR=1)
     add_host_shader(rt_water_surface.frag rt_water_color_frag WATER_PRECISE_COLOR=1)
 else()
-    add_host_shader(rt_bounce.comp rt_bounce_water_surface_comp REFLECT_FINAL=1 WATER_SURFACE=1)
+    add_host_shader(rt_bounce.comp rt_bounce_water_surface_comp
+        REFLECT_FINAL=1 WATER_SURFACE=1 WATER_TINT_FADE=1)
+    add_host_shader(rt_water_surface.frag rt_water_color_frag WATER_TINT_FADE=1)
 endif()
 add_host_shader(rt_bounce.comp rt_bounce_fog_volume_comp
         REFLECT_FINAL=1 FOG_VOLUME=1 FOG_NEAR_PAIRS=1)

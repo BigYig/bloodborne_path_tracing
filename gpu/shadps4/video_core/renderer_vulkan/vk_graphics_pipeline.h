@@ -137,11 +137,9 @@ public:
     bool HasGameHandle() const noexcept {
         return bool(game_pipeline);
     }
-#ifndef BB_PT_PUBLIC
     vk::Pipeline WaterColorHandle() const noexcept {
         return water_color_pipeline.get();
     }
-#endif
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
         return fetch_shader;
@@ -172,9 +170,7 @@ private:
     /// also deferred).
     vk::ShaderModule game_fragment{};
     vk::UniquePipeline game_pipeline;
-#ifndef BB_PT_PUBLIC
     vk::UniquePipeline water_color_pipeline;
-#endif
     std::array<vk::ShaderModule, MaxShaderStages> stage_modules{};
     struct DeferredBuild {
         vk::PipelineCache pipeline_cache;

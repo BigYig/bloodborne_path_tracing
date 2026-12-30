@@ -143,6 +143,7 @@ int main() {
     constexpr const char* extra_rough = "Extra rough reflection samples##pt";
     constexpr const char* fog_quality = "Fog quality##pt";
     constexpr const char* pt_water = "PT Water##pt";
+    constexpr const char* water_tint_fade = "Use original water tint fade";
     constexpr const char* stabilize = "Stabilize rough reflections";
     constexpr const char* light_sampling = "Light sampling";
     constexpr const char* sharp_priority = "Prioritize sharp reflections";
@@ -196,6 +197,7 @@ int main() {
         check_exposure_controls(frame, false);
         assert(frame.find("Exposure meter") == std::string::npos);
         assert(frame.find("Compare classic exposure") == std::string::npos);
+        assert(frame.find(water_tint_fade) == std::string::npos);
     };
     const auto activate = [&](const char* label) { Frame(window->GetID(label), window); };
     constexpr const char* reflections = "RT reflections";
@@ -609,6 +611,18 @@ int main() {
     assert(BbOverlay::sun_marking && s.rt_sun_action == 0);
     text = tab("Debug");
     assert(!BbOverlay::sun_marking && s.rt_sun_action == 7);
+    assert(text.find(std::string("[x] ") + water_tint_fade) != std::string::npos);
+    assert(text.find("Full-precision water color") == std::string::npos);
+    assert(s.rt_water_original_tint_fade && !s.rt_water_full_color);
+    activate(water_tint_fade);
+    assert(!s.rt_water_original_tint_fade && !s.rt_water_full_color);
+    assert(Frame().find(std::string("[ ] ") + water_tint_fade) != std::string::npos);
+    s.rt_water_full_color = true;
+    activate(water_tint_fade);
+    assert(s.rt_water_original_tint_fade && s.rt_water_full_color);
+    s.rt_water_full_color = false;
+    activate(water_tint_fade);
+    assert(!s.rt_water_original_tint_fade);
     assert(text.find(std::string("[ ] ") + lean_fog) != std::string::npos);
     assert(!s.rt_debug_lean_fog);
     activate(lean_fog);
@@ -1300,6 +1314,10 @@ int main() {
     assert(config.find("rt_fog_slow_offscreen=1") != std::string::npos);
     assert(config.find("rt_fog_pair_near_layers=1") != std::string::npos);
     assert(config.find("rt_fog_parallel_filter=1") != std::string::npos);
+    assert(config.find("rt_water_original_tint_fade") == std::string::npos);
+#ifndef BB_PT_PUBLIC
+    assert(!s.rt_water_original_tint_fade);
+#endif
     saved_config.close();
     BbOverlay::SetOpen(true);
     tab("Path tracing");
@@ -1322,6 +1340,9 @@ int main() {
 
     // An existing RT scene can still be inspected with path tracing off.
     text = tab("Debug");
+    activate(water_tint_fade);
+    assert(!s.rt_water_original_tint_fade);
+    s.rt_water_original_tint_fade = true;
     assert(text.find(std::string("[ ] ") + lean_fog) != std::string::npos);
     assert(s.rt_debug_lean_fog);
     s.rt_debug_lean_fog = false;
